@@ -796,5 +796,5 @@ test("rollback selects the latest available version strictly before the earliest
   assert.equal(noTarget.shouldRollback, false);
   assert.equal(noTarget.targetVersion, null);
   assert.match(noTarget.reason, /predates the offending revisions/);
-  assert.equal(score([{ ...a, lastTouchedIn: "invalid" }], ["v1.1.0", "v1.2.0"]).targetVersion, "v1.1.0");
+  assert.equal(score([{ ...a, lastTouchedIn: "invalid" }], ["v1.1.0", "v1.2.0"]).shouldRollback, false);
 });

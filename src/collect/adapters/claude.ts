@@ -15,6 +15,7 @@ import {
   extractReferencedSessionIds,
   extractText,
   normalizeTimestamp,
+  parseJsonObject,
   type PaseoAgentIndexEntry,
 } from "./shared.js";
 
@@ -24,6 +25,7 @@ export interface AdapterOptions {
   paseoIndex?: Map<string, PaseoAgentIndexEntry>;
   /** Sink for non-fatal adapter warnings (e.g. undecodable session files). */
   warnings?: string[];
+  reportFailure?: (error: unknown) => void;
 }
 
 export function collectClaudeSessions(
@@ -102,16 +104,8 @@ function parseClaudeJsonlFile(
   const refIds = new Set<string>();
 
   for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let obj: Record<string, unknown>;
-    try {
-      obj = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
+    const obj = parseJsonObject(line);
+    if (!obj) continue;
     if (typeof obj.sessionId === "string" && obj.sessionId) {
       recordedSessionId = obj.sessionId;
       if (!isSubagent) sessionId = recordedSessionId;

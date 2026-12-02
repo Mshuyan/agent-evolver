@@ -14,7 +14,9 @@ import {
   extractFilePathsFromArgs,
   extractReferencedSessionIds,
   extractText,
+  isJsonObject,
   normalizeTimestamp,
+  parseJsonObject,
 } from "./shared.js";
 
 interface OpenCodeSessionRow {
@@ -39,6 +41,9 @@ interface OpenCodePartRow {
   session_id: string;
   data: string;
 }
+
+const OVERLAP_MS = 1_000;
+const EPOCH_MS_THRESHOLD = 1e12;
 
 /**
  * Composite change signature over the main DB plus its WAL/SHM sidecars.
@@ -68,7 +73,7 @@ export async function collectOpenCodeSessions(
   if (!fs.existsSync(dbPath)) return [];
   const signature = dbChangeSignature(dbPath);
   // In WAL mode the main file may be empty while data lives in the sidecars.
-  if (signature.size === 0) return [];
+  if (signature.size === 0) throw new Error("OpenCode database is empty (0 bytes)");
 
   const wmKey = `opencode:${dbPath}`;
   const prevWm = watermarks.entries[wmKey];
@@ -90,40 +95,48 @@ export async function collectOpenCodeSessions(
       .all() as Array<{ name: string }>;
     const tableSet = new Set(tables.map((t) => t.name));
     if (!tableSet.has("session") || !tableSet.has("message")) {
-      return [];
+      throw new Error("OpenCode database is missing session or message tables");
     }
 
-    const lastWatermarkMs =
+    const savedWatermarkMs =
       !opts?.ignoreWatermarks && prevWm?.lastTimestamp
         ? Date.parse(prevWm.lastTimestamp)
         : 0;
 
-    // Push the incremental cutoff down into SQL. Detect the storage unit of
-    // time_updated (epoch seconds vs milliseconds) from the newest row so
-    // the comparison stays correct; the JS-side guard below remains the
-    // authoritative filter regardless.
+    // Numeric SQLite timestamps can be seconds or milliseconds. For text
+    // timestamps, derive the maximum after normalization (offsets can differ).
+    const maximum = db.prepare("SELECT MAX(time_updated) AS value FROM session").get()?.value;
+    let maxUpdatedIso = typeof maximum === "number" ? normalizeTimestamp(maximum) : "";
+    let cutoffMs = maxUpdatedIso && Date.parse(maxUpdatedIso) >= savedWatermarkMs && savedWatermarkMs > 0
+      ? savedWatermarkMs - OVERLAP_MS : 0;
     const sessionColumns = new Set(
       (db.prepare("PRAGMA table_info(session)").all() as Array<{ name: string }>).map(({ name }) => name)
     );
     const optionalColumns = ["path", "model"].map((name) => sessionColumns.has(name) ? name : `NULL AS ${name}`);
     let sessionSql = `SELECT id, directory, ${optionalColumns.join(", ")}, time_created, time_updated FROM session`;
     const sessionParams: number[] = [];
-    if (lastWatermarkMs > 0) {
-      const sample = db
-        .prepare("SELECT time_updated FROM session ORDER BY time_updated DESC LIMIT 1")
-        .get() as { time_updated?: unknown } | undefined;
-      const newest = sample?.time_updated;
-      if (typeof newest === "number" && Number.isFinite(newest)) {
-        const threshold = newest > 1e12 ? lastWatermarkMs : Math.floor(lastWatermarkMs / 1000);
-        sessionSql += " WHERE time_updated > ?";
-        sessionParams.push(threshold);
+    if (cutoffMs > 0) {
+      if (typeof maximum === "number" && maximum <= EPOCH_MS_THRESHOLD) {
+        sessionSql += " WHERE time_updated >= ?";
+        sessionParams.push(cutoffMs / 1000);
+      } else {
+        sessionSql += " WHERE time_updated >= ? OR (time_updated <= ? AND time_updated >= ?)";
+        sessionParams.push(cutoffMs, EPOCH_MS_THRESHOLD, cutoffMs / 1000);
       }
-      // String-typed timestamps: keep the full scan; JS filter handles them.
     }
     sessionSql += " ORDER BY time_updated ASC";
     const sessionRows = db
       .prepare(sessionSql)
       .all(...sessionParams) as unknown as OpenCodeSessionRow[];
+    if (typeof maximum !== "number") {
+      for (const row of sessionRows) {
+        const updated = normalizeTimestamp(row.time_updated);
+        if (updated > maxUpdatedIso) maxUpdatedIso = updated;
+      }
+      if (savedWatermarkMs > 0 && Date.parse(maxUpdatedIso) >= savedWatermarkMs) {
+        cutoffMs = savedWatermarkMs - OVERLAP_MS;
+      }
+    }
 
     const hasPartTable = tableSet.has("part");
     // Older schemas may lack part.time_created; fall back to insertion order.
@@ -146,29 +159,22 @@ export async function collectOpenCodeSessions(
     const sessions: NormalizedSession[] = [];
     const agentIdMap = agentIdToSessionIdFromIndex(opts?.paseoIndex);
 
-    let maxUpdatedIso = prevWm?.lastTimestamp ?? "";
-
     for (const s of sessionRows) {
       const endedAt = normalizeTimestamp(s.time_updated);
       const startedAt = normalizeTimestamp(s.time_created);
-      if (endedAt > maxUpdatedIso) maxUpdatedIso = endedAt;
-
       const endedMs = Date.parse(endedAt);
-      if (lastWatermarkMs && endedMs <= lastWatermarkMs) continue;
+      if (cutoffMs && endedMs < cutoffMs) continue;
       if (opts?.sinceMs && endedMs < opts.sinceMs) continue;
 
       const messages = msgStmt.all(s.id) as unknown as OpenCodeMessageRow[];
       const parts = partStmt ? (partStmt.all(s.id) as unknown as OpenCodePartRow[]) : [];
       const partsByMsg = new Map<string, Array<Record<string, unknown>>>();
       for (const p of parts) {
-        try {
-          const parsed = JSON.parse(p.data) as Record<string, unknown>;
-          const arr = partsByMsg.get(p.message_id) ?? [];
-          arr.push(parsed);
-          partsByMsg.set(p.message_id, arr);
-        } catch {
-          // Ignore malformed part
-        }
+        const parsed = parseJsonObject(p.data);
+        if (!parsed) continue;
+        const arr = partsByMsg.get(p.message_id) ?? [];
+        arr.push(parsed);
+        partsByMsg.set(p.message_id, arr);
       }
 
       const turns: NormalizedTurn[] = [];
@@ -178,12 +184,8 @@ export async function collectOpenCodeSessions(
       let sawUsage = false;
 
       for (const m of messages) {
-        let msgData: Record<string, unknown> = {};
-        try {
-          msgData = JSON.parse(m.data) as Record<string, unknown>;
-        } catch {
-          // Ignore malformed message
-        }
+        const msgData = parseJsonObject(m.data);
+        if (!msgData) continue;
         const role: "user" | "assistant" =
           msgData.role === "user" ? "user" : "assistant";
         const ts = normalizeTimestamp(m.time_created);
@@ -191,10 +193,8 @@ export async function collectOpenCodeSessions(
         const textChunks: string[] = [];
         const toolCalls: ToolEvent[] = [];
 
-        const tokens = (msgData.tokens ?? msgData.usage) as
-          | Record<string, unknown>
-          | undefined;
-        if (tokens) {
+        const tokens = msgData.tokens ?? msgData.usage;
+        if (isJsonObject(tokens)) {
           const input = tokens.input ?? tokens.input_tokens;
           const output = tokens.output ?? tokens.output_tokens;
           if (typeof input === "number" && Number.isFinite(input)) {
@@ -217,7 +217,7 @@ export async function collectOpenCodeSessions(
           if (p.type === "text" && typeof p.text === "string") {
             textChunks.push(p.text);
           } else if (p.type === "tool" || typeof p.tool === "string") {
-            const state = (p.state as Record<string, unknown> | undefined) ?? {};
+            const state = isJsonObject(p.state) ? p.state : {};
             const input = state.input ?? p.input;
             const status = typeof state.status === "string" ? state.status : "";
             const isErr = status === "error" || Boolean(state.error);

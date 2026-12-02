@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { readJsonStrict, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
 
+const ANTIGRAVITY_HOOK_MARKER = "agent-evolver-sync";
+
 export interface InstallAntigravityHooksOptions {
   pluginDir: string;
   /**
@@ -123,12 +125,13 @@ export function installAntigravityHooks(opts: InstallAntigravityHooksOptions): v
     existing = result.value;
   }
 
-  const { groups } = pruneAntigravityHooks(existing);
-  const key = "agent-evolver-sync";
+  const { groups } = pruneAntigravityHooks(existing, opts.finalPluginDir ?? opts.pluginDir);
+  const key = ANTIGRAVITY_HOOK_MARKER;
   const group = asRecord(groups[key]) ?? {};
   groups[key] = {
     ...group,
-    SessionStart: [{ type: "command", command: hookCommand(commandScriptPath), timeout: 5 }],
+    SessionStart: [...(Array.isArray(group.SessionStart) ? group.SessionStart : []),
+      { type: "command", command: hookCommand(commandScriptPath), timeout: 5 }],
   };
   writeFileAtomic(hookScriptPath, hookScript);
   writeJsonAtomic(hooksJsonPath, groups);
@@ -147,18 +150,18 @@ function hookCommand(script: string): string {
   return quoteHookArg(process.execPath) + " " + quoteHookArg(script);
 }
 
-// Match the complete Node/script invocation, including earlier double-quoted entries.
-function invokesHookScript(command: unknown, basename: string): boolean {
-  if (typeof command !== "string") return false;
+// Parse the complete Node/script invocation, including older double-quoted entries.
+function invokedNodeScript(command: unknown): string | null {
+  if (typeof command !== "string") return null;
   const words = command.trim().match(/^(?:"([^"]+)"|('(?:[^']|'\\'')*')|([^\s'"]+))\s+(?:"([^"]+)"|('(?:[^']|'\\'')*')|([^\s'"]+))$/);
-  if (!words) return false;
+  if (!words) return null;
   const decode = (i: number) =>
     words[i] ?? words[i + 1]?.slice(1, -1).replaceAll("'\\''", "'") ?? words[i + 2] ?? "";
-  return /^node(?:\.exe)?$/i.test(decode(1).split(/[/\\]/).at(-1) ?? "") &&
-    decode(4).split(/[/\\]/).at(-1) === basename;
+  return /^node(?:\.exe)?$/i.test(decode(1).split(/[/\\]/).at(-1) ?? "") ? decode(4) : null;
 }
 
-function pruneAntigravityHooks(existing: Record<string, unknown>) {
+function pruneAntigravityHooks(existing: Record<string, unknown>, pluginDir: string) {
+  const expected = path.resolve(pluginDir, "session-start-sync.mjs");
   const groups = { ...existing };
   let removed = false;
   for (const [name, value] of Object.entries(groups)) {
@@ -170,9 +173,8 @@ function pruneAntigravityHooks(existing: Record<string, unknown>) {
       if (!Array.isArray(hooks)) continue;
       const retained = hooks.filter((hook: unknown) => {
         const item = asRecord(hook);
-        return !invokesHookScript(item?.command, "session-start-sync.mjs") &&
-          !invokesHookScript(item?.command, "agent-evolver-session-sync.mjs") &&
-          item?.id !== "agent-evolver-session-sync" && item?.name !== "agent-evolver-session-sync";
+        return item?.marker !== ANTIGRAVITY_HOOK_MARKER && item?.id !== ANTIGRAVITY_HOOK_MARKER &&
+          item?.name !== ANTIGRAVITY_HOOK_MARKER && !isHookCommandFor(item?.command, expected);
       });
       if (retained.length === hooks.length) continue;
       changed = true;
@@ -189,6 +191,8 @@ function pruneAntigravityHooks(existing: Record<string, unknown>) {
 
 /** Remove only Evolver-owned hooks, preserving other groups and entries. */
 export function removeAntigravityHooks(pluginDir: string): boolean {
+  const dir = fs.lstatSync(pluginDir, { throwIfNoEntry: false });
+  if (dir && !dir.isDirectory()) throw new Error("Not a real Antigravity plugin directory: " + pluginDir);
   const hooksFile = path.join(pluginDir, "hooks.json");
   const script = path.join(pluginDir, "session-start-sync.mjs");
   const result = readJsonStrict<unknown>(hooksFile);
@@ -199,8 +203,8 @@ export function removeAntigravityHooks(pluginDir: string): boolean {
   if (result.ok) {
     const existing = asRecord(result.value);
     if (!existing) throw new Error("Antigravity hooks.json must contain a JSON object: " + hooksFile);
-    const pruned = pruneAntigravityHooks(existing);
-    if (Object.keys(pruned.groups).length === 0) {
+    const pruned = pruneAntigravityHooks(existing, pluginDir);
+    if (pruned.removed && Object.keys(pruned.groups).length === 0) {
       fs.unlinkSync(hooksFile);
       removed = true;
     } else if (pruned.removed) {
@@ -213,6 +217,22 @@ export function removeAntigravityHooks(pluginDir: string): boolean {
     removed = true;
   }
   return removed;
+}
+
+export function antigravityHookPresent(pluginDir: string): boolean {
+  const script = path.join(pluginDir, "session-start-sync.mjs");
+  if (!fs.lstatSync(script, { throwIfNoEntry: false })?.isFile()) return false;
+  const result = readJsonStrict<Record<string, unknown>>(path.join(pluginDir, "hooks.json"));
+  if (!result.ok) return false;
+  const entries = asRecord(result.value?.[ANTIGRAVITY_HOOK_MARKER])?.SessionStart;
+  return Array.isArray(entries) && entries.some((entry) => isHookCommandFor(asRecord(entry)?.command, script));
+}
+
+function isHookCommandFor(command: unknown, expected: string): boolean {
+  const script = invokedNodeScript(command);
+  if (!script) return false;
+  const resolved = path.resolve(path.dirname(expected), script);
+  return path.relative(path.resolve(expected), resolved) === "";
 }
 
 interface ClaudeHookItem {
@@ -230,7 +250,7 @@ interface ClaudeMatcherBlock {
 const CLAUDE_HOOK_TAG = "agent-evolver-session-sync";
 
 function isManagedClaudeHook(hook: unknown): boolean {
-  return invokesHookScript(asRecord(hook)?.command, CLAUDE_HOOK_TAG + ".mjs");
+  return invokedNodeScript(asRecord(hook)?.command)?.split(/[/\\]/).at(-1) === CLAUDE_HOOK_TAG + ".mjs";
 }
 
 function readSettingsStrict(settingsFile: string): Record<string, unknown> | null {
@@ -333,6 +353,16 @@ export function installClaudeHook(
   hooksObj.SessionStart = kept;
   settings.hooks = hooksObj;
   writeJsonAtomic(settingsFile, settings);
+}
+
+export function claudeHookPresent(settingsFile: string, evolverHome: string): boolean {
+  const script = path.join(evolverHome, "hooks", CLAUDE_HOOK_TAG + ".mjs");
+  if (!fs.lstatSync(script, { throwIfNoEntry: false })?.isFile()) return false;
+  const entries = asRecord(readSettingsStrict(settingsFile)?.hooks)?.SessionStart;
+  return Array.isArray(entries) && entries.some((entry) => {
+    const hooks = asRecord(entry)?.hooks;
+    return Array.isArray(hooks) && hooks.some((hook) => isHookCommandFor(asRecord(hook)?.command, script));
+  });
 }
 
 export function removeClaudeHook(settingsFile: string): boolean {

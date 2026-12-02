@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isJsonObject } from "../collect/adapters/shared.js";
 import { isPathWithinProject } from "../collect/collector.js";
 import { DEFAULT_PROJECTS_CONFIG, saveConfig } from "../config.js";
 import { loadRecentIncidents, loadRecentScorecards } from "../evolve/eval.js";
@@ -8,7 +9,6 @@ import {
   applyProjectReviewArtifact,
   ensureProjectPackSeeded,
   lintProjectPack,
-  type ProjectReviewRecord,
   listProjectSnapshots,
   readProjectManifest,
   rollbackProjectFromSnapshot,
@@ -129,12 +129,15 @@ export function enableProject(
 
 export function disableProject(config: EvolverConfig, paths: EvolverPaths, dirOrId?: string): ProjectEvolutionEntry {
   const entry = { ...requireProject(config, dirOrId), enabled: false };
-  const projects = config.projects!;
-  saveConfig(paths, {
-    ...config,
-    projects: { ...projects, registered: projects.registered.map((p) => p.id === entry.id ? entry : p) },
+  const privatePaths = resolveProjectPrivatePaths(paths, entry.id);
+  return withFileLockSync(privatePaths.lockFile, () => {
+    const projects = config.projects!;
+    saveConfig(paths, {
+      ...config,
+      projects: { ...projects, registered: projects.registered.map((p) => p.id === entry.id ? entry : p) },
+    });
+    return entry;
   });
-  return entry;
 }
 
 function pendingReviews(reviewsDir: string, projectId: string, currentVersion: string | null) {
@@ -143,14 +146,29 @@ function pendingReviews(reviewsDir: string, projectId: string, currentVersion: s
     .filter((file) => file.isFile() && file.name.endsWith(".json"))
     .flatMap((file) => {
       const reviewArtifactPath = path.join(reviewsDir, file.name);
-      const record = readJson<Partial<ProjectReviewRecord> | null>(reviewArtifactPath, null);
-      if (record?.projectId !== projectId || !record.reviewBundleDir || !fs.existsSync(record.reviewBundleDir) ||
-          typeof record.newVersion !== "string" ||
+      const record = readJson<unknown>(reviewArtifactPath, null);
+      if (!isJsonObject(record) || record.projectId !== projectId ||
+          typeof record.reviewBundleDir !== "string" || !fs.existsSync(record.reviewBundleDir) ||
+          typeof record.newVersion !== "string" || !/^\d+\.\d+\.\d+$/.test(record.newVersion) ||
+          (record.contentSha256 !== undefined &&
+            (typeof record.contentSha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.contentSha256))) ||
           (currentVersion && compareSemverStrings(record.newVersion, currentVersion) <= 0)) return [];
-      return [{ reviewArtifactPath, version: record.newVersion, createdAt: record.createdAt ?? "",
-        contentSha256: record.contentSha256, baseVersion: record.baseVersion, summary: record.summary,
-        principles: Array.isArray(record.proposal?.principleChanges) ? record.proposal.principleChanges
-          .map(({ id, action, title }) => ({ id, action, title })) : [] }];
+      const changes = isJsonObject(record.proposal) ? record.proposal.principleChanges : undefined;
+      const principles = Array.isArray(changes) ? changes.flatMap((change: unknown) =>
+        isJsonObject(change) && typeof change.id === "string" && typeof change.action === "string"
+          ? [{ id: change.id, action: change.action, ...(typeof change.title === "string" ? { title: change.title } : {}) }]
+          : []) : [];
+      const failedSources = Array.isArray(record.failedSources) ? record.failedSources.flatMap((value: unknown) =>
+        isJsonObject(value) && typeof value.source === "string" && typeof value.error === "string"
+          ? [{ source: value.source, error: value.error }] : []) : [];
+      return [{
+        reviewArtifactPath, version: record.newVersion, principles,
+        createdAt: typeof record.createdAt === "string" ? record.createdAt : "",
+        ...(typeof record.contentSha256 === "string" ? { contentSha256: record.contentSha256 } : {}),
+        ...(typeof record.baseVersion === "string" ? { baseVersion: record.baseVersion } : {}),
+        ...(typeof record.summary === "string" ? { summary: record.summary } : {}),
+        ...(failedSources.length ? { failedSources } : {}),
+      }];
     })
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.reviewArtifactPath.localeCompare(a.reviewArtifactPath));
 }
@@ -255,14 +273,28 @@ export function uninstallProject(
       !samePath(path.dirname(fs.realpathSync(root)), fs.realpathSync(expectedParent)))) {
     throw new Error("Refusing to remove a private directory outside the project store: " + root);
   }
-  const removed = uninstallProjectArtifacts(entry);
-  if (!opts?.keepConfig) {
-    const projects = config.projects!;
-    saveConfig(paths, {
-      ...config,
-      projects: { ...projects, registered: projects.registered.filter((p) => p.id !== entry.id) },
-    });
+  const removed = withFileLockSync(privatePaths.lockFile, () => {
+    const artifacts = uninstallProjectArtifacts(entry);
+    if (!opts?.keepConfig) {
+      const projects = config.projects!;
+      saveConfig(paths, {
+        ...config,
+        projects: { ...projects, registered: projects.registered.filter((p) => p.id !== entry.id) },
+      });
+    }
+    if (removePrivate) {
+      const lock = path.basename(privatePaths.lockFile);
+      for (const child of fs.readdirSync(root)) {
+        if (child === lock || child.startsWith(lock + ".")) continue;
+        fs.rmSync(path.join(root, child), { recursive: true, force: true });
+      }
+    }
+    return artifacts;
+  });
+  if (removePrivate) {
+    try { fs.rmdirSync(root); } catch (error) {
+      if (!["ENOENT", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    }
   }
-  if (removePrivate) fs.rmSync(root, { recursive: true, force: true });
-  return { ok: true as const, project: entry, ...removed, removedPrivate: removePrivate };
+  return { ok: true as const, project: entry, ...removed, removedPrivate: removePrivate && !fs.existsSync(root) };
 }

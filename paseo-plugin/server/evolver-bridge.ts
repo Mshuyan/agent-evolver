@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_TIMEOUT_MS, resolveCliEntry, resolveDataHome, runCliJson } from "./cli-process.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import { cliFlag, DEFAULT_TIMEOUT_MS, resolveCliEntry, resolveDataHome, runCliJson } from "./cli-process.ts";
 import { manageEvolverScheduler } from "./control-plane.ts";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type {
@@ -62,10 +63,6 @@ function asStringArray(value: unknown): string[] {
 function capText(text: string, max: number): string {
   const trimmed = text.trim();
   return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max)}…`;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** Expand a leading `~` against the real user home; resolve other paths as given. */
@@ -643,6 +640,16 @@ interface RemoteTerminalLike {
   kill?: () => Promise<unknown>;
 }
 
+interface RemoteDeadline {
+  signal: AbortSignal;
+  cancellation(): Error;
+  run<T>(call: () => Promise<T>): Promise<T>;
+}
+
+function closeRemoteTerminal(terminal: RemoteTerminalLike): Promise<unknown> {
+  return Promise.resolve().then(() => terminal.kill?.()).catch(() => undefined);
+}
+
 /**
  * Dispatch `agent-evolver sync` on one online remote host through the verified
  * SDK chain: hosts.client(serverId) -> workspaces.list() -> terminals.create()
@@ -651,6 +658,7 @@ interface RemoteTerminalLike {
 async function dispatchRemoteSync(
   remote: unknown,
   opts: SyncMethodologyOptions,
+  deadline: RemoteDeadline,
 ): Promise<{ dispatched: boolean; ok: boolean | null; detail: string }> {
   const api = remote as {
     workspaces?: { list?: () => Promise<{ entries?: unknown[] }> };
@@ -661,7 +669,7 @@ async function dispatchRemoteSync(
   if (typeof api?.workspaces?.list !== "function" || typeof api?.terminals?.create !== "function") {
     return { dispatched: false, ok: null, detail: "远端 SDK 未提供 workspaces.list / terminals.create，无法派发同步" };
   }
-  const listing = await api.workspaces.list();
+  const listing = await deadline.run(() => api.workspaces!.list!());
   const entries = Array.isArray(listing?.entries) ? listing.entries.filter(isRecord) : [];
   const target =
     entries.find((workspace) => !workspace.archivingAt && workspace.background !== true && workspace.internal !== true) ??
@@ -671,18 +679,24 @@ async function dispatchRemoteSync(
     return { dispatched: false, ok: null, detail: "远端主机没有可用工作区，无法创建同步终端" };
   }
   const args = ["sync", ...(opts.force ? ["--force"] : [])];
-  const created = await api.terminals.create({ workspaceId, name: "agent-evolver-sync", command: "agent-evolver", args });
-  const terminal = (created ?? {}) as RemoteTerminalLike;
+  let terminal: RemoteTerminalLike | undefined;
   try {
-    const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const deadline = Date.now() + timeoutMs;
+    terminal = await deadline.run(async () => {
+      const created = (await api.terminals!.create!({
+        workspaceId, name: "agent-evolver-sync", command: "agent-evolver", args,
+      }) ?? {}) as RemoteTerminalLike;
+      // This SDK cannot cancel a create already sent. Reap a late terminal
+      // without extending the fan-out deadline or issuing another command.
+      if (deadline.signal.aborted) void closeRemoteTerminal(created);
+      return created;
+    });
+    const capture = terminal.capture?.bind(terminal);
+    if (!capture) return { dispatched: true, ok: false, detail: "同步终端不支持读取结果" };
     const interval = opts.pollIntervalMs ?? 500;
-    let lastText = "";
-    while (Date.now() < deadline) {
-      await sleep(interval);
-      if (typeof terminal.capture !== "function") break;
-      const captured = await terminal.capture({ stripAnsi: true });
-      lastText = Array.isArray(captured?.lines)
+    for (;;) {
+      await delay(interval, undefined, { signal: deadline.signal });
+      const captured = await deadline.run(() => capture({ stripAnsi: true }));
+      const lastText = Array.isArray(captured?.lines)
         ? captured.lines.filter((line): line is string => typeof line === "string").join("\n")
         : "";
       const parsed = extractSyncJson(lastText);
@@ -695,14 +709,12 @@ async function dispatchRemoteSync(
       const failure = extractCliError(lastText);
       if (failure) return { dispatched: true, ok: false, detail: `远端同步失败：${failure}` };
     }
-    return { dispatched: true, ok: false, detail: `同步终端在 ${timeoutMs}ms 内未返回结果` };
+  } catch (error) {
+    return { dispatched: Boolean(terminal), ok: false, detail: `远端同步未确认：${errorMessage(deadline.signal.aborted ? deadline.cancellation() : error)}` };
   } finally {
-    if (typeof terminal.kill === "function") {
-      try {
-        await terminal.kill();
-      } catch {
-        // Terminal already gone: nothing to clean up.
-      }
+    if (terminal) {
+      const closing = closeRemoteTerminal(terminal);
+      if (!deadline.signal.aborted) await deadline.run(() => closing).catch(() => undefined);
     }
   }
 }
@@ -712,26 +724,62 @@ async function dispatchRemoteSync(
  * to online hosts only. Offline/unsupported hosts are reported, never fatal.
  */
 async function pushSyncToOnlineHosts(paseo: PaseoApi, opts: SyncMethodologyOptions): Promise<EvolverHostReport> {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  let cancellation = new Error("在线主机同步已取消");
+  const cancel = () => controller.abort();
+  const timer = setTimeout(() => {
+    cancellation = new Error("在线主机同步超过共享时限 " + timeoutMs + "ms");
+    cancel();
+  }, timeoutMs);
+  if (opts.signal?.aborted) cancel();
+  else opts.signal?.addEventListener("abort", cancel, { once: true });
+  let removeAbort = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    const onAbort = () => reject(cancellation);
+    if (signal.aborted) onAbort();
+    else {
+      signal.addEventListener("abort", onAbort, { once: true });
+      removeAbort = () => signal.removeEventListener("abort", onAbort);
+    }
+  });
+  void aborted.catch(() => undefined);
+  // SDK 0.18 host/terminal calls have no signal parameter. Race each wait
+  // against the same signal and check it before starting any further call.
+  const deadline: RemoteDeadline = {
+    signal,
+    cancellation: () => cancellation,
+    async run<T>(call: () => Promise<T>): Promise<T> {
+      if (signal.aborted) throw cancellation;
+      return await Promise.race([call(), aborted]);
+    },
+  };
+  try {
+    return await dispatchOnlineHosts(paseo, opts, deadline);
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", cancel);
+    removeAbort();
+  }
+}
+
+async function dispatchOnlineHosts(paseo: PaseoApi, opts: SyncMethodologyOptions, deadline: RemoteDeadline): Promise<EvolverHostReport> {
   const hostsApi = (paseo as { hosts?: { list?: () => Promise<unknown>; client?: (serverId: string) => Promise<unknown> } }).hosts;
   if (!hostsApi || typeof hostsApi.list !== "function") {
     return { supported: false, enabled: true, onlineCount: 0, offlineCount: 0, hosts: [], note: "当前 Paseo SDK 未提供 hosts.list，无法检测远端主机" };
   }
   let directory: unknown;
   try {
-    directory = await hostsApi.list();
+    directory = await deadline.run(() => hostsApi.list!());
   } catch (error) {
     return { supported: true, enabled: true, onlineCount: 0, offlineCount: 0, hosts: [], note: `读取主机列表失败：${errorMessage(error)}` };
   }
   const entries = isRecord(directory) && Array.isArray(directory.hosts) ? directory.hosts.filter(isRecord) : [];
-  const hosts: EvolverHostEntry[] = [];
-  let onlineCount = 0;
-  let offlineCount = 0;
-  for (const entry of entries) {
+  const hosts = await Promise.all(entries.map(async (entry): Promise<EvolverHostEntry> => {
     const serverId = asString(entry.serverId);
     const status = asString(entry.status) ?? "unknown";
     const online = status === "online" && entry.enabled !== false && serverId !== null;
-    if (online) onlineCount += 1;
-    else offlineCount += 1;
     const base: EvolverHostEntry = {
       label: asString(entry.label) ?? asString(entry.targetDescription) ?? asString(entry.registrationId) ?? "未知主机",
       serverId,
@@ -742,22 +790,20 @@ async function pushSyncToOnlineHosts(paseo: PaseoApi, opts: SyncMethodologyOptio
       detail: null,
     };
     if (!online) {
-      hosts.push({ ...base, detail: `主机处于 ${status} 状态，跳过推送` });
-      continue;
+      return { ...base, detail: `主机处于 ${status} 状态，跳过推送` };
     }
     if (typeof hostsApi.client !== "function") {
-      hosts.push({ ...base, detail: "当前 Paseo SDK 未提供 hosts.client，无法派发同步" });
-      continue;
+      return { ...base, detail: "当前 Paseo SDK 未提供 hosts.client，无法派发同步" };
     }
     try {
-      const remote = await hostsApi.client(serverId!);
-      const outcome = await dispatchRemoteSync(remote, opts);
-      hosts.push({ ...base, dispatched: outcome.dispatched, ok: outcome.ok, detail: outcome.detail });
+      const remote = await deadline.run(() => hostsApi.client!(serverId!));
+      return { ...base, ...await dispatchRemoteSync(remote, opts, deadline) };
     } catch (error) {
-      hosts.push({ ...base, dispatched: false, ok: false, detail: `派发失败：${errorMessage(error)}` });
+      return { ...base, ok: false, detail: `派发失败：${errorMessage(error)}` };
     }
-  }
-  return { supported: true, enabled: true, onlineCount, offlineCount, hosts, note: null };
+  }));
+  const onlineCount = hosts.filter((host) => host.online).length;
+  return { supported: true, enabled: true, onlineCount, offlineCount: hosts.length - onlineCount, hosts, note: null };
 }
 
 /**
@@ -818,19 +864,17 @@ export async function recordMistake(
   try {
     const args = [
       "record-mistake",
-      "--summary",
-      input.summary,
+      cliFlag("--summary", input.summary),
       "--severity",
       input.severity ?? "normal",
-      "--source",
-      input.source ?? "paseo",
+      cliFlag("--source", input.source ?? "paseo"),
     ];
-    if (input.principle) args.push("--principle", input.principle);
-    if (input.sessionId) args.push("--session-id", input.sessionId);
-    if (input.context) args.push("--context", input.context);
+    if (input.principle) args.push(cliFlag("--principle", input.principle));
+    if (input.sessionId) args.push(cliFlag("--session-id", input.sessionId));
+    if (input.context) args.push(cliFlag("--context", input.context));
     if (input.scope === "global" || input.scope === "project") args.push("--scope", input.scope);
     const projectDir = input.projectDir?.trim();
-    if (projectDir) args.push("--project", projectDir);
+    if (projectDir) args.push(cliFlag("--project", projectDir));
     const incident = await runCliJson<Record<string, unknown>>(args, opts);
     const incidentId = asString(incident?.id);
     if (!incidentId) {

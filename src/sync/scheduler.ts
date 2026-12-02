@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,11 +27,20 @@ const LAUNCHD_LABELS = [
   "com.agent-evolver.evolve-weekly",
 ] as const;
 
-const WINDOWS_TASK_NAMES = [
-  "AgentEvolver\\Sync",
-  "AgentEvolver\\EvolveDaily",
-  "AgentEvolver\\EvolveWeekly",
-] as const;
+const WINDOWS_TASK_LABELS = ["Sync", "EvolveDaily", "EvolveWeekly"] as const;
+
+const normalizeWindowsPath = (dir: string) => path.win32.resolve(dir).toLowerCase();
+
+function windowsEvolverHome(paths: EvolverPaths): string | null {
+  const home = normalizeWindowsPath(paths.evolverHome);
+  return home === normalizeWindowsPath(path.join(paths.homeDir, ".agent-evolver")) ? null : home;
+}
+
+function windowsTaskNames(paths: EvolverPaths): string[] {
+  const custom = windowsEvolverHome(paths);
+  const suffix = custom ? "-" + createHash("sha256").update(custom).digest("hex").slice(0, 12) : "";
+  return WINDOWS_TASK_LABELS.map((label) => "\\AgentEvolver" + suffix + "\\" + label);
+}
 
 export interface SchedulerOptions {
   systemdUserDir?: string;
@@ -438,6 +448,18 @@ function schedulerRollback(message: string, failure: unknown, restore: (attempt:
     (failures.length ? " (restoration failed: " + failures.join("; ") + ")" : ""));
 }
 
+function systemdState(execute: (args: string[]) => string, verb: string, name: string): string {
+  try {
+    return execute([verb, name]).trim();
+  } catch (error) {
+    const { stdout, stderr, status } = error as { stdout?: Buffer | string; stderr?: Buffer | string; status?: number };
+    const state = stdout?.toString().trim();
+    if (state && status !== undefined) return state;
+    if (status !== undefined && /no such file|unit .* not found/i.test(stderr?.toString() ?? "")) return "not-found";
+    throw error;
+  }
+}
+
 function installSystemd(
   config: EvolverConfig,
   paths: EvolverPaths,
@@ -463,31 +485,56 @@ function installSystemd(
   ]);
   const filesWritten = definitions.map(({ file }) => file);
   const before = snapshotSchedulerFiles(filesWritten);
+  const timers = units.map(({ name }) => name + ".timer");
+  const states = new Map(timers.map((timer) => {
+    const enabled = systemdState(systemctl, "is-enabled", timer);
+    const active = systemdState(systemctl, "is-active", timer);
+    if (!["", "not-found", "enabled", "enabled-runtime", "disabled"].includes(enabled) ||
+        !["", "not-found", "active", "inactive", "failed"].includes(active)) {
+      throw new Error("Cannot safely reinstall systemd timer " + timer + " (" + enabled + ", " + active + ")");
+    }
+    return [timer, { enabled, active: active === "active" }];
+  }));
   const changed: string[] = [];
-  const enabled: string[] = [];
+  const attempted: string[] = [];
   try {
     for (const { file, contents } of definitions) {
       writeFileAtomic(file, contents);
       changed.push(file);
     }
     systemctl(["daemon-reload"]);
-    for (const u of units) {
-      const timer = u.name + ".timer";
+    for (const timer of timers) {
+      attempted.push(timer);
       systemctl(["enable", "--now", timer]);
-      enabled.push(timer);
     }
   } catch (err) {
     schedulerRollback("systemctl --user enable failed", err, (attempt) => {
-      for (const timer of enabled) {
-        if (before.get(path.join(dir, timer)) === undefined) attempt(() => systemctl(["disable", "--now", timer]));
+      for (const timer of attempted) {
+        const original = states.get(timer)!;
+        attempt(() => {
+          const active = systemdState(systemctl, "is-active", timer);
+          if (!original.active && active === "active") systemctl(["stop", timer]);
+        });
+        attempt(() => {
+          const enabled = systemdState(systemctl, "is-enabled", timer);
+          if (enabled === "enabled" && original.enabled !== "enabled") systemctl(["disable", timer]);
+        });
       }
       for (const file of changed) attempt(() => restoreSchedulerFile(file, before.get(file)));
       attempt(() => systemctl(["daemon-reload"]));
-      for (const u of units) {
-        const timer = u.name + ".timer";
-        if (before.get(path.join(dir, timer)) !== undefined) {
-          attempt(() => systemctl(["enable", "--now", timer]));
+      for (const timer of attempted) {
+        const original = states.get(timer)!;
+        if (original.enabled === "enabled" || original.enabled === "enabled-runtime") {
+          attempt(() => {
+            if (systemdState(systemctl, "is-enabled", timer) !== original.enabled) {
+              systemctl(["enable", ...(original.enabled === "enabled-runtime" ? ["--runtime"] : []), timer]);
+            }
+          });
         }
+        attempt(() => {
+          const active = systemdState(systemctl, "is-active", timer) === "active";
+          if (active !== original.active) systemctl([original.active ? "start" : "stop", timer]);
+        });
       }
     });
   }
@@ -684,6 +731,17 @@ ${scheduleXml}
 `;
 }
 
+function launchJobLoaded(execute: (args: string[]) => string, label: string): boolean {
+  try { return execute(["list", label]).trim().length > 0; }
+  catch (error) {
+    const { stderr, status } = error as { stderr?: Buffer | string; status?: number };
+    if (status === 113 || /could not find service|no such process|not loaded/i.test(stderr?.toString() ?? errMessage(error))) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 function installLaunchd(
   config: EvolverConfig,
   paths: EvolverPaths,
@@ -703,29 +761,46 @@ function installLaunchd(
 
   const filesWritten = specs.map(({ label }) => path.join(dir, label + ".plist"));
   const before = snapshotSchedulerFiles(filesWritten);
-  const changed: string[] = [];
-  const activated: string[] = [];
+  const domain = "gui/" + (process.getuid?.() ?? 0);
+  const overrides = launchctl(["print-disabled", domain]);
+  const states = specs.map(({ label }, i) => {
+    const disabled = [...overrides.matchAll(/"([^"]+)"\s*=>\s*(true|false|disabled|enabled)\b/g)]
+      .some((match) => match[1] === label && /^(true|disabled)$/.test(match[2]!));
+    const loaded = launchJobLoaded(launchctl, label);
+    if (loaded && before.get(filesWritten[i]!) === undefined) {
+      throw new Error("Cannot restore loaded launchd job without its plist: " + label);
+    }
+    return { disabled, loaded };
+  });
+  const changed: number[] = [];
+  const attemptedLoad = new Set<number>();
   const localWarnings: string[] = [];
   try {
     for (const [i, spec] of specs.entries()) {
       const file = filesWritten[i]!;
       const schedule = launchdScheduleXml(spec.cron, spec.fallbackInterval, spec.label);
       if (schedule.warning) localWarnings.push(schedule.warning);
-      if (before.get(file) !== undefined) {
-        // A plist can exist without a loaded job.
-        try { launchctl(["unload", "-w", file]); } catch { /* Load below verifies the new definition. */ }
-      }
-      changed.push(file);
+      const original = states[i]!;
+      changed.push(i);
+      if (original.loaded) launchctl(["unload", file]);
       writeFileAtomic(file, buildLaunchdPlist(spec.label, spec.args, config, paths, cliEntryPath, schedule.xml));
-      launchctl(["load", "-w", file]);
-      activated.push(file);
+      attemptedLoad.add(i);
+      launchctl(["load", ...(original.disabled ? ["-w"] : []), file]);
     }
   } catch (err) {
     schedulerRollback("launchctl load failed", err, (attempt) => {
-      for (const file of activated) attempt(() => launchctl(["unload", "-w", file]));
-      for (const file of changed) {
+      for (const i of changed.reverse()) {
+        const file = filesWritten[i]!;
+        const { label } = specs[i]!;
+        const original = states[i]!;
+        if (attemptedLoad.has(i)) attempt(() => {
+          if (launchJobLoaded(launchctl, label)) launchctl(["unload", file]);
+        });
         attempt(() => restoreSchedulerFile(file, before.get(file)));
-        if (before.get(file) !== undefined) attempt(() => launchctl(["load", "-w", file]));
+        if (original.loaded) attempt(() => {
+          if (!launchJobLoaded(launchctl, label)) launchctl(["load", ...(original.disabled ? ["-w"] : []), file]);
+        });
+        if (original.disabled && attemptedLoad.has(i)) attempt(() => launchctl(["disable", domain + "/" + label]));
       }
     });
   }
@@ -783,6 +858,75 @@ function windowsScheduleArgs(
   return fallback("unsupported field syntax");
 }
 
+type SchtasksExec = NonNullable<SchedulerOptions["schtasksExec"]>;
+
+function snapshotWindowsTask(schtasks: SchtasksExec, name: string): string | undefined {
+  let raw: string;
+  try { raw = schtasks(["/Query", "/TN", name, "/XML"]).trim(); }
+  catch (error) {
+    // Do not interpret a failed XML export of an existing task as absence.
+    try { schtasks(["/Query", "/TN", name]); }
+    catch { return undefined; }
+    throw new Error("Could not snapshot Windows task " + name + ": " + errMessage(error));
+  }
+  if (!raw) return undefined;
+  if (!/<Task(?:\s|>)/.test(raw)) throw new Error("Invalid XML snapshot for Windows task " + name);
+  return raw;
+}
+
+function decodeTaskXml(value: string): string {
+  const names: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+  return value.replace(/&(amp|lt|gt|quot|apos|#x[\da-f]+|#\d+);/gi, (full, entity: string) => {
+    if (!entity.startsWith("#")) return names[entity] ?? full;
+    const code = /^#x/i.test(entity) ? Number.parseInt(entity.slice(2), 16) : Number(entity.slice(1));
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : full;
+  });
+}
+
+function legacyWindowsTasks(paths: EvolverPaths, schtasks: SchtasksExec): Map<string, string> {
+  const home = windowsEvolverHome(paths);
+  const matches = new Map<string, string>();
+  if (home === null) return matches;
+  for (const label of WINDOWS_TASK_LABELS) {
+    const name = "\\AgentEvolver\\" + label;
+    const xml = snapshotWindowsTask(schtasks, name);
+    if (!xml) continue;
+    for (const [, exec] of xml.matchAll(/<Exec(?:\s[^>]*)?>([\s\S]*?)<\/Exec>/gi)) {
+      const argumentText = /<Arguments>([\s\S]*?)<\/Arguments>/i.exec(exec!)?.[1];
+      const commandText = /<Command>([\s\S]*?)<\/Command>/i.exec(exec!)?.[1];
+      // Task XML normally separates the executable and arguments. Also
+      // recognize an older action that stores the invocation in Command.
+      const words = [...decodeTaskXml(argumentText ?? commandText ?? "")
+        .matchAll(/(?:[^\s"]+|"[^"]*")+/g)].map(([word]) => word.replaceAll('"', ""));
+      let value: string | undefined;
+      for (let i = 0; i < words.length; i++) {
+        const word = words[i]!;
+        if (word === "--evolver-home") value = words[i + 1];
+        else if (word.startsWith("--evolver-home=")) value = word.slice("--evolver-home=".length);
+      }
+      if (value && path.win32.isAbsolute(value) && normalizeWindowsPath(value) === home) {
+        matches.set(name, xml);
+        break;
+      }
+    }
+  }
+  return matches;
+}
+
+function restoreWindowsTask(schtasks: SchtasksExec, name: string, xml: string): void {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-task-"));
+  try {
+    const file = path.join(dir, "task.xml");
+    // schtasks exports a UTF-16 document. Keep declaration and bytes in agreement.
+    const body = xml.replace(/^<\?xml[^?]*\?>\s*/i, "");
+    const declaration = '<?xml version="1.0" encoding="UTF-16"?>\r\n';
+    fs.writeFileSync(file, Buffer.from("\uFEFF" + declaration + body, "utf16le"));
+    schtasks(["/Create", "/TN", name, "/XML", file, "/F"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function installWindowsTask(
   config: EvolverConfig,
   paths: EvolverPaths,
@@ -791,34 +935,30 @@ function installWindowsTask(
   warnings: string[]
 ): SchedulerResult {
   const schtasks = requireExecutor(opts?.schtasksExec, defaultSchtasks, paths, opts, "schtasks");
+  const names = windowsTaskNames(paths);
   const specs = [
-    { name: WINDOWS_TASK_NAMES[0]!, args: "sync --quiet", cron: config.schedule.syncCron, fallback: ["/SC", "HOURLY", "/MO", "6"] },
-    { name: WINDOWS_TASK_NAMES[1]!, args: "evolve --mode daily", cron: config.schedule.dailyEvolveCron, fallback: ["/SC", "DAILY", "/ST", "03:00"] },
-    { name: WINDOWS_TASK_NAMES[2]!, args: "evolve --mode weekly", cron: config.schedule.weeklyEvolveCron, fallback: ["/SC", "WEEKLY", "/D", "SUN", "/ST", "04:00"] },
+    { name: names[0]!, args: "sync --quiet", cron: config.schedule.syncCron, fallback: ["/SC", "HOURLY", "/MO", "6"] },
+    { name: names[1]!, args: "evolve --mode daily", cron: config.schedule.dailyEvolveCron, fallback: ["/SC", "DAILY", "/ST", "03:00"] },
+    { name: names[2]!, args: "evolve --mode weekly", cron: config.schedule.weeklyEvolveCron, fallback: ["/SC", "WEEKLY", "/D", "SUN", "/ST", "04:00"] },
   ];
 
   const before = new Map<string, string>();
   for (const { name } of specs) {
-    let raw: string;
-    try { raw = schtasks(["/Query", "/TN", name, "/XML"]).trim(); }
-    catch (error) {
-      // Do not interpret a failed XML export of an existing task as absence.
-      let exists = false;
-      try { schtasks(["/Query", "/TN", name]); exists = true; } catch { /* Task unavailable. */ }
-      if (exists) throw new Error("Could not snapshot Windows task " + name + ": " + errMessage(error));
-      continue;
-    }
-    if (!raw) continue;
-    if (!/<Task(?:\s|>)/.test(raw)) throw new Error("Invalid XML snapshot for Windows task " + name);
-    before.set(name, raw);
+    const xml = snapshotWindowsTask(schtasks, name);
+    if (xml) before.set(name, xml);
   }
-  const normalized = (dir: string) => path.resolve(dir).toLowerCase();
-  const customHome = normalized(paths.evolverHome) !== normalized(path.join(paths.homeDir, ".agent-evolver"));
+  const legacy = legacyWindowsTasks(paths, schtasks);
+  const retiredLegacy: string[] = [];
+  const customHome = windowsEvolverHome(paths) !== null;
   const homeArg = customHome ? ' --evolver-home "' + paths.evolverHome + '"' : "";
   const registered: string[] = [];
   const attempted: string[] = [];
   const localWarnings: string[] = [];
   try {
+    for (const name of legacy.keys()) {
+      retiredLegacy.push(name);
+      schtasks(["/Delete", "/TN", name, "/F"]);
+    }
     for (const spec of specs) {
       const schedule = windowsScheduleArgs(spec.cron, spec.name, spec.fallback);
       if (schedule.warning) localWarnings.push(schedule.warning);
@@ -832,23 +972,12 @@ function installWindowsTask(
       for (const name of attempted) {
         const xml = before.get(name);
         if (xml !== undefined) {
-          attempt(() => {
-            const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-task-"));
-            try {
-              const file = path.join(dir, "task.xml");
-              // schtasks exports a UTF-16 document. Keep declaration and bytes in agreement.
-              const body = xml.replace(/^<\?xml[^?]*\?>\s*/i, "");
-              const declaration = '<?xml version="1.0" encoding="UTF-16"?>\r\n';
-              fs.writeFileSync(file, Buffer.from("\uFEFF" + declaration + body, "utf16le"));
-              schtasks(["/Create", "/TN", name, "/XML", file, "/F"]);
-            } finally {
-              fs.rmSync(dir, { recursive: true, force: true });
-            }
-          });
+          attempt(() => restoreWindowsTask(schtasks, name, xml));
         } else if (registered.includes(name)) {
           attempt(() => schtasks(["/Delete", "/TN", name, "/F"]));
         }
       }
+      for (const name of retiredLegacy) attempt(() => restoreWindowsTask(schtasks, name, legacy.get(name)!));
     });
   }
 
@@ -997,7 +1126,10 @@ export function uninstallScheduler(
 
   const removedTasks: string[] = [];
   if (includes("windows-task") && (platform === "win32" || Boolean(opts?.schtasksExec)) && schtasks) {
-    for (const name of WINDOWS_TASK_NAMES) {
+    const names = windowsTaskNames(paths);
+    try { names.push(...legacyWindowsTasks(paths, schtasks).keys()); }
+    catch { /* Unknown legacy ownership: leave those tasks untouched. */ }
+    for (const name of names) {
       try {
         schtasks(["/Delete", "/TN", name, "/F"]);
         removedTasks.push(name);
@@ -1132,7 +1264,8 @@ export function checkSchedulerHealth(
     const schtasks = opts?.schtasksExec ?? (allowHost ? defaultSchtasks : undefined);
     if (!schtasks) return null;
     let found = 0;
-    for (const name of WINDOWS_TASK_NAMES) {
+    const names = windowsTaskNames(paths);
+    for (const name of names) {
       try {
         schtasks(["/Query", "/TN", name]);
         found++;
@@ -1141,8 +1274,12 @@ export function checkSchedulerHealth(
         details.push(`${name}: not registered (or schtasks unavailable)`);
       }
     }
-    if (found === 0) return null;
-    return { ok: found === WINDOWS_TASK_NAMES.length, backend: "windows-task", details };
+    const legacy = legacyWindowsTasks(paths, schtasks);
+    if (found === 0 && legacy.size === 0) return null;
+    for (const name of legacy.keys()) {
+      details.push(name + (found > 0 ? ": duplicate legacy task for this evolver home" : ": legacy task requires migration"));
+    }
+    return { ok: found === names.length && legacy.size === 0, backend: "windows-task", details };
   };
 
   const inspectors = { systemd: inspectSystemd, cron: inspectCron, launchd: inspectLaunchd, "windows-task": inspectWindows };

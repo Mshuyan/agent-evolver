@@ -24,7 +24,9 @@ const SECRET_REGEXES: RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi,
 ];
 
-const SECRET_KEY_VALUE_RE = /(?<![\w"'-])(["']?)(password|passwd|secret|token|api[_-]?key|access[_-]?key)\1([ \t]*[:=][ \t]*)("(?:\\[^\r\n]|[^"\\\r\n]){6,}"|'[^'\r\n]{6,}'|[^\s'"<>,;()[\]{}]{6,})/gi;
+const SECRET_KEYS = "password|passwd|secret|token|api[_-]?key|access[_-]?key";
+const SECRET_KEY_RE = new RegExp("^(?:" + SECRET_KEYS + ")$", "i");
+const SECRET_KEY_VALUE_RE = /(?<![\w"'-])(--)?(["']?)(password|passwd|secret|token|api[_-]?key|access[_-]?key)\2([ \t]*[:=][ \t]*)(\[[^\]\r\n]*\]|"(?:\\[^\r\n]|[^"\\\r\n]){6,}"|'[^'\r\n]{6,}'|(?!\[)[^\s'"<>,;{}]{6,})/gi;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const IPV4_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b/g;
 const HIGH_ENTROPY_TOKEN_RE = /\b(?=[A-Za-z0-9_-]{32,}\b)(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9_-]{32,}\b/g;
@@ -90,11 +92,66 @@ export function containsUnmaskedHomePath(input: string): boolean {
   return input.search(UNKNOWN_POSIX_HOME_RE) !== -1 || input.search(UNKNOWN_WINDOWS_HOME_RE) !== -1;
 }
 
-export function containsUnmaskedSecretAssignment(input: string): boolean {
-  for (const match of input.matchAll(SECRET_KEY_VALUE_RE)) {
-    if (!/^["']<REDACTED:[^>]+>["']$/.test(match[4]!)) return true;
+function parseJsonContainer(input: string): object | null {
+  if (!/^\s*[\[{]/.test(input)) return null;
+  try { return JSON.parse(input) as object; }
+  catch { return null; }
+}
+
+const isUnmasked = (value: string): boolean => value.length >= 6 && !/^<REDACTED:[^>]+>$/.test(value);
+const unquoteSecret = (value: string): string => /^["']/.test(value) ? value.slice(1, -1) : value;
+
+function mapJsonStrings(value: unknown, map: (value: string, secret: boolean) => string, secret = false): unknown {
+  if (typeof value === "string") return map(value, secret);
+  if (Array.isArray(value)) return value.map((item) => mapJsonStrings(item, map, secret));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+      [key, mapJsonStrings(item, map, SECRET_KEY_RE.test(key))]));
   }
-  return false;
+  return value;
+}
+
+const EMBEDDED_ARRAY_ITEM_RE = /"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'/g;
+
+function mapPlainAssignments(input: string, map: (value: string) => string): string {
+  return input.replace(SECRET_KEY_VALUE_RE,
+    (full, prefix: string | undefined, quote: string, key: string, separator: string, rawValue: string) => {
+      if (rawValue.startsWith("[")) {
+        let changed = false;
+        const nextArray = rawValue.replace(EMBEDDED_ARRAY_ITEM_RE, (item) => {
+          const itemQuote = item[0]!;
+          const inner = unquoteSecret(item);
+          if (!isUnmasked(inner)) return item;
+          const masked = map(inner);
+          if (masked === inner) return item;
+          changed = true;
+          return itemQuote === '"' ? JSON.stringify(masked) : `'${masked}'`;
+        });
+        return changed ? (prefix ?? "") + quote + key + quote + separator + nextArray : full;
+      }
+      const value = unquoteSecret(rawValue);
+      if (!isUnmasked(value)) return full;
+      const masked = map(value);
+      return masked === value ? full : (prefix ?? "") + quote + key + quote + (quote || prefix ? separator : "=") + masked;
+    });
+}
+
+function mapSecretAssignments(input: string, map: (value: string) => string): string {
+  const json = parseJsonContainer(input);
+  if (!json) return mapPlainAssignments(input, map);
+  let changed = false;
+  const result = mapJsonStrings(json, (value, secret) => {
+    const next = secret ? (isUnmasked(value) ? map(value) : value) : mapPlainAssignments(value, map);
+    changed ||= next !== value;
+    return next;
+  });
+  return changed ? JSON.stringify(result) : input;
+}
+
+export function containsUnmaskedSecretAssignment(input: string): boolean {
+  let found = false;
+  mapSecretAssignments(input, (value) => { found = true; return value; });
+  return found;
 }
 
 export function redactProjectText(input: string, projectRoot: string, opts: RedactOptions): string {
@@ -121,11 +178,7 @@ export function redactText(input: string, opts: RedactOptions): string {
     }
     return `<REDACTED:SECRET_${n}>`;
   };
-  out = out.replace(SECRET_KEY_VALUE_RE, (full, quote: string, key: string, separator: string, rawValue: string) => {
-    const value = /^["']/.test(rawValue) ? rawValue.slice(1, -1) : rawValue;
-    if (/^<REDACTED:[^>]+>$/.test(value)) return full;
-    return quote ? `${quote}${key}${quote}${separator}${secretLabel(value)}` : `${key}=${secretLabel(value)}`;
-  });
+  out = mapSecretAssignments(out, secretLabel);
   for (const re of SECRET_REGEXES) out = out.replace(re, secretLabel);
   out = out.replace(HIGH_ENTROPY_TOKEN_RE, (full: string) => secretLabel(full));
 

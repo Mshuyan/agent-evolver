@@ -42,7 +42,7 @@ const LAUNCHD_LABELS = [
   "com.agent-evolver.evolve-daily",
   "com.agent-evolver.evolve-weekly",
 ];
-const WINDOWS_TASK_NAMES = ["AgentEvolver\\Sync", "AgentEvolver\\EvolveDaily", "AgentEvolver\\EvolveWeekly"];
+const WINDOWS_TASK_NAMES = ["\\AgentEvolver\\Sync", "\\AgentEvolver\\EvolveDaily", "\\AgentEvolver\\EvolveWeekly"];
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -207,7 +207,7 @@ function readClaudeSettings(file: string): {
 // 1. launchd generation
 // ---------------------------------------------------------------------------
 
-test("launchd: 3 plists with TZ env, StartInterval/StartCalendarInterval schedules, load -w per plist", () => {
+test("launchd: 3 plists with TZ env, StartInterval/StartCalendarInterval schedules, load per plist without changing the enable override", () => {
   const sb = makeSandbox();
   try {
     const config = makeConfig(sb.paths, ["claude"]);
@@ -259,8 +259,8 @@ test("launchd: 3 plists with TZ env, StartInterval/StartCalendarInterval schedul
     for (const label of LAUNCHD_LABELS) {
       const file = path.join(agentsDir, `${label}.plist`);
       assert.ok(
-        loadCalls.some((c) => c[1] === "-w" && c[2] === file),
-        `launchctl load -w missing for ${file}`
+        loadCalls.some((c) => c.length === 2 && c[1] === file),
+        `launchctl load missing for ${file}`
       );
     }
   } finally {
@@ -271,6 +271,80 @@ test("launchd: 3 plists with TZ env, StartInterval/StartCalendarInterval schedul
 // ---------------------------------------------------------------------------
 // 2. windows schtasks
 // ---------------------------------------------------------------------------
+
+
+test("custom Windows tasks migrate, detect and uninstall only same-home legacy entries", () => {
+  const sb = makeSandbox();
+  try {
+    const paths = resolvePaths({ homeDir: sb.paths.homeDir, evolverHome: path.join(sb.tmp, "Custom & State") });
+    const config = makeConfig(paths, ["claude"]);
+    const tasks = new Map<string, string>();
+    const [legacySync, defaultDaily, otherWeekly] = WINDOWS_TASK_NAMES;
+    const xml = (args: string) => '<Task><Actions><Exec><Command>node.exe</Command><Arguments>' +
+      args + '</Arguments></Exec></Actions></Task>';
+    const sameHome = xml('fixture.js sync --evolver-home &quot;' +
+      paths.evolverHome.toUpperCase().replaceAll("\\", "/").replaceAll("&", "&amp;") + '/.&quot;');
+    const defaultHome = xml('fixture.js evolve --mode daily');
+    const otherHome = xml('fixture.js evolve --mode weekly --evolver-home &quot;C:/other-state&quot;');
+    tasks.set(legacySync!, sameHome);
+    tasks.set(defaultDaily!, defaultHome);
+    tasks.set(otherWeekly!, otherHome);
+    let reject = true;
+    let created = 0;
+    const schtasks = (args: string[]): string => {
+      const [op, , name] = args;
+      assert.ok(name);
+      const query = tasks.get(name);
+      if (op === "/Query") {
+        if (!query) throw new Error("fixture task not found");
+        return args.includes("/XML") ? query : "registered";
+      }
+      if (op === "/Delete") {
+        if (!tasks.delete(name)) throw new Error("fixture task not found");
+        return "";
+      }
+      if (op === "/Create") {
+        if (args.includes("/XML")) {
+          const content = fs.readFileSync(args[args.indexOf("/XML") + 1]!, "utf16le");
+          assert.match(content, /encoding="UTF-16"/);
+          tasks.set(name, content.slice(content.indexOf("<Task")));
+        } else {
+          if (reject && ++created === 2) throw new Error("fixture create failure");
+          tasks.set(name, xml("fixture arguments"));
+        }
+        return "";
+      }
+      throw new Error("Unexpected schtasks call");
+    };
+    const opts = { platform: "win32" as const, backend: "windows-task" as const, paths, schtasksExec: schtasks,
+      cliEntryPath: FAKE_CLI, crontabRead: forbidden("crontab"), crontabWrite: forbidden("crontab"),
+      systemctlExec: forbidden("systemctl"), launchctlExec: forbidden("launchctl") };
+    assert.equal(installScheduler(config, paths, opts).backend, "none");
+    assert.deepEqual([...tasks], [[defaultDaily, defaultHome], [otherWeekly, otherHome], [legacySync, sameHome]]);
+    reject = false;
+    const installed = installScheduler(config, paths, opts);
+    assert.equal(installed.backend, "windows-task");
+    assert.equal(installed.tasks?.length, 3);
+    assert.equal(tasks.has(legacySync!), false);
+    assert.equal(checkSchedulerHealth(config, opts).ok, true);
+    tasks.set(legacySync!, sameHome);
+    const duplicate = checkSchedulerHealth(config, opts);
+    assert.equal(duplicate.ok, false);
+    assert.match(duplicate.details.join("\n"), /duplicate legacy task/);
+    assert.deepEqual(uninstallScheduler(paths, opts).removedTasks, [...installed.tasks!, legacySync]);
+    assert.deepEqual([...tasks], [[defaultDaily, defaultHome], [otherWeekly, otherHome]]);
+
+    const equalsHome = xml('fixture.js sync --evolver-home=&quot;' +
+      paths.evolverHome.toUpperCase().replaceAll("\\", "/").replaceAll("&", "&amp;") + '/.&quot;');
+    tasks.set(legacySync!, equalsHome);
+    assert.equal(installScheduler(config, paths, opts).backend, "windows-task");
+    assert.equal(tasks.has(legacySync!), false);
+    tasks.set(legacySync!, equalsHome);
+    assert.equal(checkSchedulerHealth(config, opts).ok, false);
+    assert.deepEqual(uninstallScheduler(paths, opts).removedTasks, [...installed.tasks!, legacySync]);
+    assert.deepEqual([...tasks], [[defaultDaily, defaultHome], [otherWeekly, otherHome]]);
+  } finally { cleanupSandbox(sb); }
+});
 
 test("windows-task: 3 /Create with schedules and quoted /TR, uninstall /Delete, rollback on 3rd failure", () => {
   const sb = makeSandbox();
@@ -294,9 +368,9 @@ test("windows-task: 3 /Create with schedules and quoted /TR, uninstall /Delete, 
     assert.equal(creates.length, 3);
     const byName = new Map(creates.map((c) => [c[2], c]));
     const expectations: Array<[string, string, string]> = [
-      ["AgentEvolver\\Sync", "/SC HOURLY /MO 6 /ST 00:00", "sync --quiet"],
-      ["AgentEvolver\\EvolveDaily", "/SC DAILY /ST 03:00", "evolve --mode daily"],
-      ["AgentEvolver\\EvolveWeekly", "/SC WEEKLY /D SUN /ST 04:00", "evolve --mode weekly"],
+      ["\\AgentEvolver\\Sync", "/SC HOURLY /MO 6 /ST 00:00", "sync --quiet"],
+      ["\\AgentEvolver\\EvolveDaily", "/SC DAILY /ST 03:00", "evolve --mode daily"],
+      ["\\AgentEvolver\\EvolveWeekly", "/SC WEEKLY /D SUN /ST 04:00", "evolve --mode weekly"],
     ];
     for (const [name, schedule, args] of expectations) {
       const call = byName.get(name);
@@ -356,7 +430,7 @@ test("windows-task: 3 /Create with schedules and quoted /TR, uninstall /Delete, 
     assert.ok(fres.warnings.some((w) => w.includes("No OS scheduler backend available")));
     assert.equal(frec.calls.filter((c) => c[0] === "/Create").length, 3);
     const rollbackDeletes = frec.calls.filter((c) => c[0] === "/Delete");
-    assert.deepEqual(rollbackDeletes.map((c) => c[2]), ["AgentEvolver\\Sync", "AgentEvolver\\EvolveDaily"]);
+    assert.deepEqual(rollbackDeletes.map((c) => c[2]), ["\\AgentEvolver\\Sync", "\\AgentEvolver\\EvolveDaily"]);
     for (const d of rollbackDeletes) assert.ok(d.includes("/F"));
   } finally {
     cleanupSandbox(sb);
@@ -820,7 +894,10 @@ test("Antigravity hooks: merge preserves unrelated keys; corrupt hooks.json refu
         {
           "user-plugin": userPlugin,
           "agent-evolver-sync": {
-            SessionStart: [{ type: "command", command: "old-stale-command" }],
+            SessionStart: [
+              { type: "command", id: "agent-evolver-sync", command: "old-stale-command" },
+              { type: "command", command: "echo same-group-user-hook" },
+            ],
             extraUserKey: 42,
           },
         },
@@ -851,11 +928,12 @@ test("Antigravity hooks: merge preserves unrelated keys; corrupt hooks.json refu
     };
     assert.deepEqual(merged["user-plugin"], userPlugin);
     assert.equal(merged["agent-evolver-sync"].extraUserKey, 42);
-    assert.equal(merged["agent-evolver-sync"].SessionStart.length, 1);
+    assert.equal(merged["agent-evolver-sync"].SessionStart.length, 2);
+    assert.equal(merged["agent-evolver-sync"].SessionStart[0]!.command, "echo same-group-user-hook");
     const quoteArg = (value: string) =>
       process.platform === "win32" ? `"${value}"` : `'${value.replaceAll("'", "'\\''")}'`;
-    assert.equal(merged["agent-evolver-sync"].SessionStart[0]!.command, `${quoteArg(process.execPath)} ${quoteArg(scriptPath)}`);
-    assert.equal(merged["agent-evolver-sync"].SessionStart[0]!.timeout, 5);
+    assert.equal(merged["agent-evolver-sync"].SessionStart[1]!.command, `${quoteArg(process.execPath)} ${quoteArg(scriptPath)}`);
+    assert.equal(merged["agent-evolver-sync"].SessionStart[1]!.timeout, 5);
 
     // corrupt existing hooks.json: throws, file untouched
     const corruptDir = path.join(sb.tmp, "plugin-corrupt");
@@ -892,8 +970,7 @@ test("offline sync: unreachable remote falls back to local pack and still comple
     const sub = subscribePack(upstream, config, sb.paths);
     assert.equal(sub.skipped, false);
     assert.equal(sub.version, "1.0.0");
-    // One pulling sync converges the remote fingerprint (annotated tag hash),
-    // so the later offline fallback (local HEAD hash) is a real state change.
+    // One pulling sync records the remote branch HEAD independently of the latest tag.
     const converge = syncNow(config, sb.paths);
     assert.equal(converge.skipped, false);
 

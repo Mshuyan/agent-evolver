@@ -385,6 +385,15 @@ const fixtureInspection = {
   rollbackTags: ["v1.1.0", "v1.2.0"],
 };
 
+test("keeps optional rollback exclusion ranges in the inspected manifest", async (t) => {
+  const revertedVersionRanges = [{ after: "1.0.0", before: "1.2.0" }];
+  const fixture = { ...fixtureInspection, manifest: { ...fixtureInspection.manifest, revertedVersionRanges } };
+  const opts = await makeCliFixture(t, "console.log(JSON.stringify(" + JSON.stringify(fixture) + "));");
+  const result = evolverInspectRpc.output.parse(await inspectEvolverMethodology(opts));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.manifest?.revertedVersionRanges, revertedVersionRanges);
+});
+
 test("validates inspect output and attaches full managed retros without dropping the CLI summary", async (t) => {
   const opts = await makeCliFixture(t, [
     'if (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(["inspect"])) process.exit(1);',
@@ -419,9 +428,9 @@ test("applies only the requested review or CLI default, and reports success only
     'const review = ' + JSON.stringify(fixtureReviewPath) + ';',
     'const base = { ok:true, appliedVersion:"1.3.0", reviewArtifactPath:review, reviewBranch:null, synced:true };',
     'if (cmd !== "review" || sub !== "apply") process.exit(1);',
-    'if (args.length === 0 || (args.length === 2 && args[0] === "--review" && args[1] === review) ||',
+    'if (args.length === 0 || (args.length === 1 && args[0] === "--review=" + review) ||',
     '    (args.length === 1 && args[0] === "--review=-fixture.json")) console.log(JSON.stringify(base));',
-    'else if (args[1] === "unsynced.json") console.log(JSON.stringify({ ...base, synced: false }));',
+    'else if (args[0] === "--review=unsynced.json") console.log(JSON.stringify({ ...base, synced: false }));',
     'else { console.error("No matching pending global review"); process.exit(1); }',
   ].join("\n"));
   for (const input of [{}, { reviewPath: fixtureReviewPath }, { reviewPath: "-fixture.json" }]) {
@@ -447,7 +456,7 @@ test("lists global approval log entries using the Wave 6A review command filter"
     summary: "Applied and synced", versionAfter: "1.3.0",
   };
   const opts = await makeCliFixture(t, [
-    'if (process.argv.slice(2).join(" ") !== "logs --command review") process.exit(1);',
+    'if (process.argv.slice(2).join(" ") !== "logs --command=review") process.exit(1);',
     "console.log(JSON.stringify(" + JSON.stringify({ ok: true, logFile: "runs.jsonl", total: 1, entries: [log] }) + "));",
   ].join("\n"));
   const result = await getEvolverLogs({ command: "review" }, opts);
@@ -487,7 +496,7 @@ const MOCK_CLI_SOURCE = [
   "import { writeFileSync } from 'node:fs';",
   "const args = process.argv.slice(2);",
   "const cmd = args[0];",
-  "const flag = (name) => { const i = args.indexOf(name); return i === -1 ? undefined : args[i + 1]; };",
+  "const flag = (name) => args.find(arg => arg.startsWith(name+'='))?.slice(name.length+1) ?? (args.includes(name) ? args[args.indexOf(name)+1] : undefined);",
   "if (cmd === 'record-mistake') {",
   "  const summary = flag('--summary');",
   "  if (summary === 'FAIL') { process.stderr.write('Error: mock record failure\\n'); process.exit(1); }",
@@ -804,9 +813,10 @@ test("resolveCliEntry: explicit override, bundled dist/cli.js, PATH probe, and c
     assert.equal(missing.ok, false);
     if (!missing.ok) assert.match(missing.error, /未找到 agent-evolver CLI/);
 
-    // A non-existent explicit override falls through to the bundled candidate.
-    const fallthrough = resolveCliEntry(path.join(root, "does-not-exist.mjs"), { evolverHome: root, moduleDirs: [moduleDir], pathEnv: "" });
-    assert.equal(fallthrough.ok, true);
+    // An invalid explicit override is authoritative even with a bundle present.
+    const invalid = resolveCliEntry(path.join(root, "does-not-exist.mjs"), { evolverHome: root, moduleDirs: [moduleDir], pathEnv: "" });
+    assert.equal(invalid.ok, false);
+    if (!invalid.ok) assert.match(invalid.error, /Configured cliPath/);
   } finally {
     for (const [key, value] of Object.entries(userBins)) {
       if (value === undefined) delete process.env[key];
@@ -1432,6 +1442,180 @@ test("createEvolverTools executes callbacks and returns structured errors", asyn
 
 const boundDigest = "a".repeat(64);
 
+test("explicit missing cliPath is an error even when a runtime CLI is available", async (t) => {
+  const opts = await makeCliFixture(t, "console.log('{}');");
+  await mkdir(path.join(opts.evolverHome, "private"), { recursive: true });
+  await writeFile(path.join(opts.evolverHome, "private", "runtime.json"),
+    JSON.stringify({ schemaVersion: 1, cliEntryPath: opts.cliPath }));
+  const options = { evolverHome: opts.evolverHome, moduleDirs: [], pathEnv: "" };
+  assert.equal(resolveCliEntry(undefined, options).ok, true);
+  const cliPath = path.join(opts.evolverHome, "missing.mjs");
+  const resolution = resolveCliEntry(cliPath, options);
+  assert.equal(resolution.ok, false);
+  if (!resolution.ok) assert.match(resolution.error, /Configured cliPath.*missing\.mjs/);
+  await assert.rejects(runCliJson(["sync"], { ...opts, cliPath }), /Configured cliPath/);
+});
+
+test("mutating RPCs refuse both unreadable and invalid settings before spawning a CLI", async (t) => {
+  const opts = await makeCliFixture(t, "import fs from 'node:fs'; fs.writeFileSync(new URL('invoked', import.meta.url), 'unexpected');");
+  await mkdir(path.join(opts.evolverHome, "private"), { recursive: true });
+  await writeFile(path.join(opts.evolverHome, "private", "runtime.json"),
+    JSON.stringify({ schemaVersion: 1, cliEntryPath: opts.cliPath }));
+  const previousHome = process.env.AGENT_EVOLVER_HOME;
+  process.env.AGENT_EVOLVER_HOME = opts.evolverHome;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.AGENT_EVOLVER_HOME;
+    else process.env.AGENT_EVOLVER_HOME = previousHome;
+  });
+  const handlers = new Map<string, (input: unknown, context: { paseo: PaseoApi }) => Promise<unknown>>();
+  let unreadable = true;
+  const dispose = contribute({
+    registerSettings: () => ({ read: async () => {
+      if (unreadable) throw new Error("Fixture unavailable");
+      return { status: "invalid", revision: "fixture", error: "Bad settings" };
+    } }),
+    addHook: () => () => {},
+    handle: (contract: { name: string }, handler: (typeof handlers extends Map<string, infer H> ? H : never)) =>
+      handlers.set(contract.name, handler),
+  } as unknown as Parameters<typeof contribute>[0]);
+  t.after(dispose);
+  const targets: Array<[string, unknown]> = [
+    ["sync", {}], ["record-mistake", { summary: "Fixture" }], ["config-save", { patch: {} }],
+    ["subscribe", { remoteUrl: "fixture", installScheduler: false }],
+    ["evolve", { action: "start", mode: "daily", scope: "global" }],
+    ["rollback", { reason: "Fixture" }], ["scheduler", { action: "uninstall" }],
+    ...(["enable", "disable", "apply", "rollback", "uninstall"].map((action): [string, unknown] =>
+      ["project", { action, dirOrId: "fixture" }])),
+    ["review-apply", {}],
+  ];
+  for (const invalid of [false, true]) {
+    unreadable = !invalid;
+    for (const [name, input] of targets) {
+      const handler = handlers.get("evolver." + name);
+      assert.ok(handler, name);
+      await assert.rejects(handler(input, { paseo: makeFakePaseo() }), /插件设置.*操作已停止/);
+    }
+  }
+  await assert.rejects(readFile(path.join(path.dirname(opts.cliPath), "invoked")), { code: "ENOENT" });
+});
+
+test("bridges option-like free text as one argument per value", async (t) => {
+  const opts = await makeCliFixture(t, [
+    "import fs from 'node:fs';",
+    "const args = process.argv.slice(2);",
+    "fs.writeFileSync(new URL('argv.json', import.meta.url), JSON.stringify(args));",
+    "if (args[0] === 'record-mistake') console.log(JSON.stringify({ id:'fixture-id' }));",
+    "if (args[0] === 'rollback') console.log(JSON.stringify({ rollback:{ restoredFromTag:'v1.0.0' } }));",
+    "if (args[0] === 'project') console.log('{}');",
+  ].join("\n"));
+  const argv = async () => JSON.parse(await readFile(path.join(path.dirname(opts.cliPath), "argv.json"), "utf8"));
+  assert.equal((await recordMistake({ summary: "--dry-run", severity: "normal", context: "-literal --force", source: "-source",
+    principle: "-rule", sessionId: "--session", scope: "project", projectDir: "-project" }, opts)).ok, true);
+  assert.deepEqual(await argv(), ["record-mistake", "--summary=--dry-run", "--severity", "normal", "--source=-source",
+    "--principle=-rule", "--session-id=--session", "--context=-literal --force", "--scope", "project", "--project=-project"]);
+  assert.equal((await runEvolverRollback({ toTag: "-revision", reason: "--literal reason" }, opts)).ok, true);
+  assert.deepEqual(await argv(), ["rollback", "--to=-revision", "--reason=--literal reason"]);
+  assert.equal((await manageEvolverProject({ action: "enable", dir: "-project", name: "--label" }, opts)).ok, true);
+  assert.deepEqual(await argv(), ["project", "enable", "--project=-project", "--name=--label"]);
+});
+
+test("online hosts share the deadline including discovery, without blocking a fast host", async (t) => {
+  const opts = await makeCliFixture(t, "console.log(JSON.stringify({ skipped:false,version:'1.0.0',syncedTargets:[] }));");
+  const closed: string[] = [];
+  const result = await syncMethodology({ ...opts, pushHosts: true, timeoutMs: 650, pollIntervalMs: 1 }, {
+    hosts: {
+      list: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        return { hosts: ["slow-a", "fast", "slow-b"].map((serverId) => hostEntry({ serverId })) };
+      },
+      client: async (id: string) => ({
+        workspaces: { list: async () => ({ entries: [{ id: "fixture" }] }) },
+        terminals: { create: async () => ({
+          capture: async () => {
+            if (id !== "fast") await new Promise((resolve) => setTimeout(resolve, 400));
+            return { lines: [JSON.stringify({ skipped: false, pulled: false, version: "1.0.0", syncedTargets: [] })] };
+          },
+          kill: async () => { closed.push(id); },
+        }) },
+      }),
+    },
+  } as unknown as PaseoApi);
+  assert.equal(result.ok, true, result.error ?? undefined);
+  assert.deepEqual(result.hostReport?.hosts.map((host) => [host.serverId, host.dispatched, host.ok]),
+    [["slow-a", true, false], ["fast", true, true], ["slow-b", true, false]]);
+  assert.match(result.hostReport?.hosts[0]?.detail ?? "", /共享时限/);
+  assert.deepEqual(closed.sort(), ["fast", "slow-a", "slow-b"]);
+});
+
+test("AbortSignal stops in-flight fan-out and reaps a terminal that arrives after cancellation", async (t) => {
+  const opts = await makeCliFixture(t, "console.log(JSON.stringify({ skipped:false,version:'1.0.0',syncedTargets:[] }));");
+  const controller = new AbortController();
+  let start!: () => void;
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let closed!: () => void;
+  const cleanedUp = new Promise<void>((resolve) => { closed = resolve; });
+  let captures = 0;
+  let unexpected = 0;
+  const running = syncMethodology({ ...opts, signal: controller.signal, pushHosts: true, timeoutMs: 2_000 }, {
+    hosts: {
+      list: async () => ({ hosts: ["late-terminal", "late-list"].map((serverId) => hostEntry({ serverId })) }),
+      client: async (id: string) => ({
+        workspaces: { list: async () => {
+          if (id === "late-list") await released;
+          return { entries: [{ id: "fixture" }] };
+        } },
+        terminals: { create: async () => {
+          if (id === "late-list") unexpected++;
+          start();
+          await released;
+          return { capture: async () => { captures++; return { lines: [] }; }, kill: async () => { closed(); } };
+        } },
+      }),
+    },
+  } as unknown as PaseoApi);
+  await Promise.race([started, running.then(() => assert.fail("Remote terminal was not requested"))]);
+  controller.abort();
+  const result = await running;
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.hostReport?.hosts.map((host) => host.ok), [false, false]);
+  assert.ok(result.hostReport?.hosts.every((host) => host.detail?.includes("已取消")));
+  release();
+  await cleanedUp;
+  assert.equal(captures, 0);
+  assert.equal(unexpected, 0);
+});
+
+test("isolates legacy and malformed pending reviews and keeps title optional", async (t) => {
+  const opts = await makeCliFixture(t, "");
+  const directory = path.join(opts.evolverHome, "private", "projects", "fixture", "reviews");
+  await mkdir(directory, { recursive: true });
+  const legacy = path.join(directory, "legacy.json");
+  const broken = path.join(directory, "broken.json");
+  const principle = { id: "PP-TEST-01", action: "promote" };
+  await writeFile(legacy, JSON.stringify({ projectId: "fixture", newVersion: "1.3.0",
+    proposal: { principleChanges: [null, principle] } }));
+  await writeFile(broken, "not JSON");
+  const current = { reviewArtifactPath: path.join(directory, "current.json"), version: "1.4.0", principles: [principle] };
+  const status = { project: { id: "fixture", name: "Fixture", rootPath: opts.evolverHome, enabled: true,
+    publishMode: "review", syncClaudeProjectRules: false, syncSkills: true }, manifest: null, packVersion: "1.2.0",
+    snapshots: [], latestScorecard: null, pendingReviews: [broken, null, legacy, current], pendingReviewsCount: 4 };
+  const global = { ...fixtureReview, proposal: { principleChanges: [{ id: "P-VERF-01", action: "promote" }] } };
+  await writeFile(opts.cliPath, "console.log(JSON.stringify(process.argv[2] === 'inspect' ? " +
+    JSON.stringify({ ...fixtureInspection, pendingReviews: [null, { ...global, version: 42 }, global] }) +
+    " : " + JSON.stringify(status) + "));");
+  const inspected = await inspectEvolverMethodology(opts);
+  assert.equal(inspected.ok, true, inspected.error ?? undefined);
+  assert.equal(inspected.pendingReviews.length, 1);
+  assert.deepEqual(inspected.pendingReviews[0]?.proposal.principleChanges, [{ id: "P-VERF-01", action: "promote" }]);
+  const details = projectDetailsSchema.parse((await manageEvolverProject({ action: "status", dir: "fixture" }, opts)).data);
+  assert.equal(details.pendingReviewsCount, 2);
+  assert.deepEqual(details.reviewSummaries?.map((entry) => [entry.path, entry.principles]), [
+    [legacy, [principle]], [current.reviewArtifactPath, [principle]],
+  ]);
+});
+
 test("Wave 11B bridges both review digests, project scope preference, and pending review metadata", async (t) => {
   const pending = { ...fixtureReview, contentSha256: boundDigest, baseVersion: "1.2.0" };
   const projectReview = {
@@ -1451,13 +1635,13 @@ test("Wave 11B bridges both review digests, project scope preference, and pendin
     'const requireArgs = expected => { if (JSON.stringify(args) !== JSON.stringify(expected)) process.exit(2); };',
     'if (args[0] === "inspect") out(' + JSON.stringify({ ...fixtureInspection, pendingReviews: [pending] }) + ');',
     'if (args[0] === "review") { requireArgs(' + JSON.stringify(
-      ["review", "apply", "--review", fixtureReviewPath, "--digest", boundDigest]) + ');',
+      ["review", "apply", "--review=" + fixtureReviewPath, "--digest=" + boundDigest]) + ');',
     'out(' + JSON.stringify({ ok: true, appliedVersion: "1.3.0", reviewArtifactPath: fixtureReviewPath, reviewBranch: null, synced: true }) + '); }',
     'if (args[0] === "project" && args[1] === "status") out(' + JSON.stringify(projectStatus) + ');',
     'if (args[0] === "project" && args[1] === "apply") { requireArgs(' + JSON.stringify(
-      ["project", "apply", "--project", "fixture", "--review", fixtureReviewPath, "--digest", boundDigest]) + '); out({args}); }',
+      ["project", "apply", "--project=fixture", "--review=" + fixtureReviewPath, "--digest=" + boundDigest]) + '); out({args}); }',
     'if (args[0] === "project" && args[1] === "enable") { requireArgs(' + JSON.stringify(
-      ["project", "enable", "--project", "fixture", "--keep-default-scope"]) + '); out({args}); }',
+      ["project", "enable", "--project=fixture", "--keep-default-scope"]) + '); out({args}); }',
   ].join("\n"));
   assert.equal(evolverConfigSchema.parse({ projects: { crossProjectPromoteMinProjects: 1 } }).projects.crossProjectPromoteMinProjects, 1);
   assert.equal(evolverReviewApplyRpc.input.safeParse({ expectedDigest: "wrong" }).success, false);
@@ -1621,4 +1805,14 @@ test("Wave 11B Paseo UI guards approval identity and displays save failures with
   assert.match(settings!, /toast\.error\(settings\.saveError\)/);
   assert.match(settings!, /<SettingsRow[^>]*error=\{settings\.saveError\}/);
   assert.match(core!, /仅项目（全部已启用）/);
+});
+
+test("runEvolverRollback surfaces incomplete targets in summary", async (t) => {
+  const opts = await makeCliFixture(t,
+    'console.log(JSON.stringify({ rollback: { restoredFromTag: "v1.2.3", newVersion: "1.2.5" }, ' +
+    'synced: { skipped: false, incompleteTargets: ["shared-agents", "claude"] } }));');
+  const res = await runEvolverRollback({ toTag: "v1.2.3", reason: "fixture partial" }, opts);
+  assert.equal(res.ok, true);
+  assert.equal(res.rolledBackTo, "v1.2.3");
+  assert.match(res.summary, /部分目标未完全同步：shared-agents, claude/);
 });

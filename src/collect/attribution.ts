@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
-import type { DeploymentRecord } from "../types.js";
+import type { DeploymentRecord, ProjectPackManifest } from "../types.js";
 import { readJsonl } from "../utils/fs.js";
 
 /**
@@ -30,6 +30,19 @@ export function loadDeployments(
     .filter((r) => Boolean(r.version && r.deployedAt))
     .filter((r) => matchesHost(r, wanted))
     .sort((a, b) => Date.parse(a.deployedAt) - Date.parse(b.deployedAt));
+}
+
+/**
+ * A live project manifest is evidence only from its own publication time.
+ * Use it for freshly enabled/legacy projects without a deployment ledger,
+ * never to backfill the version of sessions already underway.
+ */
+export function projectExposureDeployments(
+  deployments: DeploymentRecord[],
+  manifest?: Pick<ProjectPackManifest, "packVersion" | "updatedAt"> | null,
+): DeploymentRecord[] {
+  if (deployments.length || !manifest || !Number.isFinite(Date.parse(manifest.updatedAt))) return deployments;
+  return [{ host: "", version: manifest.packVersion, deployedAt: manifest.updatedAt, targets: [] }];
 }
 
 /**

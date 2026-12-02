@@ -492,7 +492,7 @@ test("record-mistake and doctor use project-private data, and the CLI validates 
     assert.match(check?.detail ?? "", /Missing project.*missing project directory/);
     const invalid = runCli(["evolve", "--scope", "--dry-run"]);
     assert.equal(invalid.status, 1);
-    assert.match(invalid.stderr, /Invalid --scope/);
+    assert.match(invalid.stderr, /--scope requires a value/);
     assert.equal(runCli(["record-mistake", "--summary", "invalid", "--scope", "all"]).status, 1);
     const legacy = runCli(["evolve", "--scope", "global", "--dry-run"]);
     assert.equal(legacy.status, 0, legacy.stderr);

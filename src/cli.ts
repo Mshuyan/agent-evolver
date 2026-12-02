@@ -29,12 +29,12 @@ import {
   VALID_TARGET_NAMES,
 } from "./config.js";
 import { evaluateVersionEfficacy } from "./evolve/eval.js";
-import { applyGlobalReview, inspectGlobalPack, listGlobalReviews, runEvolve, runScopedEvolve, withGlobalEvolutionLock } from "./evolve/evolver.js";
+import { applyGlobalReview, inspectGlobalPack, listGlobalReviews, runEvolve, runScopedEvolve } from "./evolve/evolver.js";
 import { lintPack } from "./pack/lint.js";
 import { rollbackPack } from "./pack/publish.js";
 import { expandTilde, resolvePaths, resolveProjectRepoPaths } from "./paths.js";
 import { checkSchedulerHealth, installScheduler, uninstallScheduler } from "./sync/scheduler.js";
-import { subscribePack, syncNow } from "./sync/syncer.js";
+import { subscribePack, syncNow, withPackWriteLock } from "./sync/syncer.js";
 import { uninstallTargets } from "./sync/targets.js";
 import type { EvolutionScope, RunLogCommand, RunLogEntry, SchedulerBackend } from "./types.js";
 import { readJson } from "./utils/fs.js";
@@ -89,8 +89,11 @@ function parseArgs(argv: string[]): ParsedFlags {
           } else {
             flags[key] = true;
           }
-        } else if (textOptions.has(key) && next !== undefined &&
-            (freeText.has(key) || !next.startsWith("-") || (key === "limit" && /^-\d+$/.test(next)))) {
+        } else if (textOptions.has(key)) {
+          if (next === undefined || next.startsWith("--") ||
+              (next.startsWith("-") && !freeText.has(key) && !(key === "limit" && /^-\d+$/.test(next)))) {
+            throw new Error("--" + key + " requires a value");
+          }
           flags[key] = next;
           i++;
         } else {
@@ -259,7 +262,9 @@ async function main(): Promise<void> {
 
   const trigger = resolveRunTrigger(flags.trigger);
   const paths = resolvePaths({ evolverHome: textFlag(flags, "evolver-home") });
-  let config = loadConfig(paths);
+  if (cmd === "init") rejectUnsupportedDryRun(flags, "init");
+  const initializeConfig = cmd === "init" && (Boolean(flags.force) || !fs.existsSync(paths.configFile));
+  let config = initializeConfig ? createDefaultConfig(paths) : loadConfig(paths);
   const cliEntryPath = fileURLToPath(import.meta.url);
   const runtime = () => recordRuntimeMetadata(paths, { cliEntryPath, packageVersion: readPackageVersion() });
   const globalVersion = () => versionAt(path.join(expandTilde(config.pack.localRepo, paths.homeDir), "manifest.json"));
@@ -314,11 +319,7 @@ async function main(): Promise<void> {
 
   switch (cmd) {
     case "init": {
-      rejectUnsupportedDryRun(flags, "init");
-      if (!fs.existsSync(paths.configFile) || flags.force) {
-        config = createDefaultConfig(paths);
-        saveConfig(paths, config);
-      }
+      if (initializeConfig) saveConfig(paths, config);
       let schedInfo = "skipped (--no-scheduler)";
       runtime();
       if (flags.scheduler !== false) {
@@ -441,7 +442,7 @@ async function main(): Promise<void> {
       const dryRun = Boolean(flags["dry-run"]);
       const res = await logRun("sync", { disabled: dryRun, runtime: true }, (log) => {
         if (dryRun) {
-          return { skipped: true, reason: "dry-run", pulled: false, version: globalVersion(), syncedTargets: [] };
+          return { skipped: true, reason: "dry-run", pulled: false, version: globalVersion(), syncedTargets: [], incompleteTargets: [], skippedTargets: [] };
         }
         const synced = syncNow(config, paths, {
           ifStale: Boolean(flags["if-stale"]),
@@ -550,7 +551,7 @@ async function main(): Promise<void> {
 
     case "uninstall": {
       rejectUnsupportedDryRun(flags, "uninstall");
-      const tgt = uninstallTargets(paths);
+      const tgt = withPackWriteLock(config, paths, () => uninstallTargets(paths));
       const sched = uninstallScheduler(paths);
       if (!flags["keep-config"] && fs.existsSync(paths.configFile)) {
         fs.rmSync(paths.configFile, { force: true });
@@ -571,6 +572,10 @@ async function main(): Promise<void> {
         });
         log.summary = "Collected " + collected.sessionsCollected + " session(s) and " +
           collected.incidentsCreated + " incident(s)";
+        if (collected.failedSources.length) {
+          log.status = "warn";
+          log.details = { failedSources: collected.failedSources };
+        }
         return collected;
       });
       process.stdout.write(
@@ -580,6 +585,7 @@ async function main(): Promise<void> {
             arcsStitched: summary.arcsStitched,
             incidentsCreated: summary.incidentsCreated,
             bySource: summary.bySource,
+            failedSources: summary.failedSources,
             dryRun,
           },
           null,
@@ -722,16 +728,17 @@ async function main(): Promise<void> {
       rejectUnsupportedDryRun(flags, "rollback");
       const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
       const reason = asString(flags.reason) ?? "Manual rollback requested via CLI";
-      const result = await logRun("rollback", { version: globalVersion }, (log) => withGlobalEvolutionLock(paths, () => {
+      const result = await logRun("rollback", { version: globalVersion }, (log) => withPackWriteLock(config, paths, (sync) => {
         const rb = rollbackPack(packDir, {
           toTag: asString(flags.to),
           reason,
           autoGitCommitTag: config.publish.autoGitCommitTag,
           autoGitPush: config.publish.autoGitPush,
           branch: config.pack.branch,
+          remote: config.pack.remoteUrl,
           extraDenylist: getGlobalDenylistPatterns(config),
         });
-        const synced = syncNow(config, paths, { noPull: true, cliEntryPath });
+        const synced = sync({ noPull: true, cliEntryPath, force: true });
         log.status = synced.warnings?.length ? "warn" : "ok";
         log.versionAfter = rb.newVersion;
         return { rollback: rb, synced };

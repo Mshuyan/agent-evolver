@@ -2,12 +2,13 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ensureDir, writeFileAtomic } from "./fs.js";
+import { copySymbolicLink, ensureDir, writeFileAtomic } from "./fs.js";
 
 export interface GitRunOptions {
   cwd?: string;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  input?: string;
 }
 
 export function runGit(args: string[], opts?: GitRunOptions): string {
@@ -15,8 +16,9 @@ export function runGit(args: string[], opts?: GitRunOptions): string {
     cwd: opts?.cwd,
     env: opts?.env,
     encoding: "utf8",
+    input: opts?.input,
     timeout: opts?.timeoutMs ?? 15000,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [opts?.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   }).trim();
 }
 
@@ -27,6 +29,12 @@ export function isGitRepo(dirPath: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isBareGitRepo(dirPath: string): boolean {
+  if (!fs.existsSync(path.join(dirPath, "HEAD")) || !fs.existsSync(path.join(dirPath, "objects"))) return false;
+  try { return runGit(["rev-parse", "--is-bare-repository"], { cwd: dirPath }) === "true"; }
+  catch { return false; }
 }
 
 export function gitInit(dirPath: string, branch = "main"): void {
@@ -57,8 +65,8 @@ export function compareSemverStrings(a: string, b: string): number {
   return 0;
 }
 
-export function gitLsRemoteTags(remoteUrl: string): RemoteTagRef[] {
-  const out = runGit(["ls-remote", "--tags", "--refs", remoteUrl], { timeoutMs: 8000 });
+export function gitLsRemoteTags(remoteUrl: string, cwd?: string): RemoteTagRef[] {
+  const out = runGit(["ls-remote", "--tags", "--refs", "--", remoteUrl], { cwd, timeoutMs: 8000 });
   if (!out) return [];
   const refs: RemoteTagRef[] = [];
   for (const line of out.split("\n")) {
@@ -88,9 +96,10 @@ export function gitHeadHash(repoDir: string): string | null {
   }
 }
 
-export function gitLsRemoteHead(remoteUrl: string, branch = "main"): string | null {
+export function gitLsRemoteHead(remoteUrl: string, branch = "main", cwd?: string): string | null {
   try {
-    const out = runGit(["ls-remote", remoteUrl, `refs/heads/${branch}`], {
+    const out = runGit(["ls-remote", "--", remoteUrl, `refs/heads/${branch}`], {
+      cwd,
       timeoutMs: 8000,
     });
     const hash = out.split(/\s+/)[0];
@@ -102,17 +111,23 @@ export function gitLsRemoteHead(remoteUrl: string, branch = "main"): string | nu
 
 export function gitClone(remoteUrl: string, destDir: string, branch = "main"): void {
   fs.mkdirSync(path.dirname(destDir), { recursive: true });
-  runGit(["clone", "--branch", branch, remoteUrl, destDir], { timeoutMs: 30000 });
+  runGit(["clone", "--branch", branch, "--", remoteUrl, destDir], { timeoutMs: 30000 });
 }
 
-export function gitFetchAndPull(repoDir: string, branch = "main"): void {
-  runGit(["fetch", "origin", "--tags"], { cwd: repoDir, timeoutMs: 20000 });
-  runGit(["checkout", branch], { cwd: repoDir });
-  runGit(["pull", "--ff-only", "origin", branch], { cwd: repoDir, timeoutMs: 20000 });
+export function gitFetchAndPull(repoDir: string, branch = "main", remoteUrl = "origin"): string {
+  const opts = { cwd: repoDir, timeoutMs: 20000, env: { ...process.env, GIT_WORK_TREE: path.resolve(repoDir) } };
+  runGit(["fetch", "--tags", "--", resolveGitRemote(remoteUrl), "refs/heads/" + branch], opts);
+  const remoteHead = runGit(["rev-parse", "--verify", "FETCH_HEAD"], opts);
+  const localBranch = gitTreeOid(repoDir, "refs/heads/" + branch);
+  if (localBranch === null) runGit(["checkout", "--no-overwrite-ignore", "-b", branch, remoteHead], opts);
+  else runGit(["checkout", "--no-overwrite-ignore", branch], opts);
+  runGit(["merge", "--ff-only", "--no-overwrite-ignore", remoteHead], opts);
+  return remoteHead;
 }
 
-export function gitHasChanges(repoDir: string): boolean {
-  const status = runGit(["status", "--porcelain"], { cwd: repoDir });
+export function gitHasChanges(repoDir: string, opts?: { includeUntracked?: boolean }): boolean {
+  const status = runGit(["status", "--porcelain", opts?.includeUntracked === false ? "--untracked-files=no" : "--untracked-files=normal"],
+    { cwd: repoDir, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
   return status.length > 0;
 }
 
@@ -146,6 +161,20 @@ export function gitIdentityArgs(repoDir: string): string[] {
 export function gitCommitAll(repoDir: string, message: string): void {
   runGit(["add", "-A"], { cwd: repoDir });
   runGit([...gitIdentityArgs(repoDir), "commit", "-m", message], { cwd: repoDir });
+}
+
+/** Commit only paths owned by the operation; leave unrelated index/worktree data alone. */
+export function gitCommitPaths(repoDir: string, message: string, paths: string[]): void {
+  if (!paths.length) throw new Error("Cannot commit an empty set of owned pack paths");
+  const opts = { cwd: repoDir, input: paths.join("\0") + "\0" };
+  gitAddPaths([], opts);
+  runGit(["--literal-pathspecs", ...gitIdentityArgs(repoDir), "commit", "--only", "-m", message, ...PATHSPEC_FROM_STDIN], opts);
+}
+
+const PATHSPEC_FROM_STDIN = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+
+function gitAddPaths(args: string[], opts: GitRunOptions): void {
+  runGit(["--literal-pathspecs", ...args, "add", "-A", "--force", ...PATHSPEC_FROM_STDIN], opts);
 }
 
 export function gitTag(repoDir: string, tagName: string, message?: string): void {
@@ -202,14 +231,27 @@ export function gitCurrentBranch(repoDir: string): string {
   return runGit(["branch", "--show-current"], { cwd: repoDir });
 }
 
+/** Local paths are relative to the caller, not Git's working directory. */
+export function resolveGitRemote(remote: string): string {
+  return fs.existsSync(remote) ? path.resolve(remote) : remote;
+}
+
 /** Push only the release branch and, when supplied, its exact tag. */
-export function gitPush(repoDir: string, branch = "main", tag?: string): void {
-  if (!gitHasRemote(repoDir)) return;
+export function gitPush(repoDir: string, branch = "main", tag?: string, remote?: string | null): boolean {
+  const destination = resolveGitRemote(remote ?? "origin");
+  // URLs, SCP-style URLs, and filesystem paths are not Git remote names.
+  if (!/[/:\\]/.test(destination) && !gitHasRemote(repoDir, destination)) {
+    if (destination === "origin" && remote == null) return false;
+    throw new Error("Git remote is not configured: " + destination);
+  }
   // A configured push.followTags must not expand the caller's explicit refs.
   const index = Number(process.env.GIT_CONFIG_COUNT ?? "0");
   const env = { ...process.env, GIT_CONFIG_COUNT: String(index + 1),
     ["GIT_CONFIG_KEY_" + index]: "push.followTags", ["GIT_CONFIG_VALUE_" + index]: "false" };
-  runGit(["push", "origin", branch, ...(tag ? ["refs/tags/" + tag] : [])], { cwd: repoDir, timeoutMs: 30000, env });
+  const branchRef = "refs/heads/" + branch;
+  runGit(["push", "--", destination, branchRef + ":" + branchRef, ...(tag ? ["refs/tags/" + tag] : [])],
+    { cwd: repoDir, timeoutMs: 30000, env });
+  return true;
 }
 
 const GIT_EXPORT_MAX_BUFFER = 64 * 1024 * 1024;
@@ -219,7 +261,9 @@ const GIT_EXPORT_MAX_BUFFER = 64 * 1024 * 1024;
  * git + node (no external tar). File contents are written atomically and
  * byte-exact (binary-safe).
  */
-export function gitExportRefToDir(repoDir: string, ref: string, destDir: string): void {
+export function gitExportRefToDir(
+  repoDir: string, ref: string, destDir: string, opts?: { rejectSymlinksUnder?: string },
+): void {
   const listing = execFileSync("git", ["ls-tree", "-r", "-z", ref], {
     cwd: repoDir,
     encoding: "utf8",
@@ -246,6 +290,10 @@ export function gitExportRefToDir(repoDir: string, ref: string, destDir: string)
       maxBuffer: GIT_EXPORT_MAX_BUFFER,
     });
     const file = path.join(destDir, rel);
+    if (mode === "120000" && opts?.rejectSymlinksUnder &&
+        (rel === opts.rejectSymlinksUnder || rel.startsWith(opts.rejectSymlinksUnder + "/"))) {
+      throw new Error("Symbolic links are not allowed in the restored pack at " + rel);
+    }
     if (mode === "120000" && !windowsLinksDisabled) {
       const target = content.toString("utf8");
       const within = path.relative(destDir, path.resolve(path.dirname(file), target));
@@ -261,22 +309,263 @@ export function gitExportRefToDir(repoDir: string, ref: string, destDir: string)
   }
 }
 
-function listRelativeFiles(dir: string): Set<string> {
-  const out = new Set<string>();
-  const walk = (current: string, prefix: string): void => {
-    for (const ent of fs.readdirSync(current, { withFileTypes: true })) {
-      if (ent.name === ".git") continue;
-      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
-      const full = path.join(current, ent.name);
-      if (ent.isDirectory()) {
-        walk(full, rel);
-      } else if (ent.isFile() || ent.isSymbolicLink()) {
-        out.add(rel);
+
+/** NUL-delimited paths are not trimmed, quoted, or split on newlines. */
+export function gitLsTrackedFiles(repoDir: string): string[] {
+  return execFileSync("git", ["ls-files", "-z"], {
+    cwd: repoDir, encoding: "utf8", timeout: 15000, maxBuffer: GIT_EXPORT_MAX_BUFFER,
+  }).split("\0").filter(Boolean);
+}
+
+function gitIndexEntries(repoDir: string): Buffer {
+  return execFileSync("git", ["ls-files", "--stage", "-z"], {
+    cwd: repoDir, timeout: 15000, maxBuffer: GIT_EXPORT_MAX_BUFFER,
+  });
+}
+
+export function gitLsTrackedSymlinks(repoDir: string): string[] {
+  return gitIndexEntries(repoDir).toString("utf8").split("\0")
+    .filter((entry) => entry.startsWith("120000 "))
+    .map((entry) => entry.slice(entry.indexOf("\t") + 1));
+}
+
+export function gitHasUntrackedFiles(repoDir: string): boolean {
+  return execFileSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
+    cwd: repoDir, timeout: 15000, maxBuffer: GIT_EXPORT_MAX_BUFFER,
+  }).length > 0;
+}
+
+export function gitTreeOid(repoDir: string, ref: string): string | null {
+  try {
+    return runGit(["rev-parse", "--verify", "--end-of-options", ref + "^{tree}"], { cwd: repoDir });
+  } catch (error) {
+    if ((error as { status?: number }).status === 128) return null;
+    throw error;
+  }
+}
+
+/** Apply Git clean filters and modes using a disposable index, not the live index. */
+export function gitIndexTreeOid(repoDir: string, workingTree = repoDir, ownedPaths?: string[]): string {
+  const gitDir = runGit(["rev-parse", "--absolute-git-dir"], { cwd: repoDir });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-index-"));
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: path.join(dir, "index") };
+    const args = ["--git-dir", gitDir, "--work-tree", path.resolve(workingTree)];
+    const opts = { cwd: workingTree, env };
+    runGit([...args, "read-tree", ownedPaths !== undefined && gitHasCommits(repoDir) ? "HEAD" : "--empty"], opts);
+    const tracked = ownedPaths === undefined ? gitIndexEntries(repoDir) : Buffer.alloc(0);
+    if (tracked.length) execFileSync("git", [...args, "update-index", "-z", "--index-info"], {
+      ...opts, input: tracked, timeout: 15000, stdio: ["pipe", "pipe", "pipe"],
+    });
+    if (ownedPaths === undefined) runGit([...args, "add", "-A"], opts);
+    else if (ownedPaths.length) gitAddPaths(args, { ...opts, input: ownedPaths.join("\0") + "\0" });
+    return runGit([...args, "write-tree"], opts);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function pathEntry(file: string): fs.Stats | undefined {
+  try { return fs.lstatSync(file); }
+  catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
+    throw error;
+  }
+}
+
+function writePackEntry(source: string, dest: string): void {
+  const st = fs.lstatSync(source);
+  if (st.isSymbolicLink()) {
+    fs.rmSync(dest, { force: true });
+    ensureDir(path.dirname(dest));
+    copySymbolicLink(source, dest);
+  } else if (st.isFile()) {
+    writeFileAtomic(dest, fs.readFileSync(source));
+    if (process.platform !== "win32") fs.chmodSync(dest, st.mode & 0o777);
+  } else {
+    throw new Error("Unsupported staged pack entry: " + source);
+  }
+}
+
+/** Snapshot tracked worktree files only. Never read through a substituted parent link. */
+export function copyTrackedWorkTree(repoDir: string, destination: string): void {
+  ensureDir(destination);
+  const root = path.resolve(repoDir);
+  for (const rel of gitLsTrackedFiles(root)) {
+    const source = path.join(root, rel);
+    let dir = path.dirname(source);
+    let reachable = true;
+    while (dir !== root) {
+      if (!pathEntry(dir)?.isDirectory()) { reachable = false; break; }
+      dir = path.dirname(dir);
+    }
+    if (reachable && pathEntry(source)) writePackEntry(source, path.join(destination, rel));
+  }
+}
+
+const workTreePathKey = (rel: string) => process.platform === "win32" ? rel.toLowerCase() : rel;
+
+function packEntries(stagingDir: string): Map<string, string> {
+  const staged = new Map<string, string>();
+  const walk = (dir: string, rel = "") => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.toLowerCase() === ".git") continue;
+      const next = rel ? rel + "/" + entry.name : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full, next);
+      else {
+        if ((!entry.isFile() && !entry.isSymbolicLink()) || staged.has(workTreePathKey(next))) {
+          throw new Error("Unsupported or conflicting staged pack entry: " + next);
+        }
+        staged.set(workTreePathKey(next), next);
       }
     }
   };
-  walk(dir, "");
-  return out;
+  walk(stagingDir);
+  return staged;
+}
+
+export function gitOwnedPackPaths(repoDir: string, stagingDir: string): string[] {
+  return ownedPackPaths(gitLsTrackedFiles(repoDir), packEntries(stagingDir));
+}
+
+function ownedPackPaths(tracked: string[], staged: Map<string, string>): string[] {
+  return [...new Map([...tracked.map((rel) => [workTreePathKey(rel), rel] as const), ...staged]).values()];
+}
+
+interface MirrorJournal {
+  beforeFileChange(file: string): void;
+  removeDirectory(dir: string): void;
+}
+
+/** Preflight the entire mirror before changing the Git working tree. */
+export function syncGitWorkTreeFromDir(stagingDir: string, repoDir: string, journal?: MirrorJournal): string[] {
+  const key = workTreePathKey;
+  const trackedPaths = gitLsTrackedFiles(repoDir);
+  const tracked = new Set(trackedPaths.map(key));
+  const staged = packEntries(stagingDir);
+  const collision = (rel: string): never => {
+    throw new Error("Refusing to overwrite untracked or ignored path: " + rel);
+  };
+  const checkReplaceableDir = (rel: string): void => {
+    const entries = fs.readdirSync(path.join(repoDir, rel), { withFileTypes: true });
+    if (entries.length === 0) collision(rel);
+    for (const entry of entries) {
+      const child = rel + "/" + entry.name;
+      if (entry.name.toLowerCase() === ".git") collision(child);
+      if (entry.isDirectory()) checkReplaceableDir(child);
+      else if (!tracked.has(key(child)) || staged.has(key(child))) collision(child);
+    }
+  };
+
+  for (const rel of staged.values()) {
+    const parts = rel.split("/");
+    let parent = "";
+    let blockedByTracked = false;
+    for (const part of parts.slice(0, -1)) {
+      parent = parent ? parent + "/" + part : part;
+      const entry = pathEntry(path.join(repoDir, parent));
+      if (entry && !entry.isDirectory()) {
+        if (!tracked.has(key(parent)) || staged.has(key(parent))) collision(parent);
+        blockedByTracked = true;
+        break;
+      }
+    }
+    if (blockedByTracked) continue;
+    const existing = pathEntry(path.join(repoDir, rel));
+    if (existing?.isDirectory()) checkReplaceableDir(rel);
+    else if (existing && !tracked.has(key(rel))) collision(rel);
+  }
+
+  const dirs = new Set<string>();
+  for (const rel of trackedPaths) {
+    if (staged.has(key(rel))) continue;
+    const parts = rel.split("/");
+    const parents = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
+    if (parents.some((parent) => !pathEntry(path.join(repoDir, parent))?.isDirectory())) continue;
+    const dest = path.join(repoDir, rel);
+    const entry = pathEntry(dest);
+    if (entry && !entry.isDirectory()) {
+      journal?.beforeFileChange(dest);
+      fs.unlinkSync(dest);
+      for (const parent of parents) dirs.add(parent);
+    }
+  }
+  for (const rel of [...dirs].sort((a, b) => b.length - a.length)) {
+    const dir = path.join(repoDir, rel);
+    if (fs.readdirSync(dir).length === 0) {
+      if (journal) journal.removeDirectory(dir);
+      else fs.rmdirSync(dir);
+    }
+  }
+  for (const rel of staged.values()) {
+    const dest = path.join(repoDir, rel);
+    journal?.beforeFileChange(dest);
+    writePackEntry(path.join(stagingDir, rel), dest);
+  }
+  return ownedPackPaths(trackedPaths, staged);
+}
+
+/** Roll back only the paths and Git state owned by a failed local release. */
+export function withGitReleaseTransaction<T>(
+  repoDir: string, tag: string, action: (mirror: (stagingDir: string) => string[]) => T,
+): T {
+  const opts = { cwd: repoDir };
+  const head = gitHeadHash(repoDir);
+  const tagExisted = gitTagExists(repoDir, tag);
+  const index = runGit(["rev-parse", "--path-format=absolute", "--git-path", "index"], opts);
+  const indexBytes = pathEntry(index) ? fs.readFileSync(index) : undefined;
+  const backup = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-release-"));
+  const undo: Array<() => void> = [];
+  const journal: MirrorJournal = {
+    beforeFileChange(file) {
+      const existing = pathEntry(file);
+      if (existing) {
+        const saved = path.join(backup, String(undo.length), path.basename(file));
+        writePackEntry(file, saved);
+        undo.push(() => writePackEntry(saved, file));
+      } else {
+        const missing: string[] = [];
+        for (let dir = path.dirname(file); !pathEntry(dir); dir = path.dirname(dir)) missing.push(dir);
+        undo.push(() => {
+          if (pathEntry(file)) fs.unlinkSync(file);
+          for (const dir of missing) if (pathEntry(dir)) fs.rmdirSync(dir);
+        });
+      }
+    },
+    removeDirectory(dir) {
+      const mode = fs.lstatSync(dir).mode & 0o777;
+      fs.rmdirSync(dir);
+      undo.push(() => { fs.mkdirSync(dir, { mode }); });
+    },
+  };
+  try {
+    return action((stagingDir) => syncGitWorkTreeFromDir(stagingDir, repoDir, journal));
+  } catch (failure) {
+    const errors: unknown[] = [];
+    const restore = (fn: () => void) => { try { fn(); } catch (error) { errors.push(error); } };
+    restore(() => {
+      if (!tagExisted && gitTagExists(repoDir, tag)) runGit(["update-ref", "-d", "refs/tags/" + tag], opts);
+    });
+    restore(() => {
+      const now = gitHeadHash(repoDir);
+      if (now === head) return;
+      if (head) runGit(["update-ref", "HEAD", head, ...(now ? [now] : [])], opts);
+      else if (now) runGit(["update-ref", "-d", "HEAD", now], opts);
+    });
+    for (const restorePath of undo.reverse()) restore(restorePath);
+    restore(() => {
+      if (indexBytes === undefined) {
+        if (pathEntry(index)) fs.unlinkSync(index);
+      } else if (!pathEntry(index) || !indexBytes.equals(fs.readFileSync(index))) {
+        writeFileAtomic(index, indexBytes);
+      }
+    });
+    if (errors.length) throw new AggregateError([failure, ...errors], "Local pack release failed and restoration was incomplete");
+    throw failure;
+  } finally {
+    fs.rmSync(backup, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -301,23 +590,9 @@ export function gitCreateReviewBranchFromDir(
       timeoutMs: 30000,
     });
 
-    const stagedFiles = listRelativeFiles(stagedDir);
-    const trackedRaw = runGit(["ls-files", "-z"], { cwd: tmpDir });
-    for (const rel of trackedRaw.split("\0")) {
-      if (!rel) continue;
-      if (!stagedFiles.has(rel)) {
-        fs.rmSync(path.join(tmpDir, rel), { force: true });
-      }
-    }
-    for (const rel of stagedFiles) {
-      const dest = path.join(tmpDir, rel);
-      ensureDir(path.dirname(dest));
-      fs.copyFileSync(path.join(stagedDir, rel), dest);
-    }
-
-    runGit(["add", "-A"], { cwd: tmpDir });
-    if (runGit(["status", "--porcelain"], { cwd: tmpDir }).length > 0) {
-      runGit([...gitIdentityArgs(tmpDir), "commit", "-m", message], { cwd: tmpDir });
+    const ownedPaths = syncGitWorkTreeFromDir(stagedDir, tmpDir);
+    if (gitIndexTreeOid(tmpDir, tmpDir, ownedPaths) !== gitTreeOid(tmpDir, "HEAD")) {
+      gitCommitPaths(tmpDir, message, ownedPaths);
     }
   } finally {
     try {

@@ -268,7 +268,7 @@ const VERIFY_COMMAND_RES: RegExp[] = [
   /^go\s+(?:test|vet|build)\b/,
   /^node\s+--test\b/,
   /^python3?\s+-m\s+(?:pytest|unittest|nose2?)\b/,
-  /^(?:cargo|mvnw?|gradle|gradlew|make|cmake|ninja|pytest|vitest|jest|mocha|tsc|eslint|biome|ruff|mypy|shellcheck|hadolint|rspec|phpunit|diff|doctor|verify|validate)(?=\s|$)/,
+  /^(?:cargo|gradle|gradlew|make|cmake|ninja|pytest|vitest|jest|mocha|tsc|eslint|biome|ruff|mypy|shellcheck|hadolint|rspec|phpunit|diff|doctor|verify|validate)(?=\s|$)/,
   /^(?:dotnet|swift|flutter|playwright)\s+test\b/,
   /^terraform\s+(?:validate|plan)\b/,
   /^kubectl\s+diff\b/,
@@ -279,6 +279,18 @@ const VERIFY_COMMAND_RES: RegExp[] = [
 /** Script names that denote verification work: run-tests.sh, check.sh, ... */
 const VERIFY_SCRIPT_NAME_RE = /(^|[-_.])(test|tests|spec|build|lint|check|typecheck|verify|validate|ci)([-_.]|$)/;
 const SCRIPT_INTERPRETER_RE = /^(bash|sh|zsh|node|python3?|ruby|perl)$/;
+const MAVEN_VERIFY_PHASES = new Set(["validate", "compile", "test-compile", "test",
+  "package", "integration-test", "verify", "install", "deploy"]);
+const MAVEN_VERIFY_GOALS = /^(?:surefire:test|failsafe:(?:integration-test|verify)|(?:checkstyle|spotbugs|pmd|spotless):check)$/;
+const MAVEN_TEST_ONLY = /^(?:test|integration-test|surefire:test|failsafe:(?:integration-test|verify))$/;
+const MAVEN_VALUE_OPTIONS = new Set(["-f", "--file", "-s", "--settings", "-gs", "--global-settings",
+  "-t", "--toolchains", "-gt", "--global-toolchains", "-pl", "--projects", "-rf", "--resume-from",
+  "-P", "--activate-profiles", "-T", "--threads", "-D", "--define", "-l", "--log-file"]);
+
+function verificationArgs(args: string): string[] {
+  return (args.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((arg) =>
+    /^(['"]).*\1$/.test(arg) ? arg.slice(1, -1) : arg);
+}
 
 /** Separate shell operators only outside quoted strings and escaped text. */
 function shellSegments(command: string): string[] {
@@ -320,6 +332,29 @@ export function isVerificationCommand(command: string): boolean {
     const leader = base.replace(/\.(cmd|exe|bat|sh|py|js|ts|rb|pl)$/i, "").toLowerCase();
     const args = segment.slice(executable[0].length);
     const normalized = leader + args;
+    if (leader === "git") {
+      const argv = verificationArgs(args);
+      if (argv.shift() === "diff" && argv.slice(0, argv.includes("--") ? argv.indexOf("--") : argv.length).includes("--check")) return true;
+      continue;
+    }
+    if (leader === "mvn" || leader === "mvnw") {
+      const argv = verificationArgs(args);
+      const goals: string[] = [];
+      let skipTests = false;
+      for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i]!;
+        if (arg === "--") { goals.push(...argv.slice(i + 1)); break; }
+        if (arg === "-D" || arg === "--define" || arg.startsWith("-D") || arg.startsWith("--define=")) {
+          const property = arg === "-D" || arg === "--define" ? argv[++i] ?? "" :
+            arg.replace(/^(?:-D|--define=)/, "");
+          if (/^(?:skipTests|maven\.test\.skip)(?:=true)?$/i.test(property)) skipTests = true;
+        } else if (MAVEN_VALUE_OPTIONS.has(arg)) i++;
+        else if (!arg.startsWith("-")) goals.push(arg);
+      }
+      if (goals.some((goal) => (MAVEN_VERIFY_PHASES.has(goal) || MAVEN_VERIFY_GOALS.test(goal)) &&
+          !(skipTests && MAVEN_TEST_ONLY.test(goal)))) return true;
+      continue;
+    }
     if (NON_VERIFY_LEADER_RE.test(normalized)) continue;
     if (VERIFY_COMMAND_RES.some((re) => re.test(normalized))) return true;
     if (VERIFY_SCRIPT_NAME_RE.test(leader)) return true;

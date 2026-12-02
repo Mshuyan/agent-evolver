@@ -240,7 +240,10 @@ function object(fields: PatchFields, persisted: PatchFields = {}): PatchField {
       const fullKey = key ? key + "." + name : name;
       const validate = Object.hasOwn(fields, name) ? fields[name] :
         access === "load" && Object.hasOwn(persisted, name) ? persisted[name] : undefined;
-      if (!validate) throw new Error("Unknown or disallowed config patch key: " + fullKey);
+      if (!validate) {
+        if (access === "load") continue;
+        throw new Error("Unknown or disallowed config patch key: " + fullKey);
+      }
       merged[name] = validate(item, merged[name], fullKey, access);
     }
     return merged;
@@ -272,8 +275,8 @@ const runnerFields = {
   mockResponsePath: stringField,
 };
 const mergeRunner = object(runnerFields);
-const runnerField: PatchField = (value, current, key) => {
-  const merged = mergeRunner(value, current, key) as PatchObject;
+const runnerField: PatchField = (value, current, key, access) => {
+  const merged = mergeRunner(value, current, key, access) as PatchObject;
   for (const required of ["adapter", "model", "timeoutSeconds"] as const) {
     runnerFields[required](merged[required], undefined, key + "." + required);
   }
@@ -287,10 +290,10 @@ const projectEntryFields = {
   syncSkills: booleanField, createdAt: stringField,
 };
 const projectEntry = object(projectEntryFields);
-const registeredProjects: PatchField = (value, _current, key) => {
+const registeredProjects: PatchField = (value, _current, key, access) => {
   if (!Array.isArray(value)) throw new Error("Invalid " + key + ": expected an array");
   return value.map((item, i) => {
-    const entry = projectEntry(item, undefined, key + "." + i) as PatchObject;
+    const entry = projectEntry(item, undefined, key + "." + i, access) as PatchObject;
     for (const name of Object.keys(projectEntryFields)) {
       if (!Object.hasOwn(entry, name)) throw new Error("Missing " + key + "." + i + "." + name);
     }
@@ -299,7 +302,7 @@ const registeredProjects: PatchField = (value, _current, key) => {
 };
 
 const mergeConfigPatch = object({
-  pack: object({ remoteUrl: nullable(stringField), branch: stringField, syncTtlHours: atLeastOne }, { localRepo: stringField }),
+  pack: object({ localRepo: stringField, remoteUrl: nullable(stringField), branch: stringField, syncTtlHours: atLeastOne }),
   sources: object({
     enabled: listOf(VALID_SOURCE_NAMES),
     autoDetect: booleanField,

@@ -2,6 +2,22 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ToolEvent } from "../../types.js";
 
+export function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function parseJsonObject(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.replace(/^\uFEFF/, "").trim();
+  if (!trimmed) return undefined;
+  try {
+    const value: unknown = JSON.parse(trimmed);
+    return isJsonObject(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function normalizeTimestamp(raw: unknown): string {
   if (typeof raw === "string" && raw.trim()) {
     const ms = Date.parse(raw);
@@ -211,27 +227,22 @@ export function loadPaseoAgentIndex(
         walk(full, depth + 1);
       } else if (ent.isFile() && ent.name.endsWith(".json")) {
         try {
-          const obj = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
+          const obj = parseJsonObject(fs.readFileSync(full, "utf8"));
+          if (!obj) continue;
           const cwd = typeof obj.cwd === "string" ? obj.cwd : null;
           const workspaceId = typeof obj.workspaceId === "string" ? obj.workspaceId : null;
-          const persistence = obj.persistence as Record<string, unknown> | undefined;
+          const persistence = isJsonObject(obj.persistence) ? obj.persistence : undefined;
           const rawSessionId = persistence?.sessionId;
           let resolvedSessionId: string | null = null;
           if (typeof rawSessionId === "string") {
             resolvedSessionId = rawSessionId;
             index.set(rawSessionId, { sessionId: rawSessionId, cwd, workspaceId });
             if (rawSessionId.startsWith("plugin:")) {
-              try {
-                const parsed = JSON.parse(rawSessionId.slice("plugin:".length)) as {
-                  data?: { sessionId?: string };
-                };
-                const innerId = parsed.data?.sessionId;
-                if (innerId) {
-                  resolvedSessionId = innerId;
-                  index.set(innerId, { sessionId: innerId, cwd, workspaceId });
-                }
-              } catch {
-                // Ignore malformed plugin persistence JSON
+              const payload = parseJsonObject(rawSessionId.slice("plugin:".length))?.data;
+              const innerId = isJsonObject(payload) ? payload.sessionId : undefined;
+              if (typeof innerId === "string" && innerId) {
+                resolvedSessionId = innerId;
+                index.set(innerId, { sessionId: innerId, cwd, workspaceId });
               }
             }
           }

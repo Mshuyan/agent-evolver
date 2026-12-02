@@ -85,17 +85,18 @@ export function gateNewPrinciples(
   candidates: CandidateItem[],
   crossProjectSignals: CrossProjectSignal[],
   now: string,
-  opts?: { existingPrinciples?: PrincipleMeta[]; verdicts?: PrincipleVerdict[] },
+  opts?: { existingPrinciples?: PrincipleMeta[]; verdicts?: PrincipleVerdict[]; promotionBlockedReason?: string },
 ): { proposal: EvolutionProposal; candidates: CandidateItem[]; gatedDowngrades: GatedDowngrades } {
   const pool = new Map(candidates.map((candidate) => [mistakeClassKey(candidate.mistakeClass), candidate]));
   const existingIds = new Set(opts?.existingPrinciples?.map((principle) => principle.id) ?? []);
   const promoteIds = new Set(opts?.verdicts?.filter(({ verdict }) => verdict === "promote").map(({ principleId }) => principleId));
   const gatedDowngrades: GatedDowngrades = [];
   const principleChanges = proposal.principleChanges.filter((change) => {
-    if (change.action === "promote" && opts?.verdicts !== undefined && !promoteIds.has(change.id)) {
+    if (change.action === "promote" &&
+        (opts?.promotionBlockedReason || (opts?.verdicts !== undefined && !promoteIds.has(change.id)))) {
       gatedDowngrades.push({
         id: change.id, action: change.action, targetMistakeClass: change.targetMistakeClass,
-        reason: "Promotion requires a matching promote verdict in the scorecard",
+        reason: opts.promotionBlockedReason ?? "Promotion requires a matching promote verdict in the scorecard",
       });
       return false;
     }
@@ -236,7 +237,7 @@ export function updateCandidatesFromRun(
         occurrences,
         sessionIds,
         firstSeen: prev?.firstSeen ?? inc.createdAt,
-        lastSeen: inc.createdAt,
+        lastSeen: prev && prev.lastSeen > inc.createdAt ? prev.lastSeen : inc.createdAt,
         status,
         proposedDomain: prev?.proposedDomain ?? "diagnosis",
         summary: prev?.summary ?? inc.summary,

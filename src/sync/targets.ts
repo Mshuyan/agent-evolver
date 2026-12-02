@@ -1,17 +1,17 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { EvolverPaths } from "../paths.js";
+import { fingerprintPackTree } from "../pack/review-content.js";
 import { readManifest } from "../pack/manifest.js";
 import type { EvolverConfig, TargetName } from "../types.js";
 import {
   copyDirAtomic,
-  ensureDir,
   removeManagedBlock,
   upsertManagedBlock,
   writeFileAtomic,
   writeJsonAtomic,
 } from "../utils/fs.js";
+import { assertRealSkillsDirectory, installedSkillMatches, managedSkillsLedgerPath, readManagedSkills, removeOwnedSkill, writeManagedSkills } from "../utils/managed-skills.js";
 import {
   installAntigravityHooks,
   installClaudeHook,
@@ -24,14 +24,16 @@ const MANAGED_SKILL_PREFIX = "methodology-";
 export interface SyncTargetsOptions {
   projectDir?: string;
   cliEntryPath?: string;
+  legacyInstalledSkills?: { fingerprints: ReadonlyMap<string, string>; targets: readonly TargetName[] };
 }
 
 export interface SyncTargetsResult {
   version: string;
   syncedTargets: TargetName[];
+  incompleteTargets: TargetName[];
   syncedSkillCount: number;
   projectUpdated: boolean;
-  /** Targets intentionally not synced (e.g. codex without ~/.codex installed). */
+  /** Targets skipped by design or blocked by an unmanaged skill. */
   skippedTargets: Array<{ target: TargetName; reason: string }>;
   /** Non-fatal problems (e.g. corrupt user hook configs left untouched). */
   warnings: string[];
@@ -41,40 +43,87 @@ function defaultCliEntryPath(): string {
   return path.resolve(import.meta.dirname, "..", "cli.js");
 }
 
-function syncManagedSkillsDir(packSkillsDir: string, destSkillsDir: string): number {
-  ensureDir(destSkillsDir);
-  const packSkillNames = new Set<string>();
+function packSkillNames(packDir: string): string[] {
+  const root = path.join(packDir, "skills");
+  if (!fs.existsSync(root)) return [];
+  return fs.readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith(MANAGED_SKILL_PREFIX))
+    .map((entry) => entry.name);
+}
 
-  if (fs.existsSync(packSkillsDir)) {
-    for (const ent of fs.readdirSync(packSkillsDir, { withFileTypes: true })) {
-      if (!ent.isDirectory() || !ent.name.startsWith(MANAGED_SKILL_PREFIX)) continue;
-      packSkillNames.add(ent.name);
-      copyDirAtomic(
-        path.join(packSkillsDir, ent.name),
-        path.join(destSkillsDir, ent.name)
-      );
+/** Evidence from the previously deployed local pack before a pull replaces it. */
+export function snapshotManagedPackSkills(packDir: string): ReadonlyMap<string, string> {
+  return new Map(packSkillNames(packDir).map((name) =>
+    [name, fingerprintPackTree(path.join(packDir, "skills", name), { includeGit: true })]));
+}
+
+function syncManagedSkillsDir(
+  packDir: string, destSkillsDir: string, warnings: string[], prior?: ReadonlyMap<string, string>,
+): { installedCount: number; blockedSkills: string[] } {
+  assertRealSkillsDirectory(destSkillsDir);
+  const desired = new Set(packSkillNames(packDir));
+  const source = (name: string) => path.join(packDir, "skills", name);
+  const dest = (name: string) => path.join(destSkillsDir, name);
+  const file = managedSkillsLedgerPath(destSkillsDir);
+  const managed = readManagedSkills(file, () => {
+    const proven = new Set([...desired].filter((name) => installedSkillMatches(source(name), dest(name))));
+    for (const [name, digest] of prior ?? []) {
+      const dir = dest(name);
+      if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() &&
+          fingerprintPackTree(dir, { includeGit: true }) === digest) proven.add(name);
     }
-  }
-
-  for (const ent of fs.readdirSync(destSkillsDir, { withFileTypes: true })) {
-    if (!ent.isDirectory()) continue;
-    if (ent.name.startsWith(MANAGED_SKILL_PREFIX) && !packSkillNames.has(ent.name)) {
-      fs.rmSync(path.join(destSkillsDir, ent.name), { recursive: true, force: true });
+    return proven;
+  });
+  const installed = new Set<string>();
+  const blockedSkills: string[] = [];
+  for (const name of desired) {
+    const existing = fs.lstatSync(dest(name), { throwIfNoEntry: false });
+    if (existing && (!existing.isDirectory() || !managed.has(name))) {
+      warnings.push("Leaving unmanaged skill untouched: " + dest(name));
+      blockedSkills.push(name);
+      continue;
     }
+    if (!installedSkillMatches(source(name), dest(name))) copyDirAtomic(source(name), dest(name));
+    installed.add(name);
   }
+  for (const name of managed) {
+    if (!desired.has(name)) removeOwnedSkill(destSkillsDir, name);
+  }
+  writeManagedSkills(file, installed);
+  return { installedCount: installed.size, blockedSkills };
+}
 
-  return packSkillNames.size;
+export function targetSkillsPresent(packDir: string, target: TargetName, paths: EvolverPaths): boolean {
+  const dest = target === "claude" ? paths.claudeSkillsDir
+    : target === "codex" ? paths.codexSkillsDir
+    : target === "shared-agents" ? paths.sharedAgentsSkillsDir
+    : target === "antigravity" ? path.join(paths.antigravityPluginDir, "skills") : undefined;
+  if (!dest) return true;
+  try {
+    assertRealSkillsDirectory(dest);
+    const file = managedSkillsLedgerPath(dest);
+    if (!fs.existsSync(file)) return false;
+    const ledger = readManagedSkills(file);
+    const names = packSkillNames(packDir);
+    return ledger.size === names.length && names.every((name) => ledger.has(name) &&
+      installedSkillMatches(path.join(packDir, "skills", name), path.join(dest, name)));
+  } catch {
+    return false;
+  }
 }
 
 function removeManagedSkillsDir(destSkillsDir: string): string[] {
+  assertRealSkillsDirectory(destSkillsDir);
+  const file = managedSkillsLedgerPath(destSkillsDir);
+  const names = readManagedSkills(file);
   const removed: string[] = [];
-  if (!fs.existsSync(destSkillsDir)) return removed;
-  for (const ent of fs.readdirSync(destSkillsDir, { withFileTypes: true })) {
-    if (ent.isDirectory() && ent.name.startsWith(MANAGED_SKILL_PREFIX)) {
-      const full = path.join(destSkillsDir, ent.name);
-      fs.rmSync(full, { recursive: true, force: true });
-      removed.push(full);
-    }
+  for (const name of names) {
+    const target = removeOwnedSkill(destSkillsDir, name);
+    if (target) removed.push(target);
+  }
+  if (fs.existsSync(file)) {
+    fs.unlinkSync(file);
+    removed.push(file);
   }
   return removed;
 }
@@ -106,14 +155,26 @@ export function syncTargets(
 ): SyncTargetsResult {
   const manifest = readManifest(packDir);
   const coreBody = fs.readFileSync(path.join(packDir, "CORE.md"), "utf8").trim();
-  const packSkillsDir = path.join(packDir, "skills");
   const cliEntryPath = opts?.cliEntryPath ?? defaultCliEntryPath();
   const version = manifest.packVersion;
 
   const syncedTargets: TargetName[] = [];
+  const incompleteTargets: TargetName[] = [];
   const skippedTargets: Array<{ target: TargetName; reason: string }> = [];
   const warnings: string[] = [];
   let maxSkillCount = 0;
+  const legacy = (target: TargetName) => opts?.legacyInstalledSkills?.targets.includes(target)
+    ? opts.legacyInstalledSkills.fingerprints : undefined;
+
+  function syncSkills(target: TargetName, destination: string): void {
+    const { installedCount, blockedSkills } = syncManagedSkillsDir(packDir, destination, warnings, legacy(target));
+    maxSkillCount = Math.max(maxSkillCount, installedCount);
+    if (!blockedSkills.length) syncedTargets.push(target);
+    else {
+      incompleteTargets.push(target);
+      skippedTargets.push({ target, reason: "Unmanaged skills block deployment: " + blockedSkills.join(", ") });
+    }
+  }
 
   // syncHooks disabled: actively remove previously installed hooks so they
   // cannot keep triggering background syncs behind the user's back.
@@ -150,10 +211,7 @@ export function syncTargets(
         // preserving any user content in ~/.claude/CLAUDE.md.
         removeManagedFileBlock(paths.claudeMdFile);
       }
-      maxSkillCount = Math.max(
-        maxSkillCount,
-        syncManagedSkillsDir(packSkillsDir, paths.claudeSkillsDir)
-      );
+      syncSkills("claude", paths.claudeSkillsDir);
       if (config.targets.syncHooks) {
         try {
           installClaudeHook(paths.claudeSettingsFile, {
@@ -169,56 +227,36 @@ export function syncTargets(
           );
         }
       }
-      syncedTargets.push("claude");
     } else if (target === "antigravity") {
-      const parent = path.dirname(paths.antigravityPluginDir);
-      ensureDir(parent);
-      const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-      const staging = path.join(parent, `.tmp-agent-methodology-${token}`);
-      ensureDir(staging);
-      try {
-        writeJsonAtomic(path.join(staging, "plugin.json"), {
-          name: "agent-methodology",
-          displayName: "Agent Methodology",
-          description: `Universal engineering methodology charter and playbooks (v${version})`,
-        });
-        const agyHeader = `<!-- Managed by agent-evolver (v${version}) -->\n\n`;
-        writeFileAtomic(
-          path.join(staging, "rules", "AGENTS.md"),
-          `${agyHeader}${coreBody}\n`
-        );
-        maxSkillCount = Math.max(
-          maxSkillCount,
-          syncManagedSkillsDir(packSkillsDir, path.join(staging, "skills"))
-        );
-        const liveHooks = path.join(paths.antigravityPluginDir, "hooks.json");
-        let preserveHooks = !config.targets.syncHooks;
-        if (config.targets.syncHooks) {
-          try {
-            installAntigravityHooks({
-              pluginDir: staging,
-              finalPluginDir: paths.antigravityPluginDir,
-              cliEntryPath,
-              syncStateFile: paths.syncStateFile,
-              ttlHours: config.pack.syncTtlHours,
-              evolverHome: paths.evolverHome,
-              homeDir: paths.homeDir,
-              existingHooksJsonPath: liveHooks,
-            });
-          } catch (err) {
-            warnings.push(
-              `Antigravity session hook skipped (existing hooks.json left untouched): ${(err as Error).message}`
-            );
-            preserveHooks = true;
-            fs.rmSync(path.join(staging, "session-start-sync.mjs"), { force: true });
-          }
+      const pluginDir = paths.antigravityPluginDir;
+      assertRealSkillsDirectory(pluginDir);
+      assertRealSkillsDirectory(path.join(pluginDir, "rules"));
+      assertRealSkillsDirectory(path.join(pluginDir, "skills"));
+      writeJsonAtomic(path.join(pluginDir, "plugin.json"), {
+        name: "agent-methodology",
+        displayName: "Agent Methodology",
+        description: `Universal engineering methodology charter and playbooks (v${version})`,
+      });
+      writeFileAtomic(path.join(pluginDir, "rules", "AGENTS.md"),
+        `<!-- Managed by agent-evolver (v${version}) -->\n\n${coreBody}\n`);
+      syncSkills("antigravity", path.join(pluginDir, "skills"));
+      let hookInstalled = false;
+      if (config.targets.syncHooks) {
+        try {
+          installAntigravityHooks({
+            pluginDir,
+            cliEntryPath,
+            syncStateFile: paths.syncStateFile,
+            ttlHours: config.pack.syncTtlHours,
+            evolverHome: paths.evolverHome,
+            homeDir: paths.homeDir,
+          });
+          hookInstalled = true;
+        } catch (err) {
+          warnings.push(`Antigravity session hook skipped (existing hooks.json left untouched): ${(err as Error).message}`);
         }
-        if (preserveHooks && fs.existsSync(liveHooks)) fs.copyFileSync(liveHooks, path.join(staging, "hooks.json"));
-        copyDirAtomic(staging, paths.antigravityPluginDir);
-      } finally {
-        fs.rmSync(staging, { recursive: true, force: true });
       }
-      syncedTargets.push("antigravity");
+      if (!hookInstalled) fs.rmSync(path.join(pluginDir, "session-start-sync.mjs"), { force: true });
     } else if (target === "dsh") {
       upsertManagedFile(paths.dshAgentsMd, version, coreBody);
       syncedTargets.push("dsh");
@@ -236,17 +274,9 @@ export function syncTargets(
         continue;
       }
       upsertManagedFile(paths.codexAgentsMd, version, coreBody);
-      maxSkillCount = Math.max(
-        maxSkillCount,
-        syncManagedSkillsDir(packSkillsDir, paths.codexSkillsDir)
-      );
-      syncedTargets.push("codex");
+      syncSkills("codex", paths.codexSkillsDir);
     } else if (target === "shared-agents") {
-      maxSkillCount = Math.max(
-        maxSkillCount,
-        syncManagedSkillsDir(packSkillsDir, paths.sharedAgentsSkillsDir)
-      );
-      syncedTargets.push("shared-agents");
+      syncSkills("shared-agents", paths.sharedAgentsSkillsDir);
     }
   }
 
@@ -259,6 +289,7 @@ export function syncTargets(
   return {
     version,
     syncedTargets,
+    incompleteTargets,
     syncedSkillCount: maxSkillCount,
     projectUpdated,
     skippedTargets,
@@ -291,9 +322,24 @@ export function uninstallTargets(paths: EvolverPaths): UninstallResult {
     // Corrupt user settings: leave them untouched rather than fail uninstall.
   }
 
+  assertRealSkillsDirectory(paths.antigravityPluginDir);
   if (fs.existsSync(paths.antigravityPluginDir)) {
-    fs.rmSync(paths.antigravityPluginDir, { recursive: true, force: true });
-    removedPaths.push(paths.antigravityPluginDir);
+    const rules = path.join(paths.antigravityPluginDir, "rules");
+    assertRealSkillsDirectory(rules);
+    removedPaths.push(...removeManagedSkillsDir(path.join(paths.antigravityPluginDir, "skills")));
+    for (const file of [path.join(paths.antigravityPluginDir, "plugin.json"), path.join(rules, "AGENTS.md")]) {
+      if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+      fs.unlinkSync(file);
+      removedPaths.push(file);
+    }
+    try {
+      if (removeAntigravityHooks(paths.antigravityPluginDir)) cleanedFiles.push(path.join(paths.antigravityPluginDir, "hooks.json"));
+    } catch {
+      // Corrupt user hooks: preserve the file.
+    }
+    for (const dir of [rules, path.join(paths.antigravityPluginDir, "skills"), paths.antigravityPluginDir]) {
+      if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+    }
   }
 
   for (const agentsMd of [paths.dshAgentsMd, paths.opencodeAgentsMd, paths.codexAgentsMd]) {

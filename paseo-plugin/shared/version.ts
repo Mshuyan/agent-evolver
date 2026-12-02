@@ -1,1 +1,1 @@
-export const pluginVersion = "0.6.1";
+export const pluginVersion = "0.7.0";

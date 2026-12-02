@@ -1,5 +1,10 @@
 export type SourceName = "claude" | "antigravity" | "dsh" | "opencode" | "codex";
 
+export interface FailedSource {
+  source: SourceName;
+  error: string;
+}
+
 export type TargetName =
   | "claude"
   | "antigravity"
@@ -178,6 +183,11 @@ export interface SkillMeta {
   description: string;
 }
 
+export interface RevertedVersionRange {
+  after: string;
+  before: string;
+}
+
 export interface PackManifest {
   schemaVersion: number;
   packVersion: string;
@@ -186,6 +196,7 @@ export interface PackManifest {
   principles: PrincipleMeta[];
   skills: SkillMeta[];
   changelogSummary: string;
+  revertedVersionRanges?: RevertedVersionRange[];
 }
 
 export interface LintIssue {
@@ -300,6 +311,7 @@ export interface ProjectPackManifest {
   principles: ProjectPrincipleMeta[];
   skills: SkillMeta[];
   changelogSummary: string;
+  revertedVersionRanges?: RevertedVersionRange[];
 }
 
 export interface CrossProjectSignal {
@@ -564,5 +576,6 @@ export interface EvolveResult {
   reviewArtifactPath?: string | null;
   /** Review branch name, when changes were staged on a dedicated branch. */
   reviewBranch?: string | null;
+  failedSources?: FailedSource[];
   gatedDowngrades?: Array<{ id: string; action: string; targetMistakeClass: string; reason: string }>;
 }

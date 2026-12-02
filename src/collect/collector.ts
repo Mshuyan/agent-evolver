@@ -15,6 +15,7 @@ import type {
   RedactedIncident,
   WatermarkEntry,
   WatermarkStore,
+  FailedSource,
 } from "../types.js";
 import { appendJsonl, readJson, readJsonl, writeJsonAtomic } from "../utils/fs.js";
 import { gitResolveRepoRoot } from "../utils/git.js";
@@ -26,7 +27,7 @@ import { collectCodexSessions } from "./adapters/codex.js";
 import { collectDshSessions } from "./adapters/dsh.js";
 import { collectOpenCodeSessions } from "./adapters/opencode.js";
 import { loadPaseoAgentIndex } from "./adapters/shared.js";
-import { attributeVersion, loadDeployments } from "./attribution.js";
+import { attributeVersion, loadDeployments, projectExposureDeployments } from "./attribution.js";
 import { detectFrictionSignals, extractSkillReads, inferMistakeClass } from "./detectors.js";
 import { canonicalizeSession, isInternalEvolverSession } from "./normalize.js";
 import { redactProjectText, redactText, type RedactOptions } from "./redactor.js";
@@ -43,6 +44,7 @@ export interface CollectSummary {
   arcsStitched: number;
   incidentsCreated: number;
   bySource: Record<string, number>;
+  failedSources: FailedSource[];
   sessions: NormalizedSession[];
   arcs: NormalizedArc[];
   incidents: RedactedIncident[];
@@ -50,6 +52,12 @@ export interface CollectSummary {
   byProject?: Record<string, number>;
   /** Non-fatal adapter warnings (e.g. undecodable DSH session files). */
   warnings?: string[];
+}
+
+export function incompleteEvidenceReason(failedSources: readonly FailedSource[]): string | undefined {
+  if (!failedSources.length) return undefined;
+  return "Incomplete collection evidence; unattended changes blocked. Failed sources: " +
+    failedSources.map(({ source, error }) => source + " (" + error + ")").join(", ");
 }
 
 /** Load pack principles for semantic override attribution; best-effort. */
@@ -150,19 +158,57 @@ function inferSignalClass(signal: FrictionSignal): string | undefined {
   return inferMistakeClass(signal.type, evidence);
 }
 
-function persistIncidents(incidentsDir: string, candidates: RedactedIncident[]): RedactedIncident[] {
+interface IncidentCandidate {
+  incident: RedactedIncident;
+  legacyId: (row: RedactedIncident) => string;
+}
+
+function incidentCandidate(incident: RedactedIncident, signal: FrictionSignal): IncidentCandidate {
+  return {
+    incident,
+    legacyId: (row) => {
+      const origin = incident.scope === "project"
+        ? [incident.projectId, row.arcId, incident.sessionIds[0]]
+        : [row.arcId];
+      const fields = [...origin, signal.type, signal.turnIndex, signal.summary];
+      if (incident.scope !== "project" && signal.type === "SESSION_REVIEW_SAMPLE") {
+        fields.push(row.sessionIds.join(","));
+      }
+      return crypto.createHash("sha256").update(fields.join(":")).digest("hex").slice(0, 16);
+    },
+  };
+}
+
+function persistIncidents(incidentsDir: string, candidates: IncidentCandidate[]): RedactedIncident[] {
   const accepted: RedactedIncident[] = [];
-  const existingIdsByDate = new Map<string, Set<string>>();
-  for (const incident of candidates) {
+  const existingByDate = new Map<string, {
+    ids: Set<string>;
+    bySession: Map<string, RedactedIncident[]>;
+  }>();
+  const key = (sessionId: string, signal: string) => JSON.stringify([sessionId, signal]);
+  for (const { incident, legacyId } of candidates) {
     const dayFile = path.join(incidentsDir, `${incident.date}.jsonl`);
-    let seen = existingIdsByDate.get(incident.date);
+    let seen = existingByDate.get(incident.date);
     if (!seen) {
-      seen = new Set(readJsonl<RedactedIncident>(dayFile).map((i) => i.id));
-      existingIdsByDate.set(incident.date, seen);
+      seen = { ids: new Set(), bySession: new Map() };
+      for (const row of readJsonl<RedactedIncident>(dayFile)) {
+        if (!row || typeof row.id !== "string") continue;
+        seen.ids.add(row.id);
+        if (!Array.isArray(row.sessionIds) || !Array.isArray(row.sources)) continue;
+        for (const sessionId of row.sessionIds) {
+          const sessionKey = key(sessionId, row.signalType);
+          const rows = seen.bySession.get(sessionKey) ?? [];
+          rows.push(row);
+          seen.bySession.set(sessionKey, rows);
+        }
+      }
+      existingByDate.set(incident.date, seen);
     }
-    if (seen.has(incident.id)) continue;
+    if (seen.ids.has(incident.id) || seen.bySession.get(key(incident.sessionIds[0]!, incident.signalType))
+      ?.some((row) => row.contextExcerpt === incident.contextExcerpt &&
+        incident.sources.every((source) => row.sources.includes(source)) && row.id === legacyId(row))) continue;
     appendJsonl(dayFile, incident);
-    seen.add(incident.id);
+    seen.ids.add(incident.id);
     accepted.push(incident);
   }
   return accepted;
@@ -203,9 +249,11 @@ export async function collectSessionsAndIncidents(
   // With --ignore-watermarks we run against a disposable in-memory store and
   // NEVER write it back over the persisted watermarks (which would reset
   // incremental collection for every later run).
+  const persisted = loadWatermarks(paths.watermarksFile);
   const baseline: WatermarkStore = ignoreWatermarks || opts?.dryRun
     ? { schemaVersion: 1, entries: {} }
-    : loadWatermarks(paths.watermarksFile);
+    : persisted;
+  const priorKeys = Object.keys(persisted.entries);
   const watermarkUpdates = new Map<string, WatermarkEntry>();
 
   const sinceMs = opts?.since ? Date.parse(opts.since) : undefined;
@@ -215,6 +263,7 @@ export async function collectSessionsAndIncidents(
       : loadPaseoAgentIndex(paths.paseoAgentsDir);
 
   const warnings: string[] = [];
+  const failedSources: FailedSource[] = [];
   const adapterOpts = {
     sinceMs: sinceMs && Number.isFinite(sinceMs) ? sinceMs : undefined,
     ignoreWatermarks: Boolean(ignoreWatermarks || opts?.dryRun),
@@ -238,8 +287,21 @@ export async function collectSessionsAndIncidents(
     if (!adapter) continue;
     const [collect, input] = adapter;
     const localWatermarks = structuredClone(baseline);
+    const reportFailure = (error: unknown) => {
+      const summary = redactText(error instanceof Error ? error.message : String(error), {
+        homeDir: paths.homeDir,
+        denylistPatterns: getGlobalDenylistPatterns(config),
+      }).replace(/\s+/g, " ").slice(0, 300) || "Unknown adapter error";
+      warnings.push(`${source} adapter failed: ${summary}`);
+      if (!failedSources.some((failure) => failure.source === source)) {
+        failedSources.push({ source, error: summary });
+      }
+    };
     try {
-      const batch = (await collect(input, localWatermarks, adapterOpts))
+      if (!fs.existsSync(input) && priorKeys.some((key) => key.startsWith(source + ":") || key.startsWith(source + "-"))) {
+        throw new Error("Previously collected source input is missing");
+      }
+      const batch = (await collect(input, localWatermarks, { ...adapterOpts, reportFailure }))
         .map((raw) => canonicalizeSession(raw, extractSkillReads))
         .filter((session) => !isInternalEvolverSession(session));
       for (const session of batch) allSessions.push(session);
@@ -248,7 +310,7 @@ export async function collectSessionsAndIncidents(
         if (!sameWatermark(update, baseline.entries[key])) watermarkUpdates.set(key, update);
       }
     } catch (error) {
-      warnings.push(`${source} adapter failed: ${error instanceof Error ? error.message : String(error)}`);
+      reportFailure(error);
     }
   }
 
@@ -299,13 +361,13 @@ export async function collectSessionsAndIncidents(
     workspaceRoots: globalWorkspaceRoots,
     denylistPatterns: getGlobalDenylistPatterns(config),
   };
-  const candidates: RedactedIncident[] = [];
+  const candidates: IncidentCandidate[] = [];
   const projectState = new Map<string, {
     privatePaths: ReturnType<typeof resolveProjectPrivatePaths>;
     manifest: ReturnType<typeof readProjectManifest> | null;
     deployments: ReturnType<typeof loadDeployments>;
     redactOpts: RedactOptions;
-    candidates: RedactedIncident[];
+    candidates: IncidentCandidate[];
   }>();
   const nowIso = new Date().toISOString();
 
@@ -313,7 +375,7 @@ export async function collectSessionsAndIncidents(
     for (const session of arc.sessions) {
       for (const sig of session.frictionSignals) {
         const identity = resolveIncidentFacts(sig, session, arc, nowIso, config.schedule.timezone);
-        candidates.push({
+        candidates.push(incidentCandidate({
           ...identity,
           arcId: arc.arcId,
           effectiveVersion: session.effectiveVersion,
@@ -327,7 +389,7 @@ export async function collectSessionsAndIncidents(
           scope: "global",
           projectId: match(session.cwd)?.id ?? null,
           projectRoot: null,
-        });
+        }, sig));
       }
     }
 
@@ -362,7 +424,7 @@ export async function collectSessionsAndIncidents(
       state = {
         privatePaths,
         manifest,
-        deployments: loadDeployments(privatePaths.deploymentsFile),
+        deployments: projectExposureDeployments(loadDeployments(privatePaths.deploymentsFile), manifest),
         redactOpts: {
           homeDir: paths.homeDir,
           workspaceRoots: workspaceRoots.filter((root) => match(root)?.id !== project.id),
@@ -374,14 +436,13 @@ export async function collectSessionsAndIncidents(
     }
     const projectPrinciples = state.manifest?.principles;
     for (const session of sessions) {
-      const effectiveVersion =
-        attributeVersion(session.startedAt, state.deployments) ?? state.manifest?.packVersion ?? null;
+      const effectiveVersion = attributeVersion(session.startedAt, state.deployments);
       const signals: FrictionSignal[] = projectPrinciples?.length
         ? detectFrictionSignals(session, projectPrinciples)
         : session.frictionSignals;
       for (const sig of signals) {
         const identity = resolveIncidentFacts(sig, session, arc, nowIso, config.schedule.timezone);
-        state.candidates.push({
+        state.candidates.push(incidentCandidate({
           ...identity,
           arcId: arc.arcId,
           effectiveVersion,
@@ -398,7 +459,7 @@ export async function collectSessionsAndIncidents(
           scope: "project",
           projectId: project.id,
           projectRoot: project.rootPath,
-        });
+        }, sig));
       }
     }
   }
@@ -406,12 +467,12 @@ export async function collectSessionsAndIncidents(
   const commitProjects = () => Object.fromEntries([...projectState].map(([id, state]) => [
     id,
     opts?.dryRun || state.candidates.length === 0
-      ? state.candidates
+      ? state.candidates.map(({ incident }) => incident)
       : withFileLockSync(state.privatePaths.lockFile, () =>
           persistIncidents(state.privatePaths.incidentsDir, state.candidates)),
   ]));
   const { incidents, projectIncidents } = opts?.dryRun
-    ? { incidents: candidates, projectIncidents: commitProjects() }
+    ? { incidents: candidates.map(({ incident }) => incident), projectIncidents: commitProjects() }
     : withFileLockSync(paths.lockFile, () => {
         const incidents = persistIncidents(paths.incidentsDir, candidates);
         const projectIncidents = commitProjects();
@@ -426,6 +487,7 @@ export async function collectSessionsAndIncidents(
     arcsStitched: arcs.length,
     incidentsCreated: incidents.length,
     bySource,
+    failedSources,
     sessions: allSessions,
     arcs,
     incidents,

@@ -171,9 +171,12 @@ test("publish rejects branch mismatch and same-tag drift, and rollback restores 
   assert.equal(publishPackChanges(repo, policy).committed, false);
   const stale = write(path.join(repo, "docs", "obsolete.txt"), "Not in the tag");
   assert.throws(() => publishPackChanges(repo, policy), /Refusing idempotent publish/);
+  const localEdit = Buffer.from([9, 8, 7]);
+  fs.writeFileSync(original, localEdit);
   const before = gitHeadHash(repo);
   assert.throws(() => rollbackPack(repo, { reason: "Fixture", toTag: "v1.0.0", ...policy }), /dirty/);
   assert.equal(gitHeadHash(repo), before);
+  assert.deepEqual(fs.readFileSync(original), localEdit);
   assert.equal(fs.readFileSync(stale, "utf8"), "Not in the tag");
   fs.unlinkSync(original);
   write(path.join(repo, "extra", "nested", "later"), "later");
@@ -440,47 +443,89 @@ test("Windows task re-install restores the original XML and removes only newly r
   const creates = command.filter((args) => args[0] === "/Create" && args.includes("/TR"));
   assert.equal(creates.length, 3);
   assert.ok(creates.every((args) => args[args.indexOf("/TR") + 1]?.endsWith(' --evolver-home "' + f.paths.evolverHome + '"')));
-  assert.deepEqual(command.filter((args) => args[0] === "/Delete").map((args) => args[2]), ["AgentEvolver\\EvolveDaily"]);
+  const deletes = command.filter((args) => args[0] === "/Delete").map((args) => args[2]);
+  assert.match(creates[0]![2]!, /^\\AgentEvolver-[0-9a-f]{12}\\Sync$/);
+  assert.deepEqual(deletes, [creates[1]![2]]);
+  assert.equal(creates[1]![2], creates[0]![2]!.replace(/\\Sync$/, "\\EvolveDaily"));
   assert.ok(command.findIndex((args) => args[0] === "/Create") > command.findLastIndex((args) => args[0] === "/Query"));
 });
 
-test("systemd and launchd re-install failure restores prior definitions and removes new ones", (t) => {
+test("systemd and launchd re-install failure restores prior definitions and exact prior state", (t) => {
   const f = fixture(t);
   const linux = path.join(f.root, "systemd");
-  const oldTimer = write(path.join(linux, "agent-evolver-sync.timer"), "[Timer]\nOriginal=true\n");
+  const syncTimer = "agent-evolver-sync.timer";
+  const dailyTimer = "agent-evolver-daily.timer";
+  const weeklyTimer = "agent-evolver-weekly.timer";
+  const oldTimer = write(path.join(linux, syncTimer), "[Timer]\nOriginal=true\n");
   const oldService = write(path.join(linux, "agent-evolver-sync.service"), "[Service]\nOriginal=true\n");
+  const oldDailyTimer = write(path.join(linux, dailyTimer), "[Timer]\nOriginal=daily\n");
+  const states = new Map([[syncTimer, "disabled"], [dailyTimer, "enabled-runtime"]]);
+  const active = new Set([syncTimer]); // Disabled and running are independent.
   const calls: string[][] = [];
   const systemd = installScheduler(f.config, f.paths, {
     backend: "systemd", platform: "linux", cliEntryPath: cli, systemdUserDir: linux,
     systemctlExec(args) {
       calls.push(args);
-      if (args[0] === "enable" && args[2]?.endsWith("weekly.timer")) throw new Error("Injected failure");
+      const timer = args.at(-1)!;
+      switch (args[0]) {
+        case "is-enabled": return states.get(timer) ?? "not-found";
+        case "is-active": return active.has(timer) ? "active" : "inactive";
+        case "enable":
+          states.set(timer, args.includes("--runtime") ? "enabled-runtime" : "enabled");
+          if (args.includes("--now")) active.add(timer);
+          if (timer === weeklyTimer) throw new Error("Injected partial activation failure");
+          break;
+        case "disable": states.set(timer, "disabled"); break;
+        case "start": active.add(timer); break;
+        case "stop": active.delete(timer); break;
+      }
       return "";
     },
   });
   assert.equal(systemd.backend, "none");
-  assert.deepEqual(fs.readdirSync(linux).sort(), [path.basename(oldService), path.basename(oldTimer)]);
+  assert.deepEqual(fs.readdirSync(linux).sort(), [oldService, oldTimer, oldDailyTimer].map((file) => path.basename(file)).sort());
   assert.match(fs.readFileSync(oldService, "utf8"), /Original=true/);
   assert.match(fs.readFileSync(oldTimer, "utf8"), /Original=true/);
-  assert.deepEqual(calls.filter((args) => args[0] === "disable").map((args) => args[2]), ["agent-evolver-daily.timer"]);
+  assert.match(fs.readFileSync(oldDailyTimer, "utf8"), /Original=daily/);
+  assert.equal(states.get(syncTimer), "disabled");
+  assert.equal(states.get(dailyTimer), "enabled-runtime");
+  assert.notEqual(states.get(weeklyTimer), "enabled");
+  assert.deepEqual([...active], [syncTimer]);
   assert.equal(calls.filter((args) => args[0] === "daemon-reload").length, 2);
-  assert.deepEqual(calls.at(-1), ["enable", "--now", "agent-evolver-sync.timer"]);
+  assert.ok(calls.findIndex((args) => args[0] === "enable") > calls.findIndex((args) => args[0] === "is-active"));
 
   const mac = path.join(f.root, "LaunchAgents");
-  const original = write(path.join(mac, "com.agent-evolver.sync.plist"), "<plist>Previous configuration</plist>");
+  const syncLabel = "com.agent-evolver.sync";
+  const dailyLabel = "com.agent-evolver.evolve-daily";
+  const weeklyLabel = "com.agent-evolver.evolve-weekly";
+  const original = write(path.join(mac, syncLabel + ".plist"), "<plist>Previous unloaded configuration</plist>");
+  const loadedPlist = write(path.join(mac, dailyLabel + ".plist"), "<plist>Previous loaded configuration</plist>");
+  const loaded = new Set([dailyLabel]);
+  const disabled = new Set([syncLabel]);
   const loads: string[] = [];
   const launchd = installScheduler(f.config, f.paths, {
     backend: "launchd", platform: "darwin", cliEntryPath: cli, launchAgentsDir: mac,
     launchctlExec(args) {
-      const [verb, , file] = args;
-      if (verb === "load" && file) {
+      const [verb, name] = args;
+      if (verb === "print-disabled") return [...disabled].map((label) => '"' + label + '" => disabled').join("\n");
+      if (verb === "list") return loaded.has(name!) ? "{ loaded = true; }" : "";
+      if (verb === "disable") { disabled.add(name!.split("/").at(-1)!); return ""; }
+      const file = args.at(-1)!;
+      const label = path.basename(file, ".plist");
+      if (verb === "unload") loaded.delete(label);
+      if (verb === "load") {
         loads.push(fs.readFileSync(file, "utf8"));
-        if (file.includes("weekly")) throw new Error("Injected failure");
+        loaded.add(label);
+        if (args.includes("-w")) disabled.delete(label);
+        if (label === weeklyLabel) throw new Error("Injected partial load failure");
       }
       return "";
     },
   });
   assert.equal(launchd.backend, "none");
-  assert.deepEqual(fs.readdirSync(mac), [path.basename(original)]);
-  assert.equal(loads.at(-1), "<plist>Previous configuration</plist>");
+  assert.deepEqual(fs.readdirSync(mac).sort(), [original, loadedPlist].map((file) => path.basename(file)).sort());
+  assert.equal(fs.readFileSync(original, "utf8"), "<plist>Previous unloaded configuration</plist>");
+  assert.equal(loads.at(-1), "<plist>Previous loaded configuration</plist>");
+  assert.deepEqual([...loaded], [dailyLabel]);
+  assert.deepEqual([...disabled], [syncLabel]);
 });

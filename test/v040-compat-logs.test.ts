@@ -229,11 +229,12 @@ test("config patch validates every section, preserves unmodified nested fields, 
   assert.deepEqual(changed.projects?.registered, config.projects?.registered);
   assert.equal(config.sources.arcStitching.maxGapMinutes, 30);
   assert.equal(applyConfigPatch(changed, '{"runner":{"reviewer":null}}').runner.reviewer, null);
+  assert.equal(applyConfigPatch(changed, '{"pack":{"localRepo":"fixture-pack"}}').pack.localRepo, "fixture-pack");
   for (const [invalid, error] of [
     ["{", /Invalid --patch/],
     ["[]", /config patch/],
     ['{"schemaVersion":2}', /schemaVersion/],
-    ['{"pack":{"localRepo":"elsewhere"}}', /pack.localRepo/],
+    ['{"pack":{"localRepo":42}}', /pack.localRepo/],
     ['{"pack":{"syncTtlHours":0}}', /pack.syncTtlHours/],
     ['{"sources":{"enabled":["missing"]}}', /sources.enabled/],
     ['{"sources":{"arcStitching":{"enabled":0}}}', /sources.arcStitching.enabled/],

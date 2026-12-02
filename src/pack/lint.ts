@@ -1,9 +1,11 @@
 import fs from "node:fs";
+import { gitLsTrackedSymlinks, isGitRepo } from "../utils/git.js";
 import path from "node:path";
 import type { CoreBudget, LintIssue, LintResult, PackManifest } from "../types.js";
 import { listFilesRecursive } from "../utils/fs.js";
 import { parseSemverTuple } from "../utils/git.js";
 import { parseSkillFrontmatter } from "../utils/yaml.js";
+import { validRevertedVersionRanges } from "./manifest.js";
 import {
   cardFieldRegex,
   compileDenylistPattern,
@@ -137,6 +139,12 @@ export function lintPack(packDir: string, opts?: LintOptions): LintResult {
         code: "INVALID_PACK_VERSION",
         file: "manifest.json",
         message: `Invalid semver packVersion: ${String(manifest.packVersion)}`,
+      });
+    }
+    if (manifest.revertedVersionRanges !== undefined && !validRevertedVersionRanges(manifest.revertedVersionRanges)) {
+      issues.push({
+        severity: "error", code: "INVALID_REVERTED_VERSION_RANGES", file: "manifest.json",
+        message: "revertedVersionRanges must contain ordered semver bounds (after < before)",
       });
     }
     if (!isValidIsoDateString(manifest.updatedAt)) {
@@ -479,26 +487,40 @@ export function lintPack(packDir: string, opts?: LintOptions): LintResult {
 
   const skillsRoot = path.join(packDir, "skills");
   let skillCount = 0;
-  if (fs.existsSync(skillsRoot)) {
-    for (const ent of fs.readdirSync(skillsRoot, { withFileTypes: true })) {
-      let isDir = ent.isDirectory();
-      if (ent.isSymbolicLink()) {
-        const linkTarget = path.resolve(
-          skillsRoot,
-          fs.readlinkSync(path.join(skillsRoot, ent.name))
-        );
-        if (escapesDir(path.resolve(packDir), linkTarget)) {
-          issues.push({
-            severity: "error",
-            code: "SKILL_SYMLINK_ESCAPE",
-            file: path.join("skills", ent.name),
-            message: `Skill entry "${ent.name}" is a symlink pointing outside packDir`,
-          });
-          continue;
-        }
-        isDir = fs.existsSync(linkTarget) && fs.statSync(linkTarget).isDirectory();
+  const rejectSkillLink = (file: string) => {
+    const target = path.resolve(path.dirname(file), fs.readlinkSync(file));
+    issues.push({
+      severity: "error",
+      code: escapesDir(path.resolve(packDir), target) ? "SKILL_SYMLINK_ESCAPE" : "SKILL_SYMLINK",
+      file: path.relative(packDir, file),
+      message: "Symbolic links are not allowed inside skills/",
+    });
+  };
+  const scanSkillLinks = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      if (entry.isSymbolicLink()) rejectSkillLink(file);
+      else if (entry.isDirectory()) scanSkillLinks(file);
+    }
+  };
+  // On Windows, core.symlinks=false can materialize a Git symlink as text.
+  if (process.platform === "win32" && isGitRepo(packDir)) {
+    for (const rel of gitLsTrackedSymlinks(packDir)) {
+      if (rel !== "skills" && !rel.startsWith("skills/")) continue;
+      if (fs.lstatSync(path.join(packDir, rel), { throwIfNoEntry: false })?.isFile()) {
+        issues.push({
+          severity: "error", code: "SKILL_SYMLINK", file: rel,
+          message: "Git symlink entries are not allowed inside skills/",
+        });
       }
-      if (!isDir) continue;
+    }
+  }
+  const skillsStat = fs.lstatSync(skillsRoot, { throwIfNoEntry: false });
+  if (skillsStat?.isSymbolicLink()) rejectSkillLink(skillsRoot);
+  if (skillsStat?.isDirectory()) {
+    scanSkillLinks(skillsRoot);
+    for (const ent of fs.readdirSync(skillsRoot, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
       skillCount++;
       const dirName = ent.name;
       const relPath = path.join("skills", dirName, "SKILL.md");
@@ -512,6 +534,7 @@ export function lintPack(packDir: string, opts?: LintOptions): LintResult {
           message: `Skill directory "${dirName}" must be lowercase kebab-case`,
         });
       }
+      if (fs.lstatSync(skillFile, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
       if (!fs.existsSync(skillFile)) {
         issues.push({
           severity: "error",

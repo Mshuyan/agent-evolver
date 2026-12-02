@@ -205,7 +205,7 @@ test("global scoring filters both exposure bounds and dry-run includes deduplica
     mode: "daily", date: DATE, dryRun: true,
     preCollectedSummary: {
       sessionsCollected: 0, arcsStitched: 0, incidentsCreated: fresh.length, bySource: {},
-      arcs: [], sessions: [], incidents: fresh,
+      arcs: [], sessions: [], incidents: fresh, failedSources: [],
     },
     mockHandler: () => JSON.stringify({ ...proposal(), bumpLevel: "none", principleChanges: [] }),
   });

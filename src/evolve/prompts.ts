@@ -554,7 +554,13 @@ export function parseEvolutionProposal(rawOutput: string): EvolutionProposal {
     typeof item.name === "string" &&
     ["description", "appendSectionMarkdown", "sectionMarkdown", "replaceSectionHeading", "replaceBodyMarkdown"]
       .every((key) => item[key] === undefined || typeof item[key] === "string"));
-  validateItems("hardenSuggestions", () => true);
+  const nonEmpty = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+  const hardenKeys = new Set(["title", "targetMistakeClass", "mechanism", "description", "relatedPrincipleId"]);
+  validateItems("hardenSuggestions", (item) =>
+    Object.keys(item).every((key) => hardenKeys.has(key)) &&
+    ["title", "targetMistakeClass", "description"].every((key) => nonEmpty(item[key])) &&
+    (item.mechanism === "hook" || item.mechanism === "lint" || item.mechanism === "script" || item.mechanism === "ci") &&
+    (item.relatedPrincipleId === undefined || nonEmpty(item.relatedPrincipleId)));
   if (obj.analysisSummary !== undefined && typeof obj.analysisSummary !== "string") {
     throw new Error("Invalid proposal analysisSummary");
   }
@@ -600,16 +606,14 @@ export function buildLintRepairPrompt(ctx: LintRepairContext): string {
 
 /** A lint repair cannot add operations or rewrite the evidence used by the promotion gate. */
 export function acceptLintRepair(original: EvolutionProposal, repaired: EvolutionProposal): EvolutionProposal {
-  const sameOperations = <T>(before: T[], after: T[], key: (item: T) => string): boolean => {
-    const a = before.map(key).sort();
-    const b = after.map(key).sort();
-    return a.length === b.length && a.every((value, index) => value === b[index]);
-  };
+  const key = (item: EvolutionProposal["principleChanges"][number]) =>
+    JSON.stringify([item.id, item.action, item.targetMistakeClass, item.replacesIds ?? []]);
+  const skillKeys = (items: EvolutionProposal["skillUpdates"]) => JSON.stringify(items.map((item) => item.name).sort());
   if (original.bumpLevel !== repaired.bumpLevel ||
-      !sameOperations(original.principleChanges, repaired.principleChanges, (item) =>
-        JSON.stringify([item.id, item.action, item.targetMistakeClass, item.replacesIds ?? []])) ||
-      !sameOperations(original.skillUpdates, repaired.skillUpdates, (item) => item.name)) {
-    throw new Error("Lint repair changed the proposal's operation scope");
+      original.principleChanges.length !== repaired.principleChanges.length ||
+      !original.principleChanges.every((item, index) => key(item) === key(repaired.principleChanges[index]!)) ||
+      skillKeys(original.skillUpdates) !== skillKeys(repaired.skillUpdates)) {
+    throw new Error("Lint repair changed the proposal's operation scope or principle order");
   }
   return {
     ...original,

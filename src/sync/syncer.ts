@@ -1,8 +1,8 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getGlobalDenylistPatterns, saveConfig } from "../config.js";
+import { fingerprintPackTree } from "../pack/review-content.js";
 import { lintPack } from "../pack/lint.js";
 import { readManifest } from "../pack/manifest.js";
 import type { EvolverPaths } from "../paths.js";
@@ -17,6 +17,7 @@ import {
   appendJsonl,
   copyDirAtomic,
   ensureDir,
+  extractManagedBlockBody,
   readJson,
   readJsonl,
   writeJsonAtomic,
@@ -28,10 +29,13 @@ import {
   gitLatestSemverTag,
   gitLsRemoteHead,
   gitLsRemoteTags,
+  isBareGitRepo,
   isGitRepo,
+  resolveGitRemote,
 } from "../utils/git.js";
 import { withFileLockSync } from "../utils/lock.js";
-import { syncTargets } from "./targets.js";
+import { antigravityHookPresent, claudeHookPresent } from "./hooks.js";
+import { snapshotManagedPackSkills, syncTargets, targetSkillsPresent, type SyncTargetsOptions } from "./targets.js";
 
 export interface SyncNowOptions {
   ifStale?: boolean;
@@ -49,6 +53,8 @@ export interface SyncNowResult {
   pulled: boolean;
   version: string | null;
   syncedTargets: TargetName[];
+  incompleteTargets: TargetName[];
+  skippedTargets: ReturnType<typeof syncTargets>["skippedTargets"];
   /** Non-fatal problems (offline fallback, hook install skips, ...). */
   warnings?: string[];
 }
@@ -62,6 +68,10 @@ interface SyncStateExtended extends SyncState {
   syncedTargets?: TargetName[];
   claudeMode?: "rules" | "claude-md";
   syncHooks?: boolean;
+  packContentDigest?: string;
+  hadWarnings?: boolean;
+  remoteSource?: string;
+  remoteBranch?: string;
 }
 
 const EMPTY_STATE: SyncStateExtended = {
@@ -98,7 +108,7 @@ function lintErrors(packDir: string, config: EvolverConfig): string | null {
 
 function hasUsableLocalPack(localRepo: string): boolean {
   return (
-    fs.existsSync(localRepo) &&
+    fs.lstatSync(localRepo, { throwIfNoEntry: false })?.isDirectory() === true &&
     fs.existsSync(path.join(localRepo, "CORE.md")) &&
     fs.existsSync(path.join(localRepo, "manifest.json"))
   );
@@ -120,7 +130,7 @@ function managedBlockPresent(filePath: string): boolean {
   try {
     return (
       fs.existsSync(filePath) &&
-      fs.readFileSync(filePath, "utf8").includes("AGENT-METHODOLOGY:BEGIN")
+      extractManagedBlockBody(fs.readFileSync(filePath, "utf8")) !== null
     );
   } catch {
     return false;
@@ -136,9 +146,9 @@ function targetArtifactsPresent(
     case "claude":
       return config.targets.claudeMode === "claude-md"
         ? managedBlockPresent(paths.claudeMdFile)
-        : fs.existsSync(paths.claudeRulesFile);
+        : fs.lstatSync(paths.claudeRulesFile, { throwIfNoEntry: false })?.isFile() === true;
     case "antigravity":
-      return fs.existsSync(path.join(paths.antigravityPluginDir, "rules", "AGENTS.md"));
+      return fs.lstatSync(path.join(paths.antigravityPluginDir, "rules", "AGENTS.md"), { throwIfNoEntry: false })?.isFile() === true;
     case "dsh":
       return managedBlockPresent(paths.dshAgentsMd);
     case "opencode":
@@ -150,9 +160,51 @@ function targetArtifactsPresent(
   }
 }
 
+function installedTargetsMatch(
+  packDir: string, config: EvolverConfig, paths: EvolverPaths, state: SyncStateExtended, digest: string,
+): boolean {
+  const expected = expectedSyncTargets(config, paths);
+  try {
+    return state.hadWarnings === false &&
+      state.packContentDigest === digest &&
+      state.currentVersion === readManifest(packDir).packVersion &&
+      state.syncedTargets !== undefined && sameTargetSet(state.syncedTargets, expected) &&
+      state.claudeMode === config.targets.claudeMode && state.syncHooks === config.targets.syncHooks &&
+      expected.every((target) =>
+        targetArtifactsPresent(target, config, paths) && targetSkillsPresent(packDir, target, paths) &&
+        (!config.targets.syncHooks ||
+          (target === "claude" ? claudeHookPresent(paths.claudeSettingsFile, paths.evolverHome) :
+            target === "antigravity" ? antigravityHookPresent(paths.antigravityPluginDir) : true)));
+  } catch {
+    return false;
+  }
+}
+
 function emitWarnings(warnings: string[], opts?: SyncNowOptions): void {
   if (!opts?.quiet && warnings.length > 0) {
     process.stderr.write(warnings.map((w) => `Warning: ${w}`).join("\n") + "\n");
+  }
+}
+
+function stageAndActivatePack(
+  localRepo: string, config: EvolverConfig, prepare: (staging: string) => void,
+): void {
+  const existing = fs.lstatSync(localRepo, { throwIfNoEntry: false });
+  if (existing && (!existing.isDirectory() ||
+      (fs.readdirSync(localRepo).length > 0 && !hasUsableLocalPack(localRepo) &&
+        !(isGitRepo(localRepo) && ["manifest.json", "CORE.md"].some((file) => fs.existsSync(path.join(localRepo, file))))))) {
+    throw new Error("Refusing to replace a path not owned by the methodology pack: " + localRepo);
+  }
+  const parent = path.dirname(localRepo);
+  ensureDir(parent);
+  const staging = fs.mkdtempSync(path.join(parent, ".tmp-pack-"));
+  try {
+    prepare(staging);
+    const errors = lintErrors(staging, config);
+    if (errors) throw new Error("Staged pack failed lint check: " + errors);
+    copyDirAtomic(staging, localRepo);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
   }
 }
 
@@ -169,29 +221,16 @@ export function subscribePack(
 ): SyncNowResult {
   return withFileLockSync(paths.lockFile, () => {
     const localRepo = expandTilde(config.pack.localRepo, paths.homeDir);
-    const resolvedSource = fs.existsSync(sourceLocation)
-      ? path.resolve(sourceLocation)
-      : sourceLocation;
+    const resolvedSource = resolveGitRemote(sourceLocation);
 
     if (path.resolve(localRepo) !== resolvedSource) {
-      const parent = path.dirname(localRepo);
-      ensureDir(parent);
-      const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-      const staging = path.join(parent, `.tmp-subscribe-${token}`);
-      try {
-        if (isGitRepo(resolvedSource) || !fs.existsSync(resolvedSource)) {
+      stageAndActivatePack(localRepo, config, (staging) => {
+        if (isGitRepo(resolvedSource) || isBareGitRepo(resolvedSource) || !fs.existsSync(resolvedSource)) {
           gitClone(resolvedSource, staging, config.pack.branch);
         } else {
           copyDirAtomic(resolvedSource, staging);
         }
-        const errs = lintErrors(staging, config);
-        if (errs) {
-          throw new Error(`Subscribed pack failed lint check: ${errs}`);
-        }
-        copyDirAtomic(staging, localRepo);
-      } finally {
-        fs.rmSync(staging, { recursive: true, force: true });
-      }
+      });
     } else {
       const errs = lintErrors(localRepo, config);
       if (errs) {
@@ -215,7 +254,14 @@ export function syncNow(
   paths: EvolverPaths,
   opts?: SyncNowOptions
 ): SyncNowResult {
-  return withFileLockSync(paths.lockFile, () => syncNowUnlocked(config, paths, opts));
+  return withPackWriteLock(config, paths, (sync) => sync(opts));
+}
+
+/** Serialize a pack write and any target synchronization or compensation it requires. */
+export function withPackWriteLock<T>(
+  config: EvolverConfig, paths: EvolverPaths, action: (sync: (options?: SyncNowOptions) => SyncNowResult) => T,
+): T {
+  return withFileLockSync(paths.lockFile, () => action((options) => syncNowUnlocked(config, paths, options)));
 }
 
 function syncNowUnlocked(
@@ -225,75 +271,78 @@ function syncNowUnlocked(
 ): SyncNowResult {
   const prevState = readJson<SyncStateExtended>(paths.syncStateFile, EMPTY_STATE);
 
-  if (
-    opts?.ifStale &&
-    !isSyncStateStale(paths.syncStateFile, config.pack.syncTtlHours)
-  ) {
-    return {
-      skipped: true,
-      reason: "ttl-fresh",
-      pulled: false,
-      version: prevState.currentVersion,
-      syncedTargets: [],
-    };
-  }
-
   const localRepo = expandTilde(config.pack.localRepo, paths.homeDir);
   const projectDir = opts?.projectDir
     ? expandTilde(opts.projectDir, paths.homeDir)
     : undefined;
+  // Explicit TTL throttling is independent of the content-based idempotent skip.
+  if (opts?.ifStale && !opts.force && !projectDir && prevState.hadWarnings !== true &&
+      !isSyncStateStale(paths.syncStateFile, config.pack.syncTtlHours) &&
+      (prevState.packContentDigest === undefined || (hasUsableLocalPack(localRepo) &&
+        installedTargetsMatch(localRepo, config, paths, prevState, fingerprintPackTree(localRepo))))) {
+    return {
+      skipped: true, reason: "ttl-fresh", pulled: false,
+      version: prevState.currentVersion, syncedTargets: [], incompleteTargets: [], skippedTargets: [],
+    };
+  }
+
   let pulled = false;
   let remoteHash = prevState.remoteHash;
   let lastRemoteTag = prevState.lastRemoteTag;
+  let remoteSource = prevState.remoteSource;
+  let remoteBranch = prevState.remoteBranch;
   const warnings: string[] = [];
+  let legacyInstalledSkills: SyncTargetsOptions["legacyInstalledSkills"];
 
   if (config.pack.remoteUrl && !opts?.noPull) {
-    const remoteUrl = config.pack.remoteUrl;
+    const remoteUrl = resolveGitRemote(config.pack.remoteUrl);
     const isRemoteGit =
-      !fs.existsSync(remoteUrl) || isGitRepo(remoteUrl);
+      !fs.existsSync(remoteUrl) || isGitRepo(remoteUrl) || isBareGitRepo(remoteUrl);
 
     if (isRemoteGit) {
       try {
-        if (!isGitRepo(localRepo)) {
-          // Stage the clone so a failure cannot wipe existing local content.
-          const parent = path.dirname(localRepo);
-          ensureDir(parent);
-          const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-          const staging = path.join(parent, `.tmp-sync-clone-${token}`);
-          try {
-            gitClone(remoteUrl, staging, config.pack.branch);
-            copyDirAtomic(staging, localRepo);
-          } finally {
-            fs.rmSync(staging, { recursive: true, force: true });
+        const branch = config.pack.branch;
+        const localIsGit = isGitRepo(localRepo);
+        const remoteCwd = localIsGit ? localRepo : undefined;
+        const headHash = gitLsRemoteHead(remoteUrl, branch, remoteCwd);
+        if (!headHash) throw new Error("Remote pack unreachable: cannot resolve branch " + branch);
+        const latestTag = gitLatestSemverTag(gitLsRemoteTags(remoteUrl, remoteCwd))?.tag ?? null;
+        if (!localIsGit || prevState.remoteSource !== remoteUrl ||
+            prevState.remoteBranch !== branch || headHash !== prevState.remoteHash ||
+            latestTag !== prevState.lastRemoteTag) {
+          if (prevState.syncedTargets?.length && hasUsableLocalPack(localRepo)) {
+            try {
+              if (readManifest(localRepo).packVersion === prevState.currentVersion &&
+                  (!prevState.packContentDigest || fingerprintPackTree(localRepo) === prevState.packContentDigest)) {
+                legacyInstalledSkills = { fingerprints: snapshotManagedPackSkills(localRepo), targets: prevState.syncedTargets };
+              }
+            } catch { /* No trustworthy legacy ownership evidence available. */ }
           }
+          let fetchedHead: string | null = null;
+          stageAndActivatePack(localRepo, config, (staging) => {
+            if (!localIsGit) {
+              gitClone(remoteUrl, staging, branch);
+              fetchedHead = gitHeadHash(staging);
+            } else {
+              // Linked worktrees have a .git pointer into the live repo.
+              // Copying that pointer would stage Git changes against the live index.
+              if (!fs.lstatSync(path.join(localRepo, ".git")).isDirectory()) {
+                throw new Error("Cannot stage a pull from a linked Git working tree");
+              }
+              copyDirAtomic(localRepo, staging);
+              fetchedHead = gitFetchAndPull(staging, branch, remoteUrl);
+            }
+            if (fetchedHead !== headHash) throw new Error("Remote branch changed during staging; retry sync");
+          });
           pulled = true;
-        } else {
-          const remoteTags = gitLsRemoteTags(remoteUrl);
-          const latestTag = gitLatestSemverTag(remoteTags);
-          const headHash = gitLsRemoteHead(remoteUrl, config.pack.branch);
-          const latestTagName = latestTag?.tag ?? null;
-          const latestHash = latestTag?.hash ?? headHash;
-
-          if (
-            (latestTagName && latestTagName !== prevState.lastRemoteTag) ||
-            (latestHash && latestHash !== prevState.remoteHash)
-          ) {
-            gitFetchAndPull(localRepo, config.pack.branch);
-            pulled = true;
-          }
-          lastRemoteTag = latestTagName;
-          remoteHash = latestHash ?? gitHeadHash(localRepo);
         }
-      } catch (err) {
-        // Offline tolerance: a reachable local pack keeps sync working.
-        if (hasUsableLocalPack(localRepo)) {
-          warnings.push(
-            `Remote pack unreachable (${(err as Error).message}); falling back to local pack at ${localRepo}`
-          );
-          remoteHash = gitHeadHash(localRepo) ?? prevState.remoteHash;
-        } else {
-          throw err;
-        }
+        remoteHash = headHash;
+        lastRemoteTag = latestTag;
+        remoteSource = remoteUrl;
+        remoteBranch = branch;
+      } catch (error) {
+        if (!hasUsableLocalPack(localRepo)) throw error;
+        warnings.push("Remote pack not activated (" + (error as Error).message + "); falling back to local pack");
       }
     }
   }
@@ -311,21 +360,10 @@ function syncNowUnlocked(
 
   const manifest = readManifest(localRepo);
 
-  // Idempotent skip: remote tag/sha unchanged AND recorded version/sha/target
-  // fingerprint matches AND key target artifacts exist -> only refresh
-  // lastCheckedAt. Project syncs and --force always run.
-  const expectedTargets = expectedSyncTargets(config, paths);
+  const packContentDigest = fingerprintPackTree(localRepo);
   if (
-    !opts?.force &&
-    !projectDir &&
-    prevState.currentVersion === manifest.packVersion &&
-    (remoteHash ?? null) === (prevState.remoteHash ?? null) &&
-    (lastRemoteTag ?? null) === (prevState.lastRemoteTag ?? null) &&
-    prevState.syncedTargets !== undefined &&
-    sameTargetSet(prevState.syncedTargets, expectedTargets) &&
-    prevState.claudeMode === config.targets.claudeMode &&
-    prevState.syncHooks === config.targets.syncHooks &&
-    expectedTargets.every((t) => targetArtifactsPresent(t, config, paths))
+    !opts?.force && !projectDir && !pulled && warnings.length === 0 &&
+    installedTargetsMatch(localRepo, config, paths, prevState, packContentDigest)
   ) {
     const checkedAt = new Date().toISOString();
     writeJsonAtomic(paths.syncStateFile, { ...prevState, lastCheckedAt: checkedAt });
@@ -336,12 +374,15 @@ function syncNowUnlocked(
       pulled,
       version: manifest.packVersion,
       syncedTargets: [],
+      incompleteTargets: [],
+      skippedTargets: [],
       warnings: warnings.length > 0 ? warnings : undefined,
     };
   }
 
   const syncResult = syncTargets(localRepo, config, paths, {
     projectDir,
+    legacyInstalledSkills,
     cliEntryPath: opts?.cliEntryPath,
   });
   warnings.push(...syncResult.warnings);
@@ -375,16 +416,20 @@ function syncNowUnlocked(
 
   // Ledger first, state second: a crash between the two can only cause a
   // harmless re-sync, never a state that claims an unrecorded deployment.
-  if (!duplicateDeployment) {
+  if (!duplicateDeployment && (deployment.targets.length > 0 || syncResult.incompleteTargets.length === 0)) {
     appendJsonl(paths.deploymentsFile, deployment);
   }
 
   const nextState: SyncStateExtended = {
     lastCheckedAt: nowIso,
-    lastSyncedAt: nowIso,
+    lastSyncedAt: syncResult.incompleteTargets.length ? prevState.lastSyncedAt : nowIso,
     currentVersion: manifest.packVersion,
-    remoteHash: remoteHash ?? (isGitRepo(localRepo) ? gitHeadHash(localRepo) : null),
-    lastRemoteTag: lastRemoteTag ?? `v${manifest.packVersion}`,
+    remoteHash,
+    lastRemoteTag,
+    remoteSource,
+    remoteBranch,
+    packContentDigest,
+    hadWarnings: warnings.length > 0,
     syncedTargets: syncResult.syncedTargets,
     claudeMode: config.targets.claudeMode,
     syncHooks: config.targets.syncHooks,
@@ -407,6 +452,8 @@ function syncNowUnlocked(
     pulled,
     version: manifest.packVersion,
     syncedTargets: syncResult.syncedTargets,
+    incompleteTargets: syncResult.incompleteTargets,
+    skippedTargets: syncResult.skippedTargets,
     warnings: warnings.length > 0 ? warnings : undefined,
   };
 }

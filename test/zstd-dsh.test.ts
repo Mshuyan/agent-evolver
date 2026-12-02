@@ -21,13 +21,13 @@ test("decompressMultiFrameZstdBuffer decodes all concatenated zstd frames withou
   );
   const combined = Buffer.concat([frame1, frame2, frame3]);
 
-  // Confirm raw zlib.zstdDecompressSync alone truncates after frame 1
-  const singleFrameOnly = zlib.zstdDecompressSync(combined).toString("utf8");
-  assert.equal(singleFrameOnly.trim().split("\n").length, 1);
-
+  // Node's built-in zlib.zstdDecompressSync may stop after frame 1 on older
+  // runtimes or decode every frame on newer ones; our RFC 8878 frame walker
+  // must always decode all concatenated frames identically.
   const fullText = decompressMultiFrameZstdBuffer(combined);
   const lines = fullText.trim().split("\n");
   assert.equal(lines.length, 3);
+  assert.equal(JSON.parse(lines[0]!).id, "s1");
   assert.equal(JSON.parse(lines[2]!).type, "assistant/message");
 });
 

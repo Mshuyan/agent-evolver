@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { loadDeployments } from "../collect/attribution.js";
 import { inferMistakeClass, matchesTargetMistakeClass } from "../collect/detectors.js";
-import { readManifest } from "../pack/manifest.js";
+import { isRevertedVersion, readManifest } from "../pack/manifest.js";
 import type { EvolverPaths } from "../paths.js";
 import type {
   DeploymentRecord,
@@ -203,7 +203,7 @@ export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
   const sessionVersions = new Map<string, string | null>();
   for (const arc of opts.collectedArcs ?? []) {
     for (const session of arc.sessions) {
-      sessionVersions.set(session.sessionId, session.effectiveVersion ?? arc.effectiveVersion);
+      sessionVersions.set(session.sessionId, session.effectiveVersion);
     }
   }
 
@@ -223,7 +223,7 @@ interface VersionScorecardCoreOptions {
   date: string;
   now: Date;
   refNowMs: number;
-  manifest: Pick<PackManifest, "principles" | "updatedAt"> | null;
+  manifest: Pick<PackManifest, "principles" | "updatedAt" | "revertedVersionRanges"> | null;
   deployments: DeploymentRecord[];
   activeVersion: string | null;
   deployedTargets: TargetName[];
@@ -238,6 +238,8 @@ interface VersionScorecardCoreOptions {
 /** Score scoped input with the same efficacy and rollback policy for every pack. */
 export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): VersionScorecard {
   const { manifest, deployments, activeVersion, refNowMs, date: dateStr } = opts;
+  const appliedRanges = (manifest?.revertedVersionRanges ?? []).filter(({ before }) =>
+    activeVersion !== null && compareSemverStrings(activeVersion, before) >= 0);
   const cutoff24hMs = refNowMs - MS_PER_DAY;
   const evidence = opts.incidents
     .filter((inc) => inc.signalType !== "SESSION_REVIEW_SAMPLE")
@@ -271,21 +273,49 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
   const recent24hOverrideSessionsByPrinciple = new Map<string, Set<string>>();
 
   const principles = manifest?.principles ?? [];
+  const revisionVersion = (p: PackManifest["principles"][number]) => p.lastTouchedIn ?? p.introducedIn;
+  const observationVersion = (p: PackManifest["principles"][number]) =>
+    p.status === "probation" ? revisionVersion(p) : p.introducedIn;
+  const evidenceRanges = new Map(principles.map((p) => [p.id,
+    appliedRanges.filter(({ after }) => compareSemverStrings(observationVersion(p), after) <= 0)]));
+  const revisionExposed = (effective: string, p: PackManifest["principles"][number]) =>
+    Boolean(parseSemverTuple(effective) && parseSemverTuple(observationVersion(p))) &&
+    compareSemverStrings(effective, observationVersion(p)) >= 0 &&
+    !isRevertedVersion(effective, evidenceRanges.get(p.id) ?? []);
   const firstDeployMsByPrinciple = new Map<string, number>();
   for (const p of principles) {
-    // A host may first receive the principle as part of a later pack version.
+    const version = observationVersion(p);
+    if (!parseSemverTuple(version)) continue;
+    // The current probation revision may first arrive in a later pack.
     for (const deployment of deployments) {
-      if (compareSemverStrings(deployment.version, p.introducedIn) < 0) continue;
+      if (compareSemverStrings(deployment.version, version) < 0 ||
+          isRevertedVersion(deployment.version, evidenceRanges.get(p.id) ?? [])) continue;
       const ms = Date.parse(deployment.deployedAt);
       if (Number.isFinite(ms)) {
         firstDeployMsByPrinciple.set(p.id, Math.min(ms, firstDeployMsByPrinciple.get(p.id) ?? Infinity));
       }
     }
   }
-  const wasExposed = ({ inc, occurrenceMs }: typeof evidence[number], p: PackManifest["principles"][number]) => {
+  const exposedSessions = ({ inc, occurrenceMs }: typeof evidence[number], p: PackManifest["principles"][number]) => {
     const firstDeployMs = firstDeployMsByPrinciple.get(p.id);
-    return (firstDeployMs === undefined || occurrenceMs >= firstDeployMs) &&
-      (!inc.effectiveVersion || compareSemverStrings(inc.effectiveVersion, p.introducedIn) >= 0);
+    const version = observationVersion(p);
+    if (!parseSemverTuple(version) || (firstDeployMs !== undefined && !(occurrenceMs >= firstDeployMs))) return [];
+    if (p.status !== "probation") {
+      return !inc.effectiveVersion ||
+        (compareSemverStrings(inc.effectiveVersion, version) >= 0 &&
+          !isRevertedVersion(inc.effectiveVersion, evidenceRanges.get(p.id)))
+        ? inc.sessionIds
+        : [];
+    }
+    const exposed = (effective: string) => revisionExposed(effective, p);
+    // Legacy arc summaries store one owner's version for potentially several
+    // sessions. Require per-session attribution before counting those peers.
+    const incidentVersion = inc.sessionIds.length === 1 ? inc.effectiveVersion : null;
+    return inc.sessionIds.filter((id) => {
+      const scannedVersion = opts.sessionVersions.get(id);
+      return Boolean(scannedVersion || incidentVersion) &&
+        (!scannedVersion || exposed(scannedVersion)) && (!incidentVersion || exposed(incidentVersion));
+    });
   };
   const principlesById = new Map(principles.map((p) => [p.id, p]));
   const addOverrideSessions = (map: Map<string, Set<string>>, pid: string, ids: string[]) => {
@@ -309,11 +339,12 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
     // Legacy manual records used this field for violations, not user overrides.
     if (inc.signalType === "MANUAL_RECORD" || !pid || occurrenceMs > refNowMs) continue;
     const principle = principlesById.get(pid);
-    if (principle && !wasExposed(item, principle)) continue;
-    addOverrideSessions(overrideSessionsByPrinciple, pid, inc.sessionIds);
+    const eligible = principle ? exposedSessions(item, principle) : inc.sessionIds;
+    if (!eligible.length) continue;
+    addOverrideSessions(overrideSessionsByPrinciple, pid, eligible);
     // Immediate rollback requires occurrence time, not collection time.
     if (inc.occurredAt && occurrenceMs >= cutoff24hMs) {
-      addOverrideSessions(recent24hOverrideSessionsByPrinciple, pid, inc.sessionIds);
+      addOverrideSessions(recent24hOverrideSessionsByPrinciple, pid, eligible);
     }
   }
 
@@ -348,15 +379,15 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
   const windowedOffenders: string[] = [];
 
   for (const p of principles) {
+    const version = observationVersion(p);
     const introMs = firstDeployMsByPrinciple.get(p.id) ?? Date.parse(manifest?.updatedAt ?? "");
     const daysObserved = Number.isFinite(introMs)
       ? Math.max(0, Math.floor((refNowMs - introMs) / MS_PER_DAY))
       : 0;
 
-    // Count sessions attributed to versions >= p.introducedIn
     const seenSessions = new Set<string>();
     for (const [sid, ver] of opts.sessionVersions) {
-      if (ver && compareSemverStrings(ver, p.introducedIn) >= 0) {
+      if (ver && revisionExposed(ver, p)) {
         seenSessions.add(sid);
       }
     }
@@ -366,14 +397,16 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
     const targetRepeatSessions = new Set<string>();
     for (const item of evidence) {
       const { inc, mistakeClass, occurrenceMs } = item;
-      if (occurrenceMs > refNowMs || !wasExposed(item, p)) continue;
-      for (const sid of inc.sessionIds) {
-        if (inc.effectiveVersion) seenSessions.add(sid);
+      if (occurrenceMs > refNowMs) continue;
+      const eligible = exposedSessions(item, p);
+      if (!eligible.length) continue;
+      for (const sid of eligible) {
+        if (opts.sessionVersions.get(sid) ?? inc.effectiveVersion) seenSessions.add(sid);
       }
       if (inc.violatedPrincipleId === p.id ||
           matchesTargetMistakeClass(inc.signalType, mistakeClass, p.targetMistakeClass)) {
         targetRepeatCount++;
-        for (const sid of inc.sessionIds) targetRepeatSessions.add(sid);
+        for (const sid of eligible) targetRepeatSessions.add(sid);
       }
     }
     const relevantSessions = seenSessions.size;
@@ -390,7 +423,7 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
     if (p.status === "probation") {
       if (overrideRecent >= opts.config.rollback.immediateMinSessions) {
         verdict = "rollback";
-        rationale = `Immediate regression: ${overrideRecent} independent sessions overrode probation principle ${p.id} within the 24h window (occurrence time, after first deployment)`;
+        rationale = `Immediate regression: ${overrideRecent} independent sessions exposed to revision ${version} overrode probation principle ${p.id} within the 24h window`;
         immediateOffenders.push(p.id);
       } else if (
         windowReached &&
@@ -448,15 +481,15 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
   const offendingPrincipleIds = [...immediateOffenders, ...windowedOffenders];
   const cutoffs = offendingPrincipleIds.map((id) => {
     const principle = principlesById.get(id);
-    return [principle?.lastTouchedIn, principle?.introducedIn]
-      .find((version): version is string => Boolean(version && parseSemverTuple(version)));
+    const version = principle && revisionVersion(principle);
+    return version && parseSemverTuple(version) ? version : undefined;
   });
   const minCutoff = cutoffs.every((version): version is string => version !== undefined)
     ? cutoffs.sort(compareSemverStrings)[0] : undefined;
   const targetRollbackVersion = activeVersion && minCutoff
     ? opts.listRollbackVersions()
         .filter((version) => parseSemverTuple(version) && compareSemverStrings(version, minCutoff) < 0 &&
-          compareSemverStrings(version, activeVersion) < 0)
+          compareSemverStrings(version, activeVersion) < 0 && !isRevertedVersion(version, appliedRanges))
         .sort(compareSemverStrings).at(-1) ?? null
     : null;
 

@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { attributeVersion, loadDeployments } from "../collect/attribution.js";
-import { collectSessionsAndIncidents, isPathWithinProject, redactProjectText, type CollectSummary } from "../collect/collector.js";
+import { attributeVersion, loadDeployments, projectExposureDeployments } from "../collect/attribution.js";
+import { collectSessionsAndIncidents, incompleteEvidenceReason, isPathWithinProject, redactProjectText, type CollectSummary } from "../collect/collector.js";
 import { INTERNAL_EVOLVER_MARKER } from "../collect/normalize.js";
 import { countChineseChars } from "../pack/lint.js";
 import { bumpSemver, readManifest } from "../pack/manifest.js";
@@ -40,6 +40,7 @@ import type {
   EvolverConfig,
   EvolutionProposal,
   EvolveResult,
+  FailedSource,
   HardenSuggestion,
   LintResult,
   NormalizedArc,
@@ -111,9 +112,7 @@ export function evaluateProjectEfficacy(opts: ProjectEvalOptions): VersionScorec
   const refNowMs = date === today ? now.getTime() : endOfDateInTimezoneMs(date, timezone);
   const privatePaths = resolveProjectPrivatePaths(paths, project.id);
   const manifest = optionalManifest(project);
-  const host = os.hostname();
-  const deployments = loadDeployments(privatePaths.deploymentsFile)
-    .filter((deployment) => deployment.host === host);
+  const deployments = projectExposureDeployments(loadDeployments(privatePaths.deploymentsFile), manifest);
   const deployed = deployments.filter((deployment) => Date.parse(deployment.deployedAt) <= refNowMs);
   const activeVersion = deployed.at(-1)?.version ?? manifest?.packVersion ?? null;
   const lookback = Math.max(7, config.rollback.windowMinDays);
@@ -143,8 +142,7 @@ export function evaluateProjectEfficacy(opts: ProjectEvalOptions): VersionScorec
     totalArcsScanned++;
     for (const session of scopedSessions) {
       if (sessions.has(session.sessionId)) continue;
-      sessions.set(session.sessionId, attributeVersion(session.startedAt, deployments) ??
-        (deployments.length === 0 ? manifest?.packVersion ?? null : null));
+      sessions.set(session.sessionId, attributeVersion(session.startedAt, deployments));
       scannedSessions.push(session);
     }
   }
@@ -311,6 +309,7 @@ export interface ProjectEvolveResult {
   retroPath: string;
   proposal?: EvolutionProposal;
   gatedDowngrades?: EvolveResult["gatedDowngrades"];
+  failedSources?: FailedSource[];
   newVersion?: string;
   reviewArtifactPath?: string;
   lint?: LintResult;
@@ -432,6 +431,8 @@ async function runProjectEvolveInner(
   if (!isValidDateString(date)) throw new Error("Invalid project evolution date: " + date);
   const collected = opts.preCollectedSummary ?? (opts.skipCollect ? undefined :
     await collectSessionsAndIncidents(config, paths, { since: opts.since, dryRun: opts.dryRun }));
+  const failedSources = collected?.failedSources ?? [];
+  const evidenceNote = incompleteEvidenceReason(failedSources);
   const previewIncidents = opts.dryRun ? collected?.projectIncidents?.[project.id] ?? [] : [];
   const scorecard = evaluateProjectEfficacy({
     config, paths, project, date, collectedArcs: collected?.arcs, dryRun: opts.dryRun,
@@ -446,6 +447,7 @@ async function runProjectEvolveInner(
         "- **Action**: " + action,
         "- **Mode**: " + opts.mode,
         "- **Note**: " + (note ?? action),
+        ...(evidenceNote ? ["- **Evidence**: " + evidenceNote] : []),
         ...(details.newVersion ? ["- **Version**: " + details.newVersion] : []),
         ...(details.proposal ? ["", "## Analysis Summary", "", details.proposal.analysisSummary] : []),
         "",
@@ -456,7 +458,7 @@ async function runProjectEvolveInner(
         "",
       ].join("\n"));
     }
-    return { action, status: action, date, scorecard, retroPath, ...details };
+    return { action, status: action, date, scorecard, retroPath, ...details, ...(evidenceNote ? { failedSources } : {}) };
   };
   if (!opts.dryRun) persistHardenSuggestions(privatePaths, scorecard);
 
@@ -469,7 +471,7 @@ async function runProjectEvolveInner(
   const manifest = optionalManifest(project);
   const rollback = scorecard.rollbackDecision;
   const lintOptions = { extraDenylist: config.redaction.denylistPatterns, layout: "staged" as const };
-  if (rollback.shouldRollback && project.publishMode === "auto" && !opts.dryRun) {
+  if (rollback.shouldRollback && !evidenceNote && project.publishMode === "auto" && !opts.dryRun) {
     const restored = withFileLockSync(privatePaths.lockFile, () => {
       assertCurrentBase();
       const result = rollbackProjectFromSnapshot(project, privatePaths, {
@@ -526,6 +528,7 @@ async function runProjectEvolveInner(
     const gated = gateNewPrinciples(originalProposal, incidents, pool, [], date, {
       existingPrinciples: currentManifest.principles,
       verdicts: scorecard.verdicts,
+      promotionBlockedReason: evidenceNote,
     });
     if (!opts.dryRun) persistProjectFindings(privatePaths, incidents, gated.proposal, gated.candidates);
     return gated;
@@ -552,7 +555,7 @@ async function runProjectEvolveInner(
     if (!manifest) writeFileAtomic(path.join(stagingPack, "CORE.md"), core);
     writeProjectManifest(path.join(stagingPack, "manifest.json"), stagedCurrent);
     const snapshots = listProjectSnapshots(privatePaths);
-    const baseline = !opts.dryRun && project.publishMode === "auto" && snapshots.length === 0
+    const baseline = !opts.dryRun && !evidenceNote && project.publishMode === "auto" && snapshots.length === 0
       ? path.join(attemptRoot, "baseline") : undefined;
     if (baseline) copyDirAtomic(stagingPack, baseline);
     let nextVersion = bumpSemver(stagedCurrent.packVersion, proposal.bumpLevel === "minor" ? "minor" : "patch");
@@ -621,10 +624,10 @@ async function runProjectEvolveInner(
     if (opts.dryRun) return finish("review_pending", verified);
     return withFileLockSync(privatePaths.lockFile, () => {
       assertCurrentBase();
-      if (project.publishMode === "review") {
+      if (evidenceNote || project.publishMode === "review") {
         const reviewArtifact = saveProjectReviewArtifact({
           project, privatePaths, stagedDir: stagingPack, newVersion: nextVersion, dateStr: date,
-          summary, proposal, scorecard,
+          summary, proposal, scorecard, ...(evidenceNote ? { failedSources } : {}),
         });
         return finish("review_pending", { ...verified, reviewArtifactPath: reviewArtifact.reviewArtifactPath },
           "Staged project pack awaits explicit approval. " + lintRepairNote);

@@ -2,18 +2,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { EvolverPaths } from "../paths.js";
-import type { EvolutionProposal, LintResult, ReviewContentBinding, VersionScorecard } from "../types.js";
+import type { EvolutionProposal, FailedSource, LintResult, ReviewContentBinding, VersionScorecard } from "../types.js";
 import { copyDirAtomic, ensureDir, readJson, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
 import {
   compareSemverStrings,
   gitCommitAll,
+  gitCommitPaths,
   gitCreateReviewBranchFromDir,
   gitCurrentBranch,
   gitExportRefToDir,
   gitHasChanges,
   gitHasCommits,
-  gitHasRemote,
   gitListSemverTags,
+  gitIndexTreeOid,
+  gitTreeOid,
+  syncGitWorkTreeFromDir,
+  withGitReleaseTransaction,
   gitPush,
   gitTag,
   gitTagExists,
@@ -23,6 +27,8 @@ import {
 import { HARD_MAX_BYTES, HARD_MAX_CHINESE_CHARS, HARD_MAX_PRINCIPLE_CHINESE_CHARS, HARD_MAX_PRINCIPLES, lintPack } from "./lint.js";
 import {
   bumpSemver,
+  isRevertedVersion,
+  mergeRevertedVersionRanges,
   prependChangelogEntry,
   readManifest,
   writeManifest,
@@ -49,6 +55,8 @@ export interface PublishOptions {
    * Defaults to "main" only for backward compatibility with old callers.
    */
   branch?: string;
+  remote?: string | null;
+  ownedPaths?: string[];
 }
 
 export interface PublishResult {
@@ -80,32 +88,27 @@ export function publishPackChanges(
   if (opts.autoGitCommitTag && isGitRepo(packDir)) {
     // Idempotent release: when the version tag already exists, never create a
     // redundant commit or move the existing tag to a different commit.
-    assertPublishBranch(packDir, opts.branch ?? (opts.autoGitPush && gitHasRemote(packDir) ? "main" : undefined));
+    assertPublishBranch(packDir, opts.branch ?? (opts.autoGitPush ? "main" : undefined));
     if (gitTagExists(packDir, tag)) {
-      const exported = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-publish-tag-"));
-      try {
-        gitExportRefToDir(packDir, "refs/tags/" + tag, exported);
-        const exact = { includeExecutable: true };
-        if (fingerprintPackTree(exported, exact) !== fingerprintPackTree(packDir, exact)) {
-          throw new Error("Refusing idempotent publish: existing tag " + tag + " differs from the live pack content");
-        }
-      } finally {
-        fs.rmSync(exported, { recursive: true, force: true });
+      if (gitIndexTreeOid(packDir, packDir, opts.ownedPaths) !== gitTreeOid(packDir, "refs/tags/" + tag)) {
+        throw new Error("Refusing idempotent publish: existing tag " + tag + " differs from the live pack content");
       }
     } else {
-      if (!gitHasCommits(packDir) || gitHasChanges(packDir)) {
-        gitCommitAll(
-          packDir,
-          opts.commitMessage ?? `chore(pack): release ${tag}`
-        );
+      const message = opts.commitMessage ?? `chore(pack): release ${tag}`;
+      if (opts.ownedPaths !== undefined) {
+        const expected = gitIndexTreeOid(packDir, packDir, opts.ownedPaths);
+        if (expected !== gitTreeOid(packDir, "HEAD")) {
+          gitCommitPaths(packDir, message, opts.ownedPaths);
+          committed = true;
+          if (gitTreeOid(packDir, "HEAD") !== expected) throw new Error("Release commit does not match the intended pack tree");
+        }
+      } else if (!gitHasCommits(packDir) || gitHasChanges(packDir)) {
+        gitCommitAll(packDir, message);
         committed = true;
       }
       gitTag(packDir, tag, `Methodology pack ${tag}`);
     }
-    if (opts.autoGitPush && gitHasRemote(packDir)) {
-      gitPush(packDir, opts.branch ?? "main", tag);
-      pushed = true;
-    }
+    if (opts.autoGitPush) pushed = gitPush(packDir, opts.branch ?? "main", tag, opts.remote);
   }
 
   return {
@@ -127,6 +130,7 @@ export interface RollbackOptions {
   force?: boolean;
   /** Branch to push when autoGitPush is enabled (config.pack.branch). */
   branch?: string;
+  remote?: string | null;
 }
 
 export interface RollbackResult {
@@ -151,8 +155,10 @@ function normalizeRollbackTarget(toTag: string | undefined, tags: string[]): str
   return trimmed;
 }
 
-/** Mirror every staged pack entry while preserving Git metadata. */
-export function syncStagingToRepo(stagingDir: string, repoDir: string): void {
+/** Replace owned pack content, preserving Git metadata and untracked paths. */
+export function syncStagingToRepo(stagingDir: string, repoDir: string): string[] {
+  if (isGitRepo(repoDir)) return syncGitWorkTreeFromDir(stagingDir, repoDir);
+  const owned: string[] = [];
   const mirror = (source: string, dest: string) => {
     ensureDir(dest);
     const staged = new Map(fs.readdirSync(source, { withFileTypes: true }).map((entry) => [entry.name, entry]));
@@ -167,6 +173,7 @@ export function syncStagingToRepo(stagingDir: string, repoDir: string): void {
       if (entry.name === ".git") continue;
       const from = path.join(source, entry.name);
       const to = path.join(dest, entry.name);
+      if (!entry.isDirectory()) owned.push(path.relative(repoDir, to).split(path.sep).join("/"));
       if (entry.isDirectory()) {
         mirror(from, to);
         if (fs.readdirSync(to).length === 0) fs.rmdirSync(to);
@@ -182,6 +189,28 @@ export function syncStagingToRepo(stagingDir: string, repoDir: string): void {
     }
   };
   mirror(stagingDir, repoDir);
+  return owned;
+}
+
+/** A local release is all-or-restored. Push only after its tag is durable. */
+export function publishStagedPack(packDir: string, stagingDir: string, opts: PublishOptions): PublishResult {
+  if (!isGitRepo(packDir)) {
+    if (fs.lstatSync(path.join(packDir, ".git"), { throwIfNoEntry: false })) {
+      throw new Error("Cannot replace a pack with invalid Git metadata");
+    }
+    // Non-Git packs own their directory. Validate before the atomic swap.
+    const result = publishPackChanges(stagingDir, { ...opts, autoGitCommitTag: false, autoGitPush: false });
+    copyDirAtomic(stagingDir, packDir);
+    return result;
+  }
+  if (opts.autoGitCommitTag && opts.autoGitPush) assertPublishBranch(packDir, opts.branch ?? "main");
+  const tag = "v" + readManifest(stagingDir).packVersion;
+  const result = withGitReleaseTransaction(packDir, tag, (mirror) =>
+    publishPackChanges(packDir, { ...opts, autoGitPush: false, ownedPaths: mirror(stagingDir) }));
+  if (opts.autoGitCommitTag && opts.autoGitPush) {
+    result.pushed = gitPush(packDir, opts.branch ?? "main", result.tag, opts.remote);
+  }
+  return result;
 }
 
 /**
@@ -222,9 +251,9 @@ export function rollbackPack(
     throw new Error(`Cannot rollback: ${packDir} is not a git repository`);
   }
 
-  if (gitHasChanges(packDir)) throw new Error("Cannot rollback a dirty pack working tree");
+  if (gitHasChanges(packDir, { includeUntracked: false })) throw new Error("Cannot rollback a dirty pack working tree");
   if (opts.autoGitCommitTag ?? true) {
-    assertPublishBranch(packDir, opts.branch ?? (opts.autoGitPush && gitHasRemote(packDir) ? "main" : undefined));
+    assertPublishBranch(packDir, opts.branch ?? (opts.autoGitPush ? "main" : undefined));
   }
   const currentManifest = readManifest(packDir);
   const currentVersion = currentManifest.packVersion;
@@ -233,10 +262,24 @@ export function rollbackPack(
     throw new Error("No semver tags found in methodology pack repository");
   }
 
+  const safeReason = sanitizePublicRollbackReason(opts.reason);
   let targetTag = normalizeRollbackTarget(opts.toTag, tags);
+  const localTag = "v" + currentVersion;
+  const previousRollback = /^Rollback to (v?\d+\.\d+\.\d+): /.exec(currentManifest.changelogSummary)?.[1];
+  if ((opts.autoGitCommitTag ?? true) && opts.autoGitPush && previousRollback &&
+      (!targetTag || targetTag === previousRollback) &&
+      currentManifest.changelogSummary === `Rollback to ${previousRollback}: ${safeReason}` &&
+      gitTagExists(packDir, localTag) &&
+      runGit(["rev-parse", `refs/tags/${localTag}^{commit}`], { cwd: packDir }) === runGit(["rev-parse", "HEAD"], { cwd: packDir }) &&
+      runGit(["log", "-1", "--format=%s"], { cwd: packDir }) ===
+        `revert(pack): rollback to ${previousRollback} as ${localTag} (${safeReason})`) {
+    gitPush(packDir, opts.branch ?? "main", localTag, opts.remote);
+    return { restoredFromTag: previousRollback, newVersion: currentVersion, newTag: localTag };
+  }
   if (!targetTag) {
     const older = tags.filter(
-      (t) => compareSemverStrings(t, `v${currentVersion}`) < 0
+      (t) => compareSemverStrings(t, `v${currentVersion}`) < 0 &&
+        !isRevertedVersion(t, currentManifest.revertedVersionRanges)
     );
     targetTag = older[older.length - 1];
   }
@@ -260,12 +303,11 @@ export function rollbackPack(
   }
   const newTag = `v${newVersion}`;
   const today = new Date().toISOString().slice(0, 10);
-  const safeReason = sanitizePublicRollbackReason(opts.reason);
 
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-rollback-"));
   const stagingDir = path.join(stagingRoot, "pack");
   try {
-    gitExportRefToDir(packDir, "refs/tags/" + targetTag, stagingDir);
+    gitExportRefToDir(packDir, "refs/tags/" + targetTag, stagingDir, { rejectSymlinksUnder: "skills" });
 
     const restoredManifest = readManifest(stagingDir);
 
@@ -280,6 +322,9 @@ export function rollbackPack(
       writeFileAtomic(corePath, updatedCore);
     }
 
+    restoredManifest.revertedVersionRanges = mergeRevertedVersionRanges(
+      currentManifest, restoredManifest, newVersion,
+    );
     restoredManifest.packVersion = newVersion;
     restoredManifest.updatedAt = new Date().toISOString();
     restoredManifest.changelogSummary = `Rollback to ${targetTag}: ${safeReason}`;
@@ -300,18 +345,17 @@ export function rollbackPack(
       );
     }
 
-    // Verified: now (and only now) touch repoDir.
-    syncStagingToRepo(stagingDir, packDir);
-
-    if (opts.autoGitCommitTag ?? true) {
-      gitCommitAll(
-        packDir,
-        `revert(pack): rollback to ${targetTag} as ${newTag} (${safeReason})`
-      );
-      gitTag(packDir, newTag, `Rollback to ${targetTag}: ${safeReason}`);
-      if (opts.autoGitPush && gitHasRemote(packDir)) {
-        gitPush(packDir, opts.branch ?? "main", newTag);
+    withGitReleaseTransaction(packDir, newTag, (mirror) => {
+      const ownedPaths = mirror(stagingDir);
+      if (opts.autoGitCommitTag ?? true) {
+        const expected = gitIndexTreeOid(packDir, packDir, ownedPaths);
+        gitCommitPaths(packDir, `revert(pack): rollback to ${targetTag} as ${newTag} (${safeReason})`, ownedPaths);
+        if (gitTreeOid(packDir, "HEAD") !== expected) throw new Error("Rollback commit does not match the intended pack tree");
+        gitTag(packDir, newTag, `Rollback to ${targetTag}: ${safeReason}`);
       }
+    });
+    if ((opts.autoGitCommitTag ?? true) && opts.autoGitPush) {
+      gitPush(packDir, opts.branch ?? "main", newTag, opts.remote);
     }
 
     return {
@@ -339,6 +383,7 @@ export interface GlobalReviewArtifact extends ReviewContentBinding {
   publishedFingerprint?: string;
   appliedAt?: string;
   appliedVersion?: string;
+  failedSources?: FailedSource[];
 }
 
 export type PendingGlobalReview = GlobalReviewArtifact & { reviewArtifactPath: string };
@@ -369,6 +414,7 @@ export interface PublishReviewArtifactOptions {
   proposal: EvolutionProposal;
   scorecard?: VersionScorecard;
   baseVersion?: string;
+  failedSources?: FailedSource[];
 }
 
 export interface PublishReviewArtifactResult {
@@ -412,6 +458,7 @@ export function publishReviewArtifact(
     createdAt: new Date().toISOString(),
     baseVersion: opts.baseVersion ?? readManifest(opts.repoDir).packVersion,
     baseFingerprint: fingerprintPackTree(opts.repoDir),
+    ...(opts.failedSources?.length ? { failedSources: opts.failedSources } : {}),
   };
 
   let reviewBranch: string | null = null;
@@ -451,6 +498,8 @@ function renderReviewMarkdown(
     "## 提案摘要",
     "",
     opts.summary,
+    ...(opts.failedSources?.length ? ["", "Incomplete collection evidence; explicit approval required.",
+      ...opts.failedSources.map(({ source, error }) => "- " + source + ": " + error)] : []),
     "",
     proposal.analysisSummary,
     "",

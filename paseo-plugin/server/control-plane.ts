@@ -8,7 +8,7 @@ import {
   evolverSchedulerRpc, evolverSubscribeRpc, projectDetailsSchema, scheduleSchema, schedulerHealthSchema,
   runLogEntrySchema, subscribeResultSchema, workspaceSchema, type EvolverInspectResult, type ProviderCatalog,
 } from "../shared/contracts.ts";
-import { resolveDataHome, runCliJson } from "./cli-process.ts";
+import { cliFlag, resolveDataHome, runCliJson } from "./cli-process.ts";
 import type { EvolverBridgeOptions, PaseoApi } from "./evolver-bridge.ts";
 
 type ConfigGet = z.infer<typeof evolverConfigGetRpc.output>;
@@ -40,10 +40,7 @@ async function cliRecord(args: string[], opts: EvolverBridgeOptions): Promise<Re
 }
 
 function optionalFlag(args: string[], flag: string, value?: string | number | boolean): void {
-  if (value === undefined) return;
-  // A leading "-" is meaningful text, not a second option.
-  if (typeof value === "boolean" || String(value).startsWith("-")) args.push(flag + "=" + value);
-  else args.push(flag, String(value));
+  if (value !== undefined) args.push(cliFlag(flag, value));
 }
 
 type ConfigSdk = {
@@ -276,8 +273,12 @@ export async function runEvolverRollback(input: z.infer<typeof evolverRollbackRp
     if (!rolledBackTo) throw new Error("核心未返回回滚目标");
     const newVersion = str(rb?.newVersion);
     const sync = record(synced);
+    const incomplete = Array.isArray(sync?.incompleteTargets)
+      ? sync.incompleteTargets.filter((item): item is string => typeof item === "string" && item.length > 0)
+      : [];
     const summary = "已恢复 " + rolledBackTo + (newVersion ? "，新版本 " + newVersion : "") +
-      (sync?.skipped === true ? "，同步已跳过" : "");
+      (sync?.skipped === true ? "，同步已跳过" : "") +
+      (incomplete.length ? "，部分目标未完全同步：" + incomplete.join(", ") : "");
     return { ok: true, rolledBackTo, summary, error: null };
   } catch (error) {
     return { ok: false, summary: "回滚命令未确认成功", error: msg(error) };
@@ -358,27 +359,40 @@ function addProjectDetails(data: Record<string, unknown>, opts: EvolverBridgeOpt
   const content = boundedText(path.join(project.rootPath, "AGENTS.md"));
   const charter = content?.match(/<!--\s*AGENT-METHODOLOGY-PROJECT:BEGIN(?:\s+[^>]*)?\s*-->\s*([\s\S]*?)\s*<!--\s*AGENT-METHODOLOGY-PROJECT:END\s*-->/)?.[1] ?? null;
   const reviewsDir = path.join(resolveDataHome(opts.evolverHome), "private", "projects", project.id, "reviews");
-  const reviewSummaries = pendingReviews.map((review) => {
-    if (typeof review !== "string") return {
-      path: review.reviewArtifactPath, summary: review.summary ?? null, version: review.version,
-      principles: review.principles ?? [], contentSha256: review.contentSha256, baseVersion: review.baseVersion,
-    };
+  const readable: typeof pendingReviews = [];
+  const reviewSummaries: NonNullable<typeof parsed.data.reviewSummaries> = [];
+  for (const review of pendingReviews) {
+    if (typeof review !== "string") {
+      readable.push(review);
+      reviewSummaries.push({
+        path: review.reviewArtifactPath, summary: review.summary ?? null, version: review.version,
+        principles: review.principles ?? [], contentSha256: review.contentSha256, baseVersion: review.baseVersion,
+        failedSources: review.failedSources,
+      });
+      continue;
+    }
     const file = review;
     let entry: Record<string, unknown> | null = null;
-    if (path.dirname(path.resolve(file)) === reviewsDir) {
-      try { entry = record(JSON.parse(boundedText(file) ?? "null")); } catch { /* unavailable */ }
+    try {
+      if (path.extname(file) === ".json" && path.dirname(path.resolve(file)) === reviewsDir &&
+          fs.lstatSync(file).isFile()) entry = record(JSON.parse(boundedText(file) ?? "null"));
+    } catch {
+      // An unavailable legacy review must not hide other entries.
     }
-    if (entry?.projectId !== project.id) entry = null;
+    const version = str(entry?.newVersion);
+    if (entry?.projectId !== project.id || !version) continue;
     const changes = record(entry?.proposal)?.principleChanges;
     const principles = Array.isArray(changes) ? changes.flatMap((value: unknown) => {
       const change = record(value);
       const id = str(change?.id);
       const action = str(change?.action);
-      return id && action ? [{ id, action, title: str(change?.title) ?? "" }] : [];
+      const title = str(change?.title);
+      return id && action ? [{ id, action, ...(title === undefined ? {} : { title }) }] : [];
     }) : [];
-    return { path: file, summary: str(entry?.summary) ?? null, version: str(entry?.newVersion) ?? null, principles };
-  });
-  return { ...data, charter, reviewSummaries };
+    readable.push(file);
+    reviewSummaries.push({ path: file, summary: str(entry.summary) ?? null, version, principles });
+  }
+  return { ...data, charter, pendingReviews: readable, pendingReviewsCount: readable.length, reviewSummaries };
 }
 
 const projectMessages = {

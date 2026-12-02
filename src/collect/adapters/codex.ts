@@ -16,6 +16,7 @@ import {
   extractReferencedSessionIds,
   extractText,
   normalizeTimestamp,
+  parseJsonObject,
 } from "./shared.js";
 
 export function collectCodexSessions(
@@ -142,14 +143,8 @@ function parseCodexRollout(
   const raw = fs.readFileSync(filePath, "utf8");
   const objs: Array<Record<string, unknown>> = [];
   for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const value = JSON.parse(trimmed) as Record<string, unknown> | null;
-      if (value && typeof value === "object" && !Array.isArray(value)) objs.push(value);
-    } catch {
-      // Skip malformed line
-    }
+    const value = parseJsonObject(line);
+    if (value) objs.push(value);
   }
 
   const mirroredEvents = mirroredEventIndexes(objs);

@@ -158,23 +158,31 @@ export const projectListEntrySchema = projectEntrySchema.extend({
 });
 const reviewDigest = z.string().regex(/^[a-f0-9]{64}$/);
 const reviewBinding = { contentSha256: reviewDigest.optional(), baseVersion: z.string().optional() };
-const reviewPrinciple = z.object({ id: z.string(), action: z.string(), title: z.string() });
+const reviewPrinciple = z.object({ id: z.string(), action: z.string(), title: z.string().optional() });
+const reviewEvidence = { failedSources: z.array(z.object({ source: z.string(), error: z.string() })).optional() };
+
+function readableEntries<T extends z.ZodType>(schema: T) {
+  return z.array(z.unknown()).transform((items) => items.flatMap((item) => {
+    const parsed = schema.safeParse(item);
+    return parsed.success ? [parsed.data] : [];
+  }));
+}
 
 export const projectDetailsSchema = z.looseObject({
   project: projectEntrySchema,
   manifest: record.nullable(),
   packVersion: z.string().nullable(),
   snapshots: z.array(z.string()),
-  pendingReviews: z.array(z.union([z.string(), z.object({
-    reviewArtifactPath: text, version: z.string(), createdAt: z.string(), ...reviewBinding,
-    summary: z.string().optional(), principles: z.array(reviewPrinciple).optional(),
+  pendingReviews: readableEntries(z.union([text, z.object({
+    reviewArtifactPath: text, version: z.string(), createdAt: z.string().default(""), ...reviewBinding, ...reviewEvidence,
+    summary: z.string().optional(), principles: readableEntries(reviewPrinciple).optional(),
   })])),
   pendingReviewsCount: z.number(),
   latestScorecard: record.nullable(),
   charter: z.string().nullable().optional(),
   reviewSummaries: z.array(z.object({
     path: z.string(), summary: z.string().nullable(), version: z.string().nullable(),
-    principles: z.array(reviewPrinciple), ...reviewBinding,
+    principles: z.array(reviewPrinciple), ...reviewBinding, ...reviewEvidence,
   })).optional(),
 });
 
@@ -199,11 +207,13 @@ const manifestSchema = z.object({
   schemaVersion: z.number(), packVersion: z.string(), updatedAt: z.string(),
   coreBudget: z.object({ maxChineseChars: z.number(), maxPrinciples: z.number(), maxBytes: z.number() }),
   principles: z.array(principleSchema), skills: z.array(skillSchema), changelogSummary: z.string(),
+  revertedVersionRanges: z.array(z.object({ after: z.string(), before: z.string() })).optional(),
 });
 const principleChangeSchema = z.object({
   action: z.enum(["add", "update", "merge", "demote", "deprecate", "promote"]),
-  id: z.string(), title: z.string(), domain: z.string(), targetMistakeClass: z.string(), playbook: z.string(),
-  trigger: z.string(), actionText: z.string(), antiPattern: z.string(), selfCheck: z.string(),
+  id: z.string(), title: z.string().optional(), domain: z.string().optional(),
+  targetMistakeClass: z.string().optional(), playbook: z.string().optional(),
+  trigger: z.string().optional(), actionText: z.string().optional(), antiPattern: z.string().optional(), selfCheck: z.string().optional(),
   replacesIds: z.array(z.string()).optional(), demoteToSkill: z.string().optional(), demotedGuidance: z.string().optional(),
 });
 const hardenMechanismSchema = z.object({
@@ -212,12 +222,12 @@ const hardenMechanismSchema = z.object({
 });
 const pendingGlobalReviewSchema = z.object({
   schemaVersion: z.literal(1), date: z.string(), createdAt: z.string(), version: z.string(),
-  summary: z.string(), repoDir: z.string(), reviewBranch: z.string().nullable(), reviewArtifactPath: text,
+  summary: z.string().default(""), repoDir: z.string(), reviewBranch: z.string().nullable().default(null), reviewArtifactPath: text,
   proposal: z.looseObject({
-    principleChanges: z.array(principleChangeSchema), changelogBullets: z.array(z.string()),
+    principleChanges: readableEntries(principleChangeSchema).default([]), changelogBullets: z.array(z.string()).default([]),
   }),
-  scorecard: record.nullable(),
-  ...reviewBinding, baseFingerprint: z.string().optional(), reviewCommit: z.string().optional(),
+  scorecard: record.nullable().default(null),
+  ...reviewBinding, ...reviewEvidence, baseFingerprint: z.string().optional(), reviewCommit: z.string().optional(),
   publishedFingerprint: z.string().optional(), appliedAt: z.string().optional(), appliedVersion: z.string().optional(),
 });
 const candidateSchema = z.object({
@@ -230,7 +240,7 @@ export const inspectCliResultSchema = z.object({
   ok: z.literal(true), version: z.string().nullable(), remoteUrl: z.string().nullable(), branch: z.string(),
   packDir: z.string(), coreMarkdown: z.string().nullable(), manifest: manifestSchema.nullable(),
   skills: z.array(skillSchema.extend({ content: z.string().nullable() })),
-  changelogMarkdown: z.string().nullable(), pendingReviews: z.array(pendingGlobalReviewSchema),
+  changelogMarkdown: z.string().nullable(), pendingReviews: readableEntries(pendingGlobalReviewSchema),
   hardenSuggestions: z.array(hardenMechanismSchema.extend({ id: z.string(), createdAt: z.string().optional() })),
   candidates: z.array(candidateSchema),
   recentRetros: z.array(z.object({ date: z.string(), summary: z.string() })),

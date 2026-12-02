@@ -17,6 +17,7 @@ import {
   extractReferencedSessionIds,
   extractText,
   normalizeTimestamp,
+  parseJsonObject,
 } from "./shared.js";
 
 export function collectDshSessions(
@@ -77,9 +78,9 @@ function parseDshSessionFile(
     raw = decompressMultiFrameZstd(filePath);
   } catch (err) {
     // Surface decode failures instead of silently dropping the session.
-    opts?.warnings?.push(
-      `dsh: failed to decompress ${filePath}: ${(err as Error).message}`
-    );
+    const detail = "failed to decompress session: " + (err instanceof Error ? err.message : String(err));
+    if (opts?.reportFailure) opts.reportFailure(detail);
+    else opts?.warnings?.push("dsh: " + detail);
     return null;
   }
 
@@ -94,14 +95,8 @@ function parseDshSessionFile(
   const refIds = new Set<string>();
 
   for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let obj: Record<string, unknown>;
-    try {
-      obj = JSON.parse(trimmed) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
+    const obj = parseJsonObject(line);
+    if (!obj) continue;
 
     const type = typeof obj.type === "string" ? obj.type : "";
     const ts = obj.time
@@ -147,14 +142,7 @@ function parseDshSessionFile(
     } else if (type === "tool/call") {
       const name = typeof data.name === "string" ? data.name : "tool";
       const callId = typeof data.callId === "string" ? data.callId : undefined;
-      let parsedArgs: unknown = data.arguments;
-      if (typeof data.arguments === "string") {
-        try {
-          parsedArgs = JSON.parse(data.arguments);
-        } catch {
-          parsedArgs = {};
-        }
-      }
+      const parsedArgs = typeof data.arguments === "string" ? parseJsonObject(data.arguments) : data.arguments;
       const te: ToolEvent = {
         callId,
         name,

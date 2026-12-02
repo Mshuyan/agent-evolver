@@ -45,10 +45,22 @@ export default function contribute(server: PluginServerContext) {
   const evolution = createEvolutionSession();
   let disposed = false;
 
+  async function requireValues(): Promise<EvolverSettingsValues> {
+    if (disposed) throw new Error("插件已停用");
+    let state: Awaited<ReturnType<typeof settings.read>>;
+    try {
+      state = await settings.read();
+    } catch {
+      throw new Error("无法读取当前插件设置，操作已停止");
+    }
+    if (disposed) throw new Error("插件已停用");
+    if (state.status !== "ready") throw new Error("当前插件设置无效，操作已停止");
+    return state.values;
+  }
+
   async function readValues(): Promise<EvolverSettingsValues> {
     try {
-      const state = await settings.read();
-      return state.status === "ready" ? state.values : DEFAULT_EVOLVER_SETTINGS;
+      return await requireValues();
     } catch {
       return DEFAULT_EVOLVER_SETTINGS;
     }
@@ -63,14 +75,7 @@ export default function contribute(server: PluginServerContext) {
       appendSystemPrompt: [...(request.appendSystemPrompt ?? []), EVOLVER_TOOLS_HINT],
       tools: [
         ...request.tools,
-        ...createEvolverTools({
-          readSettings: async () => {
-            if (disposed) throw new Error("插件已停用");
-            const state = await settings.read();
-            if (state.status !== "ready") throw new Error("无法读取智能体工具的当前插件设置");
-            return state.values;
-          },
-        }),
+        ...createEvolverTools({ readSettings: requireValues }),
       ],
     };
   });
@@ -81,7 +86,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(evolverSyncRpc, async (input, { paseo }) => {
-    const values = await readValues();
+    const values = await requireValues();
     return syncMethodology(
       {
         force: input.force,
@@ -94,7 +99,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(evolverRecordMistakeRpc, async (input) => {
-    const values = await readValues();
+    const values = await requireValues();
     return recordMistake(input, { cliPath: values.cliPath, evolverHome: values.evolverHome });
   });
 
@@ -104,16 +109,18 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(evolverConfigGetRpc, async (_input, { paseo }) => getEvolverConfig(await readValues(), paseo));
-  server.handle(evolverConfigSaveRpc, async (input) => saveEvolverConfig(input, await readValues()));
-  server.handle(evolverSubscribeRpc, async (input) => subscribeEvolverPack(input, await readValues()));
-  server.handle(evolverEvolveRpc, async (input) => evolution.invoke(input, await readValues()));
-  server.handle(evolverRollbackRpc, async (input) => runEvolverRollback(input, await readValues()));
+  server.handle(evolverConfigSaveRpc, async (input) => saveEvolverConfig(input, await requireValues()));
+  server.handle(evolverSubscribeRpc, async (input) => subscribeEvolverPack(input, await requireValues()));
+  server.handle(evolverEvolveRpc, async (input) => evolution.invoke(input, await requireValues()));
+  server.handle(evolverRollbackRpc, async (input) => runEvolverRollback(input, await requireValues()));
   server.handle(evolverDoctorRpc, async () => runEvolverDoctor(await readValues()));
-  server.handle(evolverSchedulerRpc, async (input) => manageEvolverScheduler(input, await readValues()));
+  server.handle(evolverSchedulerRpc, async (input) => manageEvolverScheduler(input,
+    await (input.action === "status" ? readValues() : requireValues())));
   server.handle(evolverLogsRpc, async (input) => getEvolverLogs(input, await readValues()));
-  server.handle(evolverProjectRpc, async (input) => manageEvolverProject(input, await readValues()));
+  server.handle(evolverProjectRpc, async (input) => manageEvolverProject(input,
+    await (input.action === "list" || input.action === "status" ? readValues() : requireValues())));
   server.handle(evolverInspectRpc, async () => inspectEvolverMethodology(await readValues()));
-  server.handle(evolverReviewApplyRpc, async (input) => applyEvolverGlobalReview(input, await readValues()));
+  server.handle(evolverReviewApplyRpc, async (input) => applyEvolverGlobalReview(input, await requireValues()));
 
   return () => {
     disposed = true;

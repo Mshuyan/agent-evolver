@@ -99,8 +99,49 @@ export function readJsonl<T>(filePath: string): T[] {
   return out;
 }
 
+/** Copy links as links, including Windows junctions and cyclic links. */
+export function copySymbolicLink(source: string, dest: string): void {
+  const target = fs.readlinkSync(source);
+  if (process.platform !== "win32") {
+    fs.symlinkSync(target, dest);
+    return;
+  }
+  let directory = false;
+  try { directory = fs.statSync(source, { throwIfNoEntry: false })?.isDirectory() ?? false; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ELOOP") throw error;
+  }
+  try { fs.symlinkSync(target, dest, directory ? "dir" : "file"); }
+  catch (error) {
+    if (!directory || !path.isAbsolute(target) ||
+        !["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    fs.symlinkSync(target, dest, "junction");
+  }
+}
+
+/** Recursively copy an owned tree without following any symlink or junction. */
+export function copyTreePreservingLinks(src: string, dest: string, filter?: (source: string) => boolean): void {
+  if (filter && !filter(src)) return;
+  const entry = fs.lstatSync(src);
+  if (entry.isSymbolicLink()) {
+    ensureDir(path.dirname(dest));
+    copySymbolicLink(src, dest);
+  } else if (entry.isDirectory()) {
+    ensureDir(dest);
+    for (const child of fs.readdirSync(src)) {
+      copyTreePreservingLinks(path.join(src, child), path.join(dest, child), filter);
+    }
+  } else if (entry.isFile()) {
+    ensureDir(path.dirname(dest));
+    fs.copyFileSync(src, dest);
+  } else {
+    throw new Error("Unsupported copy source: " + src);
+  }
+  if (!entry.isSymbolicLink() && process.platform !== "win32") fs.chmodSync(dest, entry.mode & 0o777);
+}
+
 /**
- * Atomically replace destDir with a fresh copy of srcDir without relying on symlinks.
+ * Atomically replace destDir with a fresh copy of srcDir, preserving links by default.
  */
 export function copyDirAtomic(srcDir: string, destDir: string, opts?: { preserveSymlinks?: boolean }): void {
   const parent = path.dirname(destDir);
@@ -111,28 +152,25 @@ export function copyDirAtomic(srcDir: string, destDir: string, opts?: { preserve
 
   let hadDest = false;
   try {
-    fs.cpSync(srcDir, tmpDir, {
-      recursive: true,
-      ...(opts?.preserveSymlinks ? { verbatimSymlinks: true } : { dereference: true }),
-    });
-    if (fs.existsSync(destDir)) {
+    if (opts?.preserveSymlinks === false) fs.cpSync(srcDir, tmpDir, { recursive: true, dereference: true });
+    else copyTreePreservingLinks(srcDir, tmpDir);
+    if (fs.lstatSync(destDir, { throwIfNoEntry: false })) {
       fs.renameSync(destDir, bakDir);
       hadDest = true;
     }
     fs.renameSync(tmpDir, destDir);
-    if (hadDest) {
-      fs.rmSync(bakDir, { recursive: true, force: true });
-    }
   } catch (err) {
-    if (hadDest && !fs.existsSync(destDir) && fs.existsSync(bakDir)) {
-      try {
-        fs.renameSync(bakDir, destDir);
-      } catch {
-        // Best-effort restore
-      }
+    const errors = [err];
+    if (hadDest) {
+      try { fs.renameSync(bakDir, destDir); } catch (restoreError) { errors.push(restoreError); }
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (cleanupError) { errors.push(cleanupError); }
+    if (errors.length > 1) throw new AggregateError(errors, "Directory swap and recovery failed: " + destDir);
     throw err;
+  }
+  if (hadDest) {
+    try { fs.rmSync(bakDir, { recursive: true, force: true }); }
+    catch { /* The new directory is already active. */ }
   }
 }
 
@@ -164,7 +202,9 @@ interface ContentLine {
 function findManagedRegions(
   content: string,
   markerPrefix = DEFAULT_MANAGED_MARKER
-): { lines: ContentLine[]; regions: ManagedRegion[] } {
+): { bom: string; lines: ContentLine[]; regions: ManagedRegion[] } {
+  const bom = content.startsWith("\uFEFF") ? "\uFEFF" : "";
+  content = content.slice(bom.length);
   const prefix = escapeMarkerRegex(markerPrefix);
   const begin = new RegExp(`^[ \\t]*<!--[ \\t]*${prefix}:BEGIN(?:[ \\t]+[^>\\r\\n]*)?[ \\t]*-->[ \\t]*$`);
   const end = new RegExp(`^[ \\t]*<!--[ \\t]*${prefix}:END[ \\t]*-->[ \\t]*$`);
@@ -185,7 +225,7 @@ function findManagedRegions(
     }
   }
   if (open !== undefined) regions.push({ start: open, end: open + 1, paired: false });
-  return { lines, regions };
+  return { bom, lines, regions };
 }
 
 function joinLines(lines: ContentLine[]): string {
@@ -237,18 +277,18 @@ export function upsertManagedBlock(
 ): string {
   const eol = existingContent.includes("\r\n") ? "\r\n" : "\n";
   const block = formatManagedBlock(version, body, eol, markerPrefix);
-  const { lines, regions } = findManagedRegions(existingContent, markerPrefix);
+  const { bom, lines, regions } = findManagedRegions(existingContent, markerPrefix);
 
   if (regions.length === 0) {
-    if (existingContent.length === 0) {
-      return `${block}${eol}`;
+    if (existingContent.length === bom.length) {
+      return `${bom}${block}${eol}`;
     }
     let prefix = existingContent;
     if (!prefix.endsWith("\n")) prefix += eol;
     return `${prefix}${block}${eol}`;
   }
 
-  return replaceManagedRegions(lines, regions, block + eol);
+  return bom + replaceManagedRegions(lines, regions, block + eol);
 }
 
 /**
@@ -264,13 +304,13 @@ export function removeManagedBlock(
   changed: boolean;
   isEmpty: boolean;
 } {
-  const { lines, regions } = findManagedRegions(existingContent, markerPrefix);
-  const content = replaceManagedRegions(lines, regions);
+  const { bom, lines, regions } = findManagedRegions(existingContent, markerPrefix);
+  const content = bom + replaceManagedRegions(lines, regions);
 
   return {
     content,
     changed: regions.length > 0,
-    isEmpty: content.trim().length === 0,
+    isEmpty: !bom && content.trim().length === 0,
   };
 }
 

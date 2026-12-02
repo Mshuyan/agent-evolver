@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { collectSessionsAndIncidents, isPathWithinProject, type CollectSummary } from "../collect/collector.js";
+import { collectSessionsAndIncidents, incompleteEvidenceReason, isPathWithinProject, type CollectSummary } from "../collect/collector.js";
 import { findRegisteredProject } from "../commands/project.js";
 import { getGlobalDenylistPatterns } from "../config.js";
 import { countChineseChars, lintPack } from "../pack/lint.js";
@@ -14,10 +14,10 @@ import {
   writeManifest,
 } from "../pack/manifest.js";
 import { verifyReviewContent } from "../pack/review-content.js";
-import { assertPublishBranch, fingerprintPackTree, listGlobalReviews, publishPackChanges, publishReviewArtifact, rollbackPack, syncStagingToRepo } from "../pack/publish.js";
+import { assertPublishBranch, fingerprintPackTree, listGlobalReviews, publishPackChanges, publishReviewArtifact, publishStagedPack, rollbackPack } from "../pack/publish.js";
 import type { EvolverPaths } from "../paths.js";
 import { expandTilde } from "../paths.js";
-import { syncNow } from "../sync/syncer.js";
+import { withPackWriteLock, type SyncNowResult } from "../sync/syncer.js";
 import type {
   EvolveResult as CanonicalEvolveResult,
   CrossProjectSignal,
@@ -30,9 +30,9 @@ import type {
   RunTrigger,
   VersionScorecard,
 } from "../types.js";
-import { copyDirAtomic, ensureDir, readJson, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
-import { gitListSemverTags, gitResolveRepoRoot, gitTagExists, isGitRepo, runGit } from "../utils/git.js";
-import { withFileLock } from "../utils/lock.js";
+import { copyTreePreservingLinks, ensureDir, readJson, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
+import { copyTrackedWorkTree, gitHasChanges, gitIndexTreeOid, gitListSemverTags, gitOwnedPackPaths, gitResolveRepoRoot, gitTagExists, gitTreeOid, isGitRepo, runGit } from "../utils/git.js";
+import { withFileLock, withFileLockSync } from "../utils/lock.js";
 import { appendRunLog, resolveRunTrigger } from "../utils/run-log.js";
 import { formatDateInTimezone, isValidDateString } from "../utils/time.js";
 import {
@@ -71,7 +71,7 @@ export interface EvolveOptions {
 
 const EMPTY_COLLECT_SUMMARY: CollectSummary = {
   sessionsCollected: 0, arcsStitched: 0, incidentsCreated: 0, bySource: {},
-  sessions: [], arcs: [], incidents: [],
+  sessions: [], arcs: [], incidents: [], failedSources: [],
 };
 
 /** Canonical action union extended with the independent-reviewer rejection. */
@@ -96,6 +96,21 @@ export interface ScopedEvolveResult {
   global?: EvolveResult;
   projects: Array<{ projectId: string; projectName: string; rootPath: string; result: ProjectEvolveResult }>;
   ok: boolean;
+}
+
+function assertCleanPackRepo(packDir: string): void {
+  if (isGitRepo(packDir) && gitHasChanges(packDir)) {
+    throw new Error("Cannot publish staged changes with a dirty pack working tree or index");
+  }
+}
+
+function assertCompleteSync(result: SyncNowResult): void {
+  const incomplete = result.skippedTargets.filter(({ target }) => result.incompleteTargets.includes(target));
+  if (result.incompleteTargets.length) {
+    throw new Error("Incomplete target sync: " + (incomplete.length
+      ? incomplete.map(({ target, reason }) => target + " (" + reason + ")").join("; ")
+      : result.incompleteTargets.join(", ")));
+  }
 }
 
 function assertSeparateGlobalPack(config: EvolverConfig, packDir: string): void {
@@ -160,12 +175,7 @@ export async function runEvolve(
     // dryRun never writes state, so it does not need the cross-process lock.
     return runEvolveInner(config, paths, opts);
   }
-  // IMPORTANT (self-deadlock avoidance): syncNow()/subscribePack() acquire
-  // paths.lockFile via the NON-reentrant withFileLockSync. Holding paths.lockFile
-  // across runEvolve would deadlock every internal syncNow call (same process,
-  // same lock file). runEvolve therefore guards itself with a DEDICATED
-  // <private>/evolve.lock, which still serializes scheduled vs manual evolve
-  // runs while leaving paths.lockFile free for the sync/collect machinery.
+  // Serialize analyses and candidate updates independently of the short pack-write lock.
   return withGlobalEvolutionLock(paths, () => runEvolveInner(config, paths, opts));
 }
 
@@ -192,7 +202,15 @@ async function runEvolveInner(
 
   const collectSummary = opts.preCollectedSummary ?? (opts.skipCollect ? EMPTY_COLLECT_SUMMARY :
     await collectSessionsAndIncidents(config, paths, { since: opts.since, dryRun: opts.dryRun }));
+  const failedSources = collectSummary.failedSources;
+  const evidenceNote = incompleteEvidenceReason(failedSources);
 
+  const baseFingerprint = fingerprintPackTree(packDir);
+  const assertCurrentBase = () => {
+    if (fingerprintPackTree(packDir) !== baseFingerprint) {
+      throw new Error("Global pack changed during evolution. Re-run against the current pack.");
+    }
+  };
   const scorecard = evaluateVersionEfficacy({
     config,
     paths,
@@ -216,39 +234,39 @@ async function runEvolveInner(
   // eval detects net negative regression (auto mode, real runs only).
   if (
     scorecard.rollbackDecision.shouldRollback &&
+    !evidenceNote &&
     config.publish.mode === "auto" &&
     !opts.dryRun
   ) {
     const preRollbackManifest = fs.existsSync(path.join(packDir, "manifest.json"))
       ? readManifest(packDir)
       : null;
-    const rb = rollbackPack(packDir, {
-      toTag: scorecard.rollbackDecision.targetVersion ?? undefined,
-      reason: scorecard.rollbackDecision.reason,
-      autoGitCommitTag: config.publish.autoGitCommitTag,
-      autoGitPush: config.publish.autoGitPush,
-      extraDenylist: getGlobalDenylistPatterns(config),
-      branch: config.pack.branch,
-    });
     let syncNote = "";
-    try {
-      // Safe: runEvolve holds evolve.lock, NOT paths.lockFile (see above).
-      syncNow(config, paths, { noPull: true });
-    } catch (err) {
-      syncNote = ` Post-rollback sync failed: ${(err as Error).message}`;
-    }
-
-    // Return the offending principles to the incubator with the negative
-    // rollback reason + date so later cycles re-analyze instead of re-promoting.
-    const returned = returnPrinciplesToIncubator(
-      loadCandidates(paths.candidatesFile),
-      scorecard.rollbackDecision.offendingPrincipleIds,
-      scorecard.rollbackDecision.reason,
-      dateStr,
-      preRollbackManifest?.principles,
-      new Date().toISOString(),
-    );
-    saveCandidates(paths.candidatesFile, returned);
+    const rb = withPackWriteLock(config, paths, (sync) => {
+      assertCurrentBase();
+      const rollback = rollbackPack(packDir, {
+        toTag: scorecard.rollbackDecision.targetVersion ?? undefined,
+        reason: scorecard.rollbackDecision.reason,
+        autoGitCommitTag: config.publish.autoGitCommitTag,
+        autoGitPush: config.publish.autoGitPush,
+        extraDenylist: getGlobalDenylistPatterns(config),
+        branch: config.pack.branch,
+        remote: config.pack.remoteUrl,
+      });
+      // Read and update candidates under the same lock used by record-mistake.
+      const returned = returnPrinciplesToIncubator(
+        loadCandidates(paths.candidatesFile),
+        scorecard.rollbackDecision.offendingPrincipleIds,
+        scorecard.rollbackDecision.reason,
+        dateStr,
+        preRollbackManifest?.principles,
+        new Date().toISOString(),
+      );
+      saveCandidates(paths.candidatesFile, returned);
+      try { assertCompleteSync(sync({ noPull: true, force: true })); }
+      catch (err) { syncNote = ` Post-rollback sync failed: ${(err as Error).message}`; }
+      return rollback;
+    });
 
     writeRetroReport(retroPath, {
       date: dateStr,
@@ -307,10 +325,10 @@ async function runEvolveInner(
         mode: opts.mode,
         action: "no_incidents",
         scorecard,
-        note:
-          opts.mode === "weekly"
+        note: evidenceNote ??
+          (opts.mode === "weekly"
             ? "No new incidents, ready candidates, pending promote/demote/harden verdicts or recent scorecards this week; LLM invocation skipped."
-            : "No new friction incidents or ready incubator candidates today; LLM invocation skipped.",
+            : "No new friction incidents or ready incubator candidates today; LLM invocation skipped."),
         hardenSuggestions: scorecard.hardenSuggestions ?? [],
       });
     }
@@ -320,6 +338,7 @@ async function runEvolveInner(
       date: dateStr,
       scorecard,
       retroPath,
+      ...(evidenceNote ? { failedSources } : {}),
     };
   }
 
@@ -354,20 +373,27 @@ async function runEvolveInner(
     parseAndValidate: (raw) => parseEvolutionProposal(raw),
   });
   const originalProposal = run.parsed ?? parseEvolutionProposal(run.output);
-  const pool = updateCandidatesFromRun(paths.candidatesFile, incidents, originalProposal.l0ToL3Findings, { persist: false });
-  const gated = gateNewPrinciples(originalProposal, incidents, pool, crossProjectSignals, dateStr, {
-    existingPrinciples: manifest.principles,
-    verdicts: scorecard.verdicts,
-  });
+  const gate = () => {
+    const pool = updateCandidatesFromRun(paths.candidatesFile, incidents, originalProposal.l0ToL3Findings, { persist: false });
+    const result = gateNewPrinciples(originalProposal, incidents, pool, crossProjectSignals, dateStr, {
+      existingPrinciples: manifest.principles,
+      verdicts: scorecard.verdicts,
+      promotionBlockedReason: evidenceNote,
+    });
+    // A manual record uses the same lock and must not be lost to a stale pool.
+    if (!opts.dryRun) saveCandidates(paths.candidatesFile, result.candidates);
+    return result;
+  };
+  const gated = opts.dryRun ? gate() : withFileLockSync(paths.lockFile, gate);
   let proposal = gated.proposal;
-  const gateDetails = gated.gatedDowngrades.length ? { gatedDowngrades: gated.gatedDowngrades } : {};
+  const gateDetails = {
+    ...(gated.gatedDowngrades.length ? { gatedDowngrades: gated.gatedDowngrades } : {}),
+    ...(evidenceNote ? { failedSources } : {}),
+  };
   let usedFallback = run.usedFallback;
   let runnerUsed = run.runnerUsed;
 
   if (!opts.dryRun) {
-    // Only sets observing/ready (deterministic session gate); "promoted" is
-    // exclusively marked after lint + publish + sync all succeed below.
-    saveCandidates(paths.candidatesFile, gated.candidates);
     persistHardenSuggestions(paths, scorecard, proposal);
   }
 
@@ -383,7 +409,7 @@ async function runEvolveInner(
         action: "no_change",
         scorecard,
         proposal,
-        note: "Findings absorbed into candidates/evals without mutating methodology pack.",
+        note: evidenceNote ?? "Findings absorbed into candidates/evals without mutating methodology pack.",
         runnerUsed,
         usedFallback,
         hardenSuggestions: mergeHardenSuggestions(scorecard, proposal),
@@ -406,7 +432,14 @@ async function runEvolveInner(
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-stage-"));
   try {
     let stagingPack = path.join(stagingRoot, "pack-initial");
-    const nextVersion = stageGlobalProposal(packDir, stagingPack, dateStr, proposal);
+    const stage = (dest: string, candidate: EvolutionProposal) => {
+      const prepare = () => {
+        assertCurrentBase();
+        return stageGlobalProposal(packDir, dest, dateStr, candidate);
+      };
+      return opts.dryRun ? prepare() : withPackWriteLock(config, paths, prepare);
+    };
+    const nextVersion = stage(stagingPack, proposal);
     const lintOpts = { extraDenylist: getGlobalDenylistPatterns(config) };
     let lint = lintPack(stagingPack, lintOpts);
     let lintRepairNote = "";
@@ -418,7 +451,7 @@ async function runEvolveInner(
         }, { mockHandler: opts.mockHandler });
         const repaired = repair.parsed!;
         const fresh = path.join(stagingRoot, "pack-repaired");
-        stageGlobalProposal(packDir, fresh, dateStr, repaired);
+        stage(fresh, repaired);
         lint = lintPack(fresh, lintOpts);
         stagingPack = fresh;
         proposal = repaired;
@@ -501,22 +534,26 @@ async function runEvolveInner(
       };
     }
 
-    if (opts.dryRun || config.publish.mode === "review") {
+    if (opts.dryRun || evidenceNote || config.publish.mode === "review") {
       let reviewArtifactPath: string | null = null;
       let reviewBranch: string | null = null;
       if (!opts.dryRun) {
         // Must run BEFORE the finally-block removes staging: the artifact
         // snapshots the exact staged tree onto a dedicated review branch.
-        const artifact = publishReviewArtifact({
-          repoDir: packDir,
-          stagedDir: stagingPack,
-          newVersion: nextVersion,
-          dateStr,
-          reviewsDir: paths.reviewsDir,
-          summary: proposal.analysisSummary,
-          proposal,
-          scorecard,
-          baseVersion: manifest.packVersion,
+        const artifact = withPackWriteLock(config, paths, () => {
+          assertCurrentBase();
+          return publishReviewArtifact({
+            repoDir: packDir,
+            stagedDir: stagingPack,
+            newVersion: nextVersion,
+            dateStr,
+            reviewsDir: paths.reviewsDir,
+            summary: proposal.analysisSummary,
+            proposal,
+            scorecard,
+            baseVersion: manifest.packVersion,
+            ...(evidenceNote ? { failedSources } : {}),
+          });
         });
         reviewArtifactPath = artifact.reviewArtifactPath;
         reviewBranch = artifact.reviewBranch;
@@ -527,7 +564,7 @@ async function runEvolveInner(
           scorecard,
           proposal,
           lint,
-          note: `Staged v${nextVersion} passed lint${reviewerOutcome ? " and independent review" : ""}; publish.mode="review" paused auto-publish. Review branch: ${reviewBranch ?? "(none — repo has no commits)"}; artifact: ${reviewArtifactPath}. ${lintRepairNote}`,
+          note: `Staged v${nextVersion} passed lint${reviewerOutcome ? " and independent review" : ""}. ${evidenceNote ?? 'publish.mode="review" paused auto-publish.'} Review branch: ${reviewBranch ?? "(none — repo has no commits)"}; artifact: ${reviewArtifactPath}. ${lintRepairNote}`,
           runnerUsed,
           usedFallback,
           reviewerOutcome,
@@ -554,35 +591,57 @@ async function runEvolveInner(
       };
     }
 
-    // Apply verified staged changes to packDir (preserving .git)
-    if (config.publish.autoGitCommitTag && isGitRepo(packDir)) assertPublishBranch(packDir, config.pack.branch);
-    syncStagingToRepo(stagingPack, packDir);
-    const pub = publishPackChanges(packDir, {
-      autoGitCommitTag: config.publish.autoGitCommitTag,
-      autoGitPush: config.publish.autoGitPush,
-      extraDenylist: getGlobalDenylistPatterns(config),
-      commitMessage: `chore(pack): evolve ${pubLabel(opts.mode)} v${nextVersion}`,
-      branch: config.pack.branch,
-    });
+    // Keep publish, deployment, and compensation serialized against pulls and review applies.
+    return withPackWriteLock(config, paths, (sync) => {
+      assertCurrentBase();
+      if (config.publish.autoGitCommitTag && isGitRepo(packDir)) assertPublishBranch(packDir, config.pack.branch);
+      assertCleanPackRepo(packDir);
+      const pub = publishStagedPack(packDir, stagingPack, {
+        autoGitCommitTag: config.publish.autoGitCommitTag,
+        autoGitPush: config.publish.autoGitPush,
+        extraDenylist: getGlobalDenylistPatterns(config),
+        commitMessage: `chore(pack): evolve ${pubLabel(opts.mode)} v${nextVersion}`,
+        branch: config.pack.branch,
+        remote: config.pack.remoteUrl,
+      });
 
-    try {
-      syncNow(config, paths, { noPull: true });
-    } catch (syncErr) {
-      // Never leave a "published but unsynced" dirty state: roll back to the
-      // previous stable tag immediately (auto mode).
-      const prevTag = `v${manifest.packVersion}`;
-      let rb;
       try {
-        rb = rollbackPack(packDir, {
-          toTag: gitTagExists(packDir, prevTag) ? prevTag : undefined,
-          reason: "Post-publish sync failed; automatically rolled back to previous stable release",
-          autoGitCommitTag: config.publish.autoGitCommitTag,
-          autoGitPush: config.publish.autoGitPush,
-          extraDenylist: getGlobalDenylistPatterns(config),
-          branch: config.pack.branch,
-        });
-      } catch (rbErr) {
-        const note = `Published ${pub.tag} but sync failed (${(syncErr as Error).message}) AND automatic rollback failed (${(rbErr as Error).message}). Manual intervention required.`;
+        assertCompleteSync(sync({ noPull: true }));
+      } catch (syncErr) {
+        // Never leave a "published but unsynced" dirty state: roll back to the
+        // previous stable tag immediately (auto mode).
+        const prevTag = `v${manifest.packVersion}`;
+        let rb;
+        try {
+          rb = rollbackPack(packDir, {
+            toTag: gitTagExists(packDir, prevTag) ? prevTag : undefined,
+            reason: "Post-publish sync failed; automatically rolled back to previous stable release",
+            autoGitCommitTag: config.publish.autoGitCommitTag,
+            autoGitPush: config.publish.autoGitPush,
+            extraDenylist: getGlobalDenylistPatterns(config),
+            branch: config.pack.branch,
+            remote: config.pack.remoteUrl,
+          });
+        } catch (rbErr) {
+          const note = `Published ${pub.tag} but sync failed (${(syncErr as Error).message}) AND automatic rollback failed (${(rbErr as Error).message}). Manual intervention required.`;
+          writeRetroReport(retroPath, {
+            date: dateStr,
+            mode: opts.mode,
+            action: "rolled_back",
+            scorecard,
+            proposal,
+            lint: pub.lint,
+            note,
+            runnerUsed,
+            usedFallback,
+            reviewerOutcome,
+            hardenSuggestions: mergeHardenSuggestions(scorecard, proposal),
+          });
+          throw new Error(note);
+        }
+        let compensationNote = "";
+        try { assertCompleteSync(sync({ noPull: true, force: true })); }
+        catch (error) { compensationNote = " Restored pack could not be fully synchronized: " + (error as Error).message; }
         writeRetroReport(retroPath, {
           date: dateStr,
           mode: opts.mode,
@@ -590,34 +649,53 @@ async function runEvolveInner(
           scorecard,
           proposal,
           lint: pub.lint,
-          note,
+          note: `Published ${pub.tag} but post-publish sync failed (${(syncErr as Error).message}); automatically rolled back to ${rb.restoredFromTag} as ${rb.newTag}.${compensationNote}`,
           runnerUsed,
           usedFallback,
           reviewerOutcome,
           hardenSuggestions: mergeHardenSuggestions(scorecard, proposal),
         });
-        throw new Error(note);
+        return {
+          action: "rolled_back",
+          status: "rolled_back",
+          date: dateStr,
+          scorecard,
+          newVersion: rb.newVersion,
+          rolledBackFromTag: rb.restoredFromTag,
+          lint: pub.lint,
+          retroPath,
+          proposal,
+          ...gateDetails,
+          usedFallback,
+          runnerUsed,
+          reviewerOutcome,
+        };
       }
+
+      // Only after publishPackChanges + syncNow BOTH succeeded: mark the
+      // corresponding candidates promoted (content-adding actions only).
+      markCandidatesPromoted(paths.candidatesFile, promotedMistakeClasses(proposal));
+
       writeRetroReport(retroPath, {
         date: dateStr,
         mode: opts.mode,
-        action: "rolled_back",
+        action: "published",
         scorecard,
         proposal,
         lint: pub.lint,
-        note: `Published ${pub.tag} but post-publish sync failed (${(syncErr as Error).message}); automatically rolled back to ${rb.restoredFromTag} as ${rb.newTag}.`,
+        note: `Published ${pub.tag} and synced across enabled targets. ${lintRepairNote}`,
         runnerUsed,
         usedFallback,
         reviewerOutcome,
         hardenSuggestions: mergeHardenSuggestions(scorecard, proposal),
       });
+
       return {
-        action: "rolled_back",
-        status: "rolled_back",
+        action: "published",
+        status: "published",
         date: dateStr,
         scorecard,
-        newVersion: rb.newVersion,
-        rolledBackFromTag: rb.restoredFromTag,
+        newVersion: pub.version,
         lint: pub.lint,
         retroPath,
         proposal,
@@ -626,40 +704,7 @@ async function runEvolveInner(
         runnerUsed,
         reviewerOutcome,
       };
-    }
-
-    // Only after publishPackChanges + syncNow BOTH succeeded: mark the
-    // corresponding candidates promoted (content-adding actions only).
-    markCandidatesPromoted(paths.candidatesFile, promotedMistakeClasses(proposal));
-
-    writeRetroReport(retroPath, {
-      date: dateStr,
-      mode: opts.mode,
-      action: "published",
-      scorecard,
-      proposal,
-      lint: pub.lint,
-      note: `Published ${pub.tag} and synced across enabled targets. ${lintRepairNote}`,
-      runnerUsed,
-      usedFallback,
-      reviewerOutcome,
-      hardenSuggestions: mergeHardenSuggestions(scorecard, proposal),
     });
-
-    return {
-      action: "published",
-      status: "published",
-      date: dateStr,
-      scorecard,
-      newVersion: pub.version,
-      lint: pub.lint,
-      retroPath,
-      proposal,
-      ...gateDetails,
-      usedFallback,
-      runnerUsed,
-      reviewerOutcome,
-    };
   } finally {
     fs.rmSync(stagingRoot, { recursive: true, force: true });
   }
@@ -670,7 +715,7 @@ export async function applyGlobalReview(
   paths: EvolverPaths,
   opts?: { reviewPath?: string; expectedDigest?: string; trigger?: RunTrigger },
 ): Promise<{ ok: true; appliedVersion: string; reviewArtifactPath: string; reviewBranch: string | null; synced: true }> {
-  return withGlobalEvolutionLock(paths, () => {
+  return withPackWriteLock(config, paths, (sync) => {
     const pending = listGlobalReviews(paths);
     const selected = opts?.reviewPath;
     const review = selected === undefined ? pending[0] : pending.find((item) =>
@@ -701,13 +746,28 @@ export async function applyGlobalReview(
     const policy = {
       autoGitCommitTag: config.publish.autoGitCommitTag,
       branch: config.pack.branch,
+      remote: config.pack.remoteUrl,
       ...lintOpts,
       commitMessage: "chore(pack): apply reviewed v" + record.version,
     };
-    if (record.publishedFingerprint) {
+    const gitRelease = config.publish.autoGitCommitTag && isGitRepo(packDir);
+    const releaseTag = "v" + record.version;
+    const matchesTaggedTree = () => !gitRelease || (gitTagExists(packDir, releaseTag) &&
+      gitIndexTreeOid(packDir) === gitTreeOid(packDir, "refs/tags/" + releaseTag));
+    const matchesPublishedBundle = () => gitRelease
+      ? gitIndexTreeOid(packDir, bundle, gitOwnedPackPaths(packDir, bundle)) === gitTreeOid(packDir, "refs/tags/" + releaseTag)
+      : liveFingerprint === fingerprintPackTree(bundle);
+    if (!record.publishedFingerprint && before === record.version &&
+        matchesTaggedTree() && matchesPublishedBundle()) {
+      checkLint(packDir);
+      record.publishedFingerprint = liveFingerprint;
+      writeJsonAtomic(reviewArtifactPath, record);
+    }
+    const alreadyPublished = Boolean(record.publishedFingerprint);
+    if (alreadyPublished) {
       // A review remains pending if sync failed after a successful publish.
       // Retry sync only against the exact already-published tree.
-      if (before !== record.version || liveFingerprint !== record.publishedFingerprint) {
+      if (before !== record.version || liveFingerprint !== record.publishedFingerprint || !matchesTaggedTree()) {
         throw new Error("Published review no longer matches the live pack");
       }
       checkLint(packDir);
@@ -726,17 +786,22 @@ export async function applyGlobalReview(
         if (record.reviewBranch !== expectedBranch) throw new Error("Invalid global review branch");
         const commit = runGit(["rev-parse", "--verify", "refs/heads/" + record.reviewBranch], { cwd: packDir });
         if (commit !== record.reviewCommit) throw new Error("Global review branch changed since staging");
+        if (gitIndexTreeOid(packDir, bundle, gitOwnedPackPaths(packDir, bundle)) !== gitTreeOid(packDir, commit)) {
+          throw new Error("Global review bundle differs from its staged Git tree");
+        }
       }
       if (readManifest(bundle).packVersion !== record.version) throw new Error("Global review tree has an unexpected version");
       checkLint(bundle);
       if (config.publish.autoGitCommitTag && isGitRepo(packDir)) assertPublishBranch(packDir, config.pack.branch);
-      syncStagingToRepo(bundle, packDir);
-      publishPackChanges(packDir, { ...policy, autoGitPush: false });
+      assertCleanPackRepo(packDir);
+      publishStagedPack(packDir, bundle, { ...policy, autoGitPush: false });
       record.publishedFingerprint = fingerprintPackTree(packDir);
       writeJsonAtomic(reviewArtifactPath, record);
     }
-    if (config.publish.autoGitPush) publishPackChanges(packDir, { ...policy, autoGitPush: true });
-    syncNow(config, paths, { noPull: true });
+    if (config.publish.autoGitPush || (alreadyPublished && config.publish.autoGitCommitTag)) {
+      publishPackChanges(packDir, { ...policy, autoGitPush: config.publish.autoGitPush });
+    }
+    assertCompleteSync(sync({ noPull: true }));
     markCandidatesPromoted(paths.candidatesFile, promotedMistakeClasses(record.proposal));
     const finishedAt = new Date();
     writeJsonAtomic(reviewArtifactPath, { ...record, appliedAt: finishedAt.toISOString(), appliedVersion: record.version });
@@ -792,7 +857,8 @@ function stageGlobalProposal(packDir: string, stagingPack: string, date: string,
     throw new Error("Cannot stage a proposal without pack changes");
   }
   const manifest = readManifest(packDir);
-  copyDirExcludingGit(packDir, stagingPack);
+  if (isGitRepo(packDir)) copyTrackedWorkTree(packDir, stagingPack);
+  else copyDirExcludingGit(packDir, stagingPack);
   const nextVersion = bumpSemver(
     manifest.packVersion,
     proposal.bumpLevel
@@ -896,17 +962,7 @@ function pubLabel(mode: "daily" | "weekly"): string {
 }
 
 function copyDirExcludingGit(srcDir: string, destDir: string): void {
-  ensureDir(destDir);
-  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (ent.name === ".git") continue;
-    const s = path.join(srcDir, ent.name);
-    const d = path.join(destDir, ent.name);
-    if (ent.isDirectory()) {
-      copyDirExcludingGit(s, d);
-    } else if (ent.isFile()) {
-      fs.copyFileSync(s, d);
-    }
-  }
+  copyTreePreservingLinks(srcDir, destDir, (source) => path.basename(source).toLowerCase() !== ".git");
 }
 
 interface RetroInfo {

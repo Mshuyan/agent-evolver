@@ -9,6 +9,10 @@ const JS = /\.[cm]?js$/i;
 const BATCH = /\.(cmd|bat)$/i;
 export const DEFAULT_TIMEOUT_MS = 30_000;
 
+export function cliFlag(flag: string, value: string | number | boolean): string {
+  return flag + "=" + String(value);
+}
+
 function file(candidate: string, executable = false): boolean {
   try {
     const stat = fs.statSync(candidate);
@@ -91,8 +95,8 @@ export function resolveCliEntry(overrideCliPath?: string, opts: CliDiscoveryOpti
     const entry = expand(candidate);
     if (file(entry, executable)) return { ok: true, entry, kind: JS.test(entry) ? "js" : "bin" };
   };
-  const explicit = hit(overrideCliPath?.trim());
-  if (explicit) return explicit;
+  const explicit = overrideCliPath?.trim();
+  if (explicit) return hit(explicit) ?? { ok: false, error: "Configured cliPath does not exist or is not a file: " + expand(explicit) };
   const runtime = readRuntime(home);
   const entry = hit(runtime?.cliEntryPath);
   if (entry?.ok) return entry.kind === "js" && runtime?.nodeExecPath ? { ...entry, nodeExecPath: runtime.nodeExecPath } : entry;

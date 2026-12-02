@@ -16,6 +16,7 @@ import {
   extractFilePathsFromArgs,
   extractReferencedSessionIds,
   normalizeTimestamp,
+  parseJsonObject,
 } from "./shared.js";
 
 export function collectAntigravitySessions(
@@ -97,13 +98,9 @@ function loadFullStepsByIndex(
   const considerLine = (line: string): void => {
     const trimmed = line.trim();
     if (!trimmed || !trimmed.includes('"step_index"')) return;
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      if (typeof obj.step_index === "number" && wantedIndices.has(obj.step_index)) {
-        out.set(obj.step_index, obj);
-      }
-    } catch {
-      // Ignore malformed line
+    const obj = parseJsonObject(trimmed);
+    if (typeof obj?.step_index === "number" && wantedIndices.has(obj.step_index)) {
+      out.set(obj.step_index, obj);
     }
   };
 
@@ -176,22 +173,13 @@ function parseAntigravityTranscript(
   const agentIdMap = agentIdToSessionIdFromIndex(paseoIndex);
 
   for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      rows.push(obj);
-      // Any row type may carry truncated fields (USER_INPUT, PLANNER_RESPONSE,
-      // GENERIC, ERROR, ...); expand them all from the full transcript.
-      if (
-        Array.isArray(obj.truncated_fields) &&
-        obj.truncated_fields.length > 0 &&
-        typeof obj.step_index === "number"
-      ) {
-        truncatedSteps.add(obj.step_index);
-      }
-    } catch {
-      // Skip malformed line
+    const obj = parseJsonObject(line);
+    if (!obj) continue;
+    rows.push(obj);
+    // Any row type may carry truncated fields; expand them from the full transcript.
+    if (Array.isArray(obj.truncated_fields) && obj.truncated_fields.length > 0 &&
+        typeof obj.step_index === "number") {
+      truncatedSteps.add(obj.step_index);
     }
   }
 

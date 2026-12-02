@@ -7,6 +7,7 @@ import {
 } from "../paths.js";
 import type {
   EvolutionProposal,
+  FailedSource,
   LintIssue,
   LintResult,
   ProjectBudget,
@@ -21,6 +22,7 @@ import type {
 import {
   appendJsonl,
   copyDirAtomic,
+  copyTreePreservingLinks,
   ensureDir,
   extractManagedBlockBody,
   readJson,
@@ -29,6 +31,7 @@ import {
   writeFileAtomic,
   writeJsonAtomic,
 } from "../utils/fs.js";
+import { assertRealSkillsDirectory, managedSkillsLedgerPath, readManagedSkills, removeOwnedSkill, writeManagedSkills } from "../utils/managed-skills.js";
 import { markCandidatesPromoted } from "../evolve/candidates.js";
 import { fingerprintReviewBundle, reviewArtifactStem, sha256, verifyReviewContent } from "./review-content.js";
 import { compareSemverStrings, parseSemverTuple } from "../utils/git.js";
@@ -50,6 +53,9 @@ import {
   applySkillUpdate,
   bumpSemver,
   formatPrincipleCardBody,
+  isRevertedVersion,
+  mergeRevertedVersionRanges,
+  validRevertedVersionRanges,
   type ParsedCoreCard,
 } from "./manifest.js";
 
@@ -115,6 +121,9 @@ export function readProjectManifest(manifestFile: string): ProjectPackManifest {
   }
   if (typeof m.packVersion !== "string" || parseSemverTuple(m.packVersion) === null) {
     throw new Error(`Invalid project manifest at ${manifestFile}: invalid packVersion`);
+  }
+  if (m.revertedVersionRanges !== undefined && !validRevertedVersionRanges(m.revertedVersionRanges)) {
+    throw new Error(`Invalid project manifest at ${manifestFile}: invalid revertedVersionRanges`);
   }
   if (!Array.isArray(m.principles) || !Array.isArray(m.skills)) {
     throw new Error(
@@ -906,6 +915,9 @@ export function syncProjectArtifacts(
   stagedDir: string,
   versionOverride?: string
 ): { version: string; updatedFiles: string[]; snapshotDir: string } {
+  const journal = path.join(privatePaths.rootDir, "pending-sync-journal");
+  const pendingJournal = () => new Error("Unfinished project sync; inspect the recovery journal at " + journal + " before retrying");
+  if (fs.lstatSync(journal, { throwIfNoEntry: false })) throw pendingJournal();
   const repoPaths = resolveProjectRepoPaths(project.rootPath);
   const stagedManifest = readProjectManifest(path.join(stagedDir, "manifest.json"));
   if (skillSymlinkEscapes(project.rootPath, repoPaths.manifestFile)) {
@@ -928,6 +940,17 @@ export function syncProjectArtifacts(
     path.relative(path.join(stagedDir, "skills", skill.name, "SKILL.md"), path.resolve(stagedDir, skill.path)) !== "")) {
     throw new Error("Staged project skills must use their canonical skills/<name>/SKILL.md paths");
   }
+  const ledger = managedSkillsLedgerPath(repoPaths.evolverDir);
+  const managed = project.syncSkills ? projectManagedSkills(project, live) : new Set<string>();
+  if (project.syncSkills) {
+    for (const name of desired) {
+      const dest = path.join(repoPaths.projectSkillsDir, name);
+      const existing = fs.lstatSync(dest, { throwIfNoEntry: false });
+      if (existing && (!existing.isDirectory() || !managed.has(name))) {
+        throw new Error("Refusing to overwrite unmanaged project skill: " + name);
+      }
+    }
+  }
   const liveManifest: ProjectPackManifest = {
     ...stagedManifest,
     packVersion: version,
@@ -942,8 +965,14 @@ export function syncProjectArtifacts(
   const updatedAgents = upsertManagedBlock(existingAgents, version, coreText, PROJECT_MANAGED_MARKER);
   // Journal each managed replacement so an ordinary write failure leaves the
   // same base available for a retry. The live manifest is the commit marker.
-  const journal = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-project-sync-"));
+  ensureDir(privatePaths.rootDir);
+  try { fs.mkdirSync(journal); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw pendingJournal();
+    throw error;
+  }
   const undo: Array<() => void> = [];
+  const rollbackErrors: unknown[] = [];
   const updatedFiles: string[] = [];
   const update = (dest: string, action: () => void, directory = false) => {
     const relative = path.relative(project.rootPath, dest);
@@ -955,15 +984,16 @@ export function syncProjectArtifacts(
       throw new Error("Unexpected project artifact type at " + dest);
     }
     const backup = path.join(journal, String(undo.length));
-    if (old) fs.cpSync(dest, backup, { recursive: directory, verbatimSymlinks: true });
-    action();
+    if (old) copyTreePreservingLinks(dest, backup);
+    appendJsonl(path.join(journal, "entries.jsonl"), { dest, backup: old ? path.basename(backup) : null, directory });
     undo.push(() => {
       if (old && !directory) writeFileAtomic(dest, fs.readFileSync(backup));
       else {
         fs.rmSync(dest, { recursive: directory, force: true });
-        if (old) fs.cpSync(backup, dest, { recursive: directory, verbatimSymlinks: true });
+        if (old) copyTreePreservingLinks(backup, dest);
       }
     });
+    action();
     updatedFiles.push(dest);
   };
   const snapshotDir = path.join(privatePaths.snapshotsDir, "v" + version);
@@ -978,29 +1008,30 @@ export function syncProjectArtifacts(
         const dest = path.join(repoPaths.projectSkillsDir, name);
         update(dest, () => copyDirAtomic(path.join(stagedDir, "skills", name), dest), true);
       }
-      for (const { name } of live.skills) {
+      for (const name of managed) {
         if (desired.has(name)) continue;
         const dest = path.join(repoPaths.projectSkillsDir, name);
-        if (fs.existsSync(dest)) update(dest, () => fs.rmSync(dest, { recursive: true }), true);
+        if (fs.lstatSync(dest, { throwIfNoEntry: false })?.isDirectory()) {
+          update(dest, () => { removeOwnedSkill(repoPaths.projectSkillsDir, name); }, true);
+        }
       }
+      update(ledger, () => writeManagedSkills(ledger, desired));
     }
     update(snapshotDir, () => {
       saveProjectSnapshot(privatePaths, version, stagedDir);
     }, true);
     updatedFiles.pop(); // The private snapshot is not a live project artifact.
-    writeProjectManifest(repoPaths.manifestFile, liveManifest);
-    updatedFiles.push(repoPaths.manifestFile);
+    update(repoPaths.manifestFile, () => writeProjectManifest(repoPaths.manifestFile, liveManifest));
   } catch (error) {
-    const rollbackErrors: unknown[] = [];
     for (const restore of undo.reverse()) {
       try { restore(); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
     }
     if (rollbackErrors.length) {
-      throw new AggregateError([error, ...rollbackErrors], "Project sync and restoration failed: " + String(error));
+      throw new AggregateError([error, ...rollbackErrors], "Project sync and restoration failed. Recovery journal retained at " + journal + ": " + String(error));
     }
     throw error;
   } finally {
-    fs.rmSync(journal, { recursive: true, force: true });
+    if (rollbackErrors.length === 0) fs.rmSync(journal, { recursive: true, force: true });
   }
   try {
     appendJsonl(privatePaths.deploymentsFile, {
@@ -1046,8 +1077,13 @@ export function rollbackProjectFromSnapshot(
     }
     targetTag = norm;
   } else {
-    const older = snapshots.filter((s) => compareSemverStrings(s, currentTag) < 0);
-    targetTag = older[older.length - 1] ?? snapshots[0];
+    const older = snapshots.filter(
+      (s) => compareSemverStrings(s, currentTag) < 0 &&
+        !isRevertedVersion(s, currentManifest.revertedVersionRanges)
+    );
+    targetTag = older[older.length - 1] ??
+      snapshots.find((s) => !isRevertedVersion(s, currentManifest.revertedVersionRanges)) ??
+      snapshots[0];
   }
   if (!targetTag) {
     throw new Error(`No rollback snapshot candidate available for ${project.name}`);
@@ -1071,6 +1107,9 @@ export function rollbackProjectFromSnapshot(
     writeFileAtomic(
       restoredCorePath,
       renderProjectCharterMarkdown(project.name, newVersion, cards)
+    );
+    restoredManifest.revertedVersionRanges = mergeRevertedVersionRanges(
+      currentManifest, restoredManifest, newVersion,
     );
     restoredManifest.packVersion = newVersion;
     restoredManifest.updatedAt = new Date().toISOString();
@@ -1138,6 +1177,7 @@ export interface ProjectReviewRecord extends ReviewContentBinding {
   proposal: EvolutionProposal;
   scorecard: VersionScorecard | null;
   createdAt: string;
+  failedSources?: FailedSource[];
 }
 
 export function saveProjectReviewArtifact(opts: {
@@ -1149,6 +1189,7 @@ export function saveProjectReviewArtifact(opts: {
   summary: string;
   proposal: EvolutionProposal;
   scorecard?: VersionScorecard;
+  failedSources?: FailedSource[];
 }): {
   reviewArtifactPath: string;
   reviewMarkdownPath: string;
@@ -1177,6 +1218,7 @@ export function saveProjectReviewArtifact(opts: {
     reviewBundleDir,
     proposal: opts.proposal,
     scorecard: opts.scorecard ?? null,
+    ...(opts.failedSources?.length ? { failedSources: opts.failedSources } : {}),
     createdAt: new Date().toISOString(),
   };
 
@@ -1186,6 +1228,8 @@ export function saveProjectReviewArtifact(opts: {
     `- **Project ID**: \`${opts.project.id}\``,
     `- **Root**: \`${opts.project.rootPath}\``,
     `- **Summary**: ${opts.summary}`,
+    ...(opts.failedSources?.length ? ["- **Incomplete collection**: " +
+      opts.failedSources.map(({ source, error }) => source + " (" + error + ")").join(", ")] : []),
     `- **Bundle**: \`${reviewBundleDir}\``,
     "",
     "## Proposed Principle Changes",
@@ -1279,6 +1323,24 @@ export function applyProjectReviewArtifact(
   };
 }
 
+function projectManagedSkills(project: ProjectEvolutionEntry, legacy?: ProjectPackManifest): Set<string> {
+  const repo = resolveProjectRepoPaths(project.rootPath);
+  const file = managedSkillsLedgerPath(repo.evolverDir);
+  for (const p of [repo.projectSkillsDir, file, repo.manifestFile]) {
+    if (skillSymlinkEscapes(project.rootPath, p)) {
+      throw new Error("Project managed skills path escapes the project root: " + p);
+    }
+  }
+  assertRealSkillsDirectory(repo.projectSkillsDir);
+  return readManagedSkills(file, () => {
+    const manifest = legacy ?? (fs.existsSync(repo.manifestFile) ? readProjectManifest(repo.manifestFile) : undefined);
+    return (manifest?.skills ?? []).filter(({ name, path: relative }) =>
+      name.startsWith(PROJECT_MANAGED_SKILL_PREFIX) && KEBAB_CASE_RE.test(name) &&
+      path.resolve(project.rootPath, relative) === path.join(repo.projectSkillsDir, name, "SKILL.md"))
+      .map(({ name }) => name);
+  });
+}
+
 export function uninstallProjectArtifacts(project: ProjectEvolutionEntry): {
   removedFiles: string[];
   cleanedFiles: string[];
@@ -1286,6 +1348,8 @@ export function uninstallProjectArtifacts(project: ProjectEvolutionEntry): {
   const repoPaths = resolveProjectRepoPaths(project.rootPath);
   const removedFiles: string[] = [];
   const cleanedFiles: string[] = [];
+  const managed = projectManagedSkills(project);
+  const ledger = managedSkillsLedgerPath(repoPaths.evolverDir);
 
   if (fs.existsSync(repoPaths.agentsMdFile)) {
     const prev = fs.readFileSync(repoPaths.agentsMdFile, "utf8");
@@ -1306,14 +1370,13 @@ export function uninstallProjectArtifacts(project: ProjectEvolutionEntry): {
     removedFiles.push(repoPaths.claudeProjectRulesFile);
   }
 
-  if (fs.existsSync(repoPaths.projectSkillsDir)) {
-    for (const ent of fs.readdirSync(repoPaths.projectSkillsDir, { withFileTypes: true })) {
-      if (ent.isDirectory() && ent.name.startsWith(PROJECT_MANAGED_SKILL_PREFIX)) {
-        const target = path.join(repoPaths.projectSkillsDir, ent.name);
-        fs.rmSync(target, { recursive: true, force: true });
-        removedFiles.push(target);
-      }
-    }
+  for (const name of managed) {
+    const target = removeOwnedSkill(repoPaths.projectSkillsDir, name);
+    if (target) removedFiles.push(target);
+  }
+  if (fs.existsSync(ledger)) {
+    fs.unlinkSync(ledger);
+    removedFiles.push(ledger);
   }
 
   if (fs.existsSync(repoPaths.manifestFile)) {

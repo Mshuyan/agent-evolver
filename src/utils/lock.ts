@@ -1,20 +1,10 @@
-/**
- * Cross-process advisory file locking built on atomic `fs.openSync(path, "wx")`.
- *
- * The lock file contains JSON `{ pid, createdAt }`. A lock is considered stale
- * when its owning PID is dead (`process.kill(pid, 0)` -> ESRCH) or when it has
- * been held longer than `staleMs` (default 15 minutes). Stale locks are safely
- * reclaimed (re-verified immediately before unlink) and acquisition retried.
- *
- * Release only ever removes a lock still owned by this process (matching pid
- * AND createdAt), so a lock that was reclaimed and re-acquired by somebody
- * else is never deleted by us.
- */
+/** Cross-process advisory lock with atomic publication and token-scoped release. */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
 export interface FileLockOptions {
-  /** Age after which a lock is considered stale even if its PID looks alive. Default: 15 minutes. */
+  /** Minimum age to reclaim a malformed legacy lock. Live PIDs never expire. */
   staleMs?: number;
   /** Maximum time to wait for a live lock before throwing. Default: 30 seconds. */
   timeoutMs?: number;
@@ -25,6 +15,7 @@ export interface FileLockOptions {
 interface LockInfo {
   pid: number;
   createdAt: number;
+  token?: string;
 }
 
 const DEFAULT_STALE_MS = 15 * 60 * 1000;
@@ -35,28 +26,22 @@ function errno(err: unknown): string | undefined {
   return (err as NodeJS.ErrnoException)?.code;
 }
 
-function readLockInfo(lockPath: string): LockInfo | null {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(lockPath, "utf8");
-  } catch {
-    return null;
-  }
+function parseLockInfo(raw: string): LockInfo | null {
   try {
     const parsed = JSON.parse(raw) as Partial<LockInfo>;
-    if (
-      typeof parsed.pid === "number" &&
-      Number.isInteger(parsed.pid) &&
-      parsed.pid > 0 &&
-      typeof parsed.createdAt === "number" &&
-      Number.isFinite(parsed.createdAt)
-    ) {
-      return { pid: parsed.pid, createdAt: parsed.createdAt };
+    if (Number.isSafeInteger(parsed.pid) && parsed.pid! > 0) {
+      return {
+        pid: parsed.pid!,
+        createdAt: typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt) ? parsed.createdAt : 0,
+        token: typeof parsed.token === "string" ? parsed.token : undefined,
+      };
     }
-  } catch {
-    // Corrupt / partially written lock file — handled via mtime below.
-  }
+  } catch { /* Old or incomplete metadata. */ }
   return null;
+}
+
+function readLockInfo(lockPath: string): LockInfo | null {
+  try { return parseLockInfo(fs.readFileSync(lockPath, "utf8")); } catch { return null; }
 }
 
 function pidAlive(pid: number): boolean {
@@ -69,76 +54,85 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-function isStaleLock(lockPath: string, staleMs: number): boolean {
-  const info = readLockInfo(lockPath);
-  if (info) {
-    if (Date.now() - info.createdAt > staleMs) return true;
-    return !pidAlive(info.pid);
-  }
-  // Unreadable/corrupt lock (possibly mid-write by another process): only
-  // reclaim it once its file mtime is older than staleMs.
-  try {
-    return Date.now() - fs.statSync(lockPath).mtimeMs > staleMs;
-  } catch {
-    return false;
-  }
+function isStaleLock(info: LockInfo | null, mtimeMs: number, staleMs: number): boolean {
+  return info ? !pidAlive(info.pid) : Date.now() - mtimeMs > staleMs;
 }
 
-/**
- * Attempt one atomic acquisition. Returns the createdAt written on success,
- * or null when the lock file already exists (EEXIST).
- */
-function tryAcquire(lockPath: string): number | null {
+function tryAcquire(lockPath: string): string | null {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  let fd: number;
+  const token = randomUUID();
+  const pending = lockPath + "." + token + ".pending";
+  const fd = fs.openSync(pending, "wx", 0o600);
+  let acquired = false;
   try {
-    fd = fs.openSync(lockPath, "wx");
-  } catch (err) {
-    if (errno(err) === "EEXIST") return null;
-    throw err;
-  }
-  const createdAt = Date.now();
-  try {
-    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt }));
-  } finally {
-    fs.closeSync(fd);
-  }
-  return createdAt;
-}
-
-/**
- * Remove a stale lock only if it is still stale AND byte-identical to the
- * snapshot we inspected, minimizing the race against a fresh acquire.
- */
-function tryReclaimStale(lockPath: string, staleMs: number): boolean {
-  let snapshot: string;
-  try {
-    snapshot = fs.readFileSync(lockPath, "utf8");
-  } catch {
-    return false;
-  }
-  if (!isStaleLock(lockPath, staleMs)) return false;
-  try {
-    if (fs.readFileSync(lockPath, "utf8") === snapshot) {
-      fs.unlinkSync(lockPath);
-      return true;
+    try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now(), token })); }
+    finally { fs.closeSync(fd); }
+    try { fs.linkSync(pending, lockPath); }
+    catch (error) {
+      if (errno(error) === "EEXIST") return null;
+      throw error;
     }
-  } catch {
-    // Vanished or replaced concurrently — let the next acquire attempt decide.
+    acquired = true;
+    return token;
+  } finally {
+    try { fs.unlinkSync(pending); }
+    catch (error) {
+      if (errno(error) !== "ENOENT") {
+        if (acquired) releaseIfOwned(lockPath, token);
+        throw error;
+      }
+    }
   }
-  return false;
 }
 
-/** Delete the lock only when this process still owns the exact lock it wrote. */
-function releaseIfOwned(lockPath: string, createdAt: number): void {
+function tryReclaimStale(lockPath: string, staleMs: number): boolean {
+  const snapshot = () => {
+    try {
+      const raw = fs.readFileSync(lockPath, "utf8");
+      return isStaleLock(parseLockInfo(raw), fs.statSync(lockPath).mtimeMs, staleMs) ? raw : null;
+    } catch { return null; }
+  };
+  const stale = snapshot();
+  if (stale === null) return false;
+
+  // Reap guards are normally held for only a few synchronous filesystem calls.
+  const guard = lockPath + ".reap";
+  const reapStaleMs = Math.min(staleMs, 30_000);
+  let reapToken = tryAcquire(guard);
+  if (reapToken === null) {
+    try {
+      const stat = fs.lstatSync(guard);
+      if (!stat.isFile() && !stat.isDirectory()) return false;
+      const info = stat.isFile() ? readLockInfo(guard) : null;
+      if (!(info && !pidAlive(info.pid)) && Date.now() - (info?.createdAt || stat.mtimeMs) <= reapStaleMs) return false;
+      const current = fs.lstatSync(guard);
+      if (current.dev !== stat.dev || current.ino !== stat.ino || current.mtimeMs !== stat.mtimeMs ||
+          (stat.isFile() && readLockInfo(guard)?.token !== info?.token)) return false;
+      if (stat.isDirectory()) fs.rmdirSync(guard); // Only an empty legacy guard is ours to retire.
+      else fs.unlinkSync(guard);
+    } catch (error) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(errno(error) ?? "")) throw error;
+    }
+    reapToken = tryAcquire(guard);
+    if (reapToken === null) return false;
+  }
+  try {
+    if (snapshot() !== stale || readLockInfo(guard)?.token !== reapToken) return false;
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch (error) {
+    if (errno(error) === "ENOENT") return false;
+    throw error;
+  } finally {
+    releaseIfOwned(guard, reapToken);
+  }
+}
+
+function releaseIfOwned(lockPath: string, token: string): void {
   try {
     const info = readLockInfo(lockPath);
-    if (info && info.pid === process.pid && info.createdAt === createdAt) {
-      fs.unlinkSync(lockPath);
-    }
-  } catch {
-    // Best-effort cleanup; never mask the wrapped function's outcome.
-  }
+    if (info?.pid === process.pid && info.token === token) fs.unlinkSync(lockPath);
+  } catch { /* Never mask the wrapped operation's outcome. */ }
 }
 
 function lockTimeoutError(lockPath: string, timeoutMs: number): Error {
@@ -174,10 +168,10 @@ export async function withFileLock<T>(
   const { staleMs, timeoutMs, pollMs } = resolveOptions(options);
   const deadline = Date.now() + timeoutMs;
 
-  let createdAt: number | null = null;
+  let token: string | null;
   for (;;) {
-    createdAt = tryAcquire(lockPath);
-    if (createdAt !== null) break;
+    token = tryAcquire(lockPath);
+    if (token !== null) break;
     if (tryReclaimStale(lockPath, staleMs)) continue;
     if (Date.now() >= deadline) throw lockTimeoutError(lockPath, timeoutMs);
     await sleep(Math.max(1, Math.min(pollMs, deadline - Date.now())));
@@ -186,7 +180,7 @@ export async function withFileLock<T>(
   try {
     return await fn();
   } finally {
-    releaseIfOwned(lockPath, createdAt);
+    releaseIfOwned(lockPath, token);
   }
 }
 
@@ -204,10 +198,10 @@ export function withFileLockSync<T>(
   const deadline = Date.now() + timeoutMs;
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
 
-  let createdAt: number | null = null;
+  let token: string | null;
   for (;;) {
-    createdAt = tryAcquire(lockPath);
-    if (createdAt !== null) break;
+    token = tryAcquire(lockPath);
+    if (token !== null) break;
     if (tryReclaimStale(lockPath, staleMs)) continue;
     if (Date.now() >= deadline) throw lockTimeoutError(lockPath, timeoutMs);
     const waitMs = Math.max(1, Math.min(pollMs, deadline - Date.now()));
@@ -217,6 +211,6 @@ export function withFileLockSync<T>(
   try {
     return fn();
   } finally {
-    releaseIfOwned(lockPath, createdAt);
+    releaseIfOwned(lockPath, token);
   }
 }

@@ -1,9 +1,9 @@
 import type { SkillUpdate } from "../types.js";
 import fs from "node:fs";
 import path from "node:path";
-import type { PackManifest, PrincipleMeta, ProposedPrincipleChange } from "../types.js";
+import type { PackManifest, PrincipleMeta, ProposedPrincipleChange, RevertedVersionRange } from "../types.js";
 import { writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
-import { parseSemverTuple } from "../utils/git.js";
+import { compareSemverStrings, parseSemverTuple } from "../utils/git.js";
 
 /**
  * Read and structurally validate manifest.json. Throws a clear, actionable
@@ -38,6 +38,9 @@ export function readManifest(packDir: string): PackManifest {
       `Invalid pack manifest at ${manifestPath}: packVersion must be a semver string, got ${JSON.stringify(m.packVersion)}`
     );
   }
+  if (m.revertedVersionRanges !== undefined && !validRevertedVersionRanges(m.revertedVersionRanges)) {
+    throw new Error(`Invalid pack manifest at ${manifestPath}: invalid revertedVersionRanges`);
+  }
   if (!Array.isArray(m.principles)) {
     throw new Error(`Invalid pack manifest at ${manifestPath}: principles must be an array`);
   }
@@ -65,6 +68,38 @@ export function readManifest(packDir: string): PackManifest {
     }
   }
   return parsed as PackManifest;
+}
+
+export function validRevertedVersionRanges(value: unknown): value is RevertedVersionRange[] {
+  return Array.isArray(value) && value.every((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const { after, before } = entry as Partial<RevertedVersionRange>;
+    return typeof after === "string" && /^\d+\.\d+\.\d+$/.test(after) &&
+      typeof before === "string" && /^\d+\.\d+\.\d+$/.test(before) && compareSemverStrings(after, before) < 0;
+  });
+}
+
+export function isRevertedVersion(
+  version: string,
+  ranges?: ReadonlyArray<RevertedVersionRange>,
+): boolean {
+  if (!ranges?.length) return false;
+  const normalized = version.replace(/^v/, "");
+  return ranges.some(({ after, before }) =>
+    compareSemverStrings(after, normalized) < 0 && compareSemverStrings(normalized, before) < 0);
+}
+
+export function mergeRevertedVersionRanges(
+  current: Pick<PackManifest, "revertedVersionRanges">,
+  restored: Pick<PackManifest, "packVersion" | "revertedVersionRanges">,
+  newVersion: string,
+): RevertedVersionRange[] | undefined {
+  const ranges = [...(current.revertedVersionRanges ?? []), ...(restored.revertedVersionRanges ?? [])];
+  const after = restored.packVersion.replace(/^v/, "");
+  if (compareSemverStrings(bumpSemver(after, "patch"), newVersion) < 0) {
+    ranges.push({ after, before: newVersion });
+  }
+  return ranges.length ? [...new Map(ranges.map((range) => [range.after + ":" + range.before, range])).values()] : undefined;
 }
 
 export function writeManifest(packDir: string, manifest: PackManifest): void {

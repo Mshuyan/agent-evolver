@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { attributeVersion, loadDeployments } from "../collect/attribution.js";
+import { attributeVersion, loadDeployments, projectExposureDeployments } from "../collect/attribution.js";
 import { redactProjectText } from "../collect/collector.js";
 import { inferMistakeClass } from "../collect/detectors.js";
 import { redactText } from "../collect/redactor.js";
@@ -52,11 +52,10 @@ export function recordMistake(opts: RecordMistakeOptions): RedactedIncident {
   const dateStr = formatDateInTimezone(now, opts.config.schedule.timezone);
   const deployments = loadDeployments(ledger.deploymentsFile);
   const manifestFile = project ? resolveProjectRepoPaths(project.rootPath).manifestFile : undefined;
-  const effectiveVersion =
-    attributeVersion(now.toISOString(), deployments) ??
-    (project
-      ? manifestFile && fs.existsSync(manifestFile) ? readProjectManifest(manifestFile).packVersion : null
-      : deployments.at(-1)?.version ?? null);
+  const exposure = manifestFile && deployments.length === 0 && fs.existsSync(manifestFile)
+    ? projectExposureDeployments(deployments, readProjectManifest(manifestFile)) : deployments;
+  const effectiveVersion = attributeVersion(now.toISOString(), exposure) ??
+    (project ? null : deployments.at(-1)?.version ?? null);
 
   const redactOpts = {
     homeDir: opts.paths.homeDir,
@@ -74,11 +73,11 @@ export function recordMistake(opts: RecordMistakeOptions): RedactedIncident {
   const summary = redact(opts.summary);
   const contextExcerpt = redact(opts.context ?? opts.summary);
 
-  // Deterministic content hash: same day + same (summary, severity) always
-  // yields the same incident ID, so re-recording the same mistake is a no-op.
+  // Explicit session IDs distinguish independent evidence. Without one, retries
+  // use the same hash while the persisted row retains its generated session ID.
   const incidentId = crypto
     .createHash("sha256")
-    .update(`${dateStr}:manual-record:${severity}:${summary}`)
+    .update(JSON.stringify([dateStr, "manual-record", severity, summary, opts.sessionId ?? null]))
     .digest("hex")
     .slice(0, 16);
 
@@ -110,10 +109,10 @@ export function recordMistake(opts: RecordMistakeOptions): RedactedIncident {
 
   const save = (): RedactedIncident => {
     const existing = readJsonl<RedactedIncident>(incidentFile).find((inc) => inc.id === incidentId);
-    if (existing) return existing;
-    appendJsonl(incidentFile, incident);
-    updateCandidatesFromRun(ledger.candidatesFile, [incident]);
-    return incident;
+    if (!existing) appendJsonl(incidentFile, incident);
+    const recorded = existing ?? incident;
+    updateCandidatesFromRun(ledger.candidatesFile, [recorded]);
+    return recorded;
   };
-  return project ? withFileLockSync(ledger.lockFile, save) : save();
+  return withFileLockSync(ledger.lockFile, save);
 }
