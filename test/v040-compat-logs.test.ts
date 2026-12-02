@@ -347,6 +347,7 @@ test("CLI configuration patch and scheduler lifecycle preserve JSON and never co
     '  fs.writeFileSync(cron, opts.input, "utf8");',
     '  return "";',
     '};',
+    'process.env.AGENT_EVOLVER_ALLOW_SANDBOX_HOST_SCHEDULER = "1";',
     'syncBuiltinESMExports();',
   ].join("\n"));
   const run = (args: string[], env?: NodeJS.ProcessEnv) => runCli(paths, args, env, preload);

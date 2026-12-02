@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { EvolverPaths } from "../paths.js";
 import { resolvePaths } from "../paths.js";
@@ -43,6 +44,8 @@ export interface SchedulerOptions {
   backend?: "auto" | SchedulerBackend;
   /** Override the detected OS platform (unit tests / cross-platform generation). */
   platform?: NodeJS.Platform;
+  /** Allow default host scheduler executors even when using an isolated home. */
+  allowHostSchedulerInSandbox?: boolean;
   systemctlExec?: (args: string[]) => string;
   crontabRead?: () => string;
   crontabWrite?: (content: string) => void;
@@ -78,6 +81,30 @@ export interface SchedulerHealthReport {
   ok: boolean;
   backend: SchedulerBackend;
   details: string[];
+}
+
+export function isSandboxedHome(paths: EvolverPaths): boolean {
+  const home = path.resolve(paths.homeDir);
+  const hostHome = path.resolve(os.homedir());
+  // Scheduled production jobs also set AGENT_EVOLVER_TEST_HOME to their real home.
+  return process.platform === "win32" ? home.toLowerCase() !== hostHome.toLowerCase() : home !== hostHome;
+}
+
+function allowHostScheduler(paths: EvolverPaths, opts?: SchedulerOptions): boolean {
+  return !isSandboxedHome(paths) || Boolean(opts?.allowHostSchedulerInSandbox) ||
+    process.env.AGENT_EVOLVER_ALLOW_SANDBOX_HOST_SCHEDULER === "1";
+}
+
+function requireExecutor<T>(
+  provided: T | undefined,
+  fallback: T,
+  paths: EvolverPaths,
+  opts: SchedulerOptions | undefined,
+  toolName: string
+): T {
+  if (provided !== undefined) return provided;
+  if (allowHostScheduler(paths, opts)) return fallback;
+  throw new Error(`Refusing to invoke host ${toolName} for sandboxed home ${paths.homeDir}`);
 }
 
 function errMessage(err: unknown): string {
@@ -394,7 +421,7 @@ function installSystemd(
   opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
-  const systemctl = opts?.systemctlExec ?? defaultSystemctl;
+  const systemctl = requireExecutor(opts?.systemctlExec, defaultSystemctl, paths, opts, "systemctl");
   const dir = systemdUserDir(paths, opts);
 
   // Probe availability unless the caller explicitly demanded systemd (tests
@@ -506,8 +533,8 @@ function installCron(
   opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
-  const readCron = opts?.crontabRead ?? defaultCrontabRead;
-  const writeCron = opts?.crontabWrite ?? defaultCrontabWrite;
+  const readCron = requireExecutor(opts?.crontabRead, defaultCrontabRead, paths, opts, "crontab");
+  const writeCron = requireExecutor(opts?.crontabWrite, defaultCrontabWrite, paths, opts, "crontab");
 
   const cronLines = buildCronLines(config, paths, cliEntryPath);
   // Throws on any read failure other than "no crontab for" — never clobber.
@@ -639,7 +666,7 @@ function installLaunchd(
   opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
-  const launchctl = opts?.launchctlExec ?? defaultLaunchctl;
+  const launchctl = requireExecutor(opts?.launchctlExec, defaultLaunchctl, paths, opts, "launchctl");
   const dir = launchAgentsDir(paths, opts);
   ensureDir(dir);
 
@@ -741,7 +768,7 @@ function installWindowsTask(
   opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
-  const schtasks = opts?.schtasksExec ?? defaultSchtasks;
+  const schtasks = requireExecutor(opts?.schtasksExec, defaultSchtasks, paths, opts, "schtasks");
   const specs = [
     { name: WINDOWS_TASK_NAMES[0]!, args: "sync --quiet", cron: config.schedule.syncCron, fallback: ["/SC", "HOURLY", "/MO", "6"] },
     { name: WINDOWS_TASK_NAMES[1]!, args: "evolve --mode daily", cron: config.schedule.dailyEvolveCron, fallback: ["/SC", "DAILY", "/ST", "03:00"] },
@@ -848,14 +875,21 @@ export function uninstallScheduler(
 ): SchedulerUninstallResult {
   const platform = opts?.platform ?? process.platform;
   const requested = opts?.backend ?? "auto";
-  const includes = (backend: SchedulerBackend) => requested === "auto" || requested === backend;
-  const systemctl = opts?.systemctlExec ?? defaultSystemctl;
+  const native = new Set(platformChain(platform));
+  const includes = (backend: SchedulerBackend) =>
+    requested === backend || (requested === "auto" && native.has(backend));
+  const allowHost = allowHostScheduler(paths, opts);
+  const systemctl = opts?.systemctlExec ?? (allowHost ? defaultSystemctl : undefined);
+  const readCron = opts?.crontabRead ?? (allowHost ? defaultCrontabRead : undefined);
+  const writeCron = opts?.crontabWrite ?? (allowHost ? defaultCrontabWrite : undefined);
+  const launchctl = opts?.launchctlExec ?? (allowHost ? defaultLaunchctl : undefined);
+  const schtasks = opts?.schtasksExec ?? (allowHost ? defaultSchtasks : undefined);
   const dir = systemdUserDir(paths, opts);
   const removedUnitFiles: string[] = [];
 
   for (const name of includes("systemd") ? UNIT_NAMES : []) {
     try {
-      systemctl(["disable", "--now", `${name}.timer`]);
+      systemctl?.(["disable", "--now", `${name}.timer`]);
     } catch {
       // Ignore if systemctl --user is inactive
     }
@@ -868,16 +902,14 @@ export function uninstallScheduler(
     }
   }
   try {
-    if (removedUnitFiles.length > 0) systemctl(["daemon-reload"]);
+    if (removedUnitFiles.length > 0) systemctl?.(["daemon-reload"]);
   } catch {
     // Ignore
   }
 
   let cronCleaned = false;
-  if (includes("cron")) {
+  if (includes("cron") && readCron && writeCron) {
     try {
-      const readCron = opts?.crontabRead ?? defaultCrontabRead;
-      const writeCron = opts?.crontabWrite ?? defaultCrontabWrite;
       const existing = readCron();
       if (existing.includes(CRON_BEGIN)) {
         const cleaned = stripCronBlock(existing);
@@ -889,14 +921,13 @@ export function uninstallScheduler(
     }
   }
 
-  const launchctl = opts?.launchctlExec ?? defaultLaunchctl;
   const agentsDir = launchAgentsDir(paths, opts);
   const removedPlistFiles: string[] = [];
   for (const label of includes("launchd") ? LAUNCHD_LABELS : []) {
     const f = path.join(agentsDir, `${label}.plist`);
     if (!fs.existsSync(f)) continue;
     try {
-      launchctl(["unload", "-w", f]);
+      launchctl?.(["unload", "-w", f]);
     } catch {
       // best-effort: still remove the file
     }
@@ -909,8 +940,7 @@ export function uninstallScheduler(
   }
 
   const removedTasks: string[] = [];
-  if (includes("windows-task") && (platform === "win32" || opts?.schtasksExec)) {
-    const schtasks = opts?.schtasksExec ?? defaultSchtasks;
+  if (includes("windows-task") && (platform === "win32" || Boolean(opts?.schtasksExec)) && schtasks) {
     for (const name of WINDOWS_TASK_NAMES) {
       try {
         schtasks(["/Delete", "/TN", name, "/F"]);
@@ -958,21 +988,20 @@ export function checkSchedulerHealth(
 ): SchedulerHealthReport {
   const paths = opts?.paths ?? resolvePaths();
   const platform = opts?.platform ?? process.platform;
+  const allowHost = allowHostScheduler(paths, opts);
   const details: string[] = [];
 
-  const safeReadCron = (): string | null => {
+  const inspectCron = (): SchedulerHealthReport | null => {
+    const readCron = opts?.crontabRead ?? (allowHost ? defaultCrontabRead : undefined);
+    if (!readCron) return null;
+    let raw: string;
     try {
-      const readCron = opts?.crontabRead ?? defaultCrontabRead;
-      return readCron();
+      raw = readCron();
     } catch (err) {
       details.push(`crontab unreadable: ${errMessage(err)}`);
       return null;
     }
-  };
-
-  const inspectCron = (): SchedulerHealthReport | null => {
-    const raw = safeReadCron();
-    if (raw === null || !raw.includes(CRON_BEGIN)) return null;
+    if (!raw.includes(CRON_BEGIN)) return null;
     const jobs = cronBlockJobCount(raw);
     const hasTz = raw.includes(`CRON_TZ=${config.schedule.timezone}`);
     const hasEnd = raw.includes(CRON_END);
@@ -996,7 +1025,11 @@ export function checkSchedulerHealth(
       details.push("missing unit files: " + expected.filter((f) => !fs.existsSync(f)).map((f) => path.basename(f)).join(", "));
       return { ok: false, backend: "systemd", details };
     }
-    const systemctl = opts?.systemctlExec ?? defaultSystemctl;
+    const systemctl = opts?.systemctlExec ?? (allowHost ? defaultSystemctl : undefined);
+    if (!systemctl) {
+      details.push("systemctl probe skipped in sandboxed home");
+      return { ok: false, backend: "systemd", details };
+    }
     let enabledCount = 0;
     for (const name of UNIT_NAMES) {
       try {
@@ -1016,7 +1049,11 @@ export function checkSchedulerHealth(
     const present = expected.filter((f) => fs.existsSync(f));
     if (present.length === 0) return null;
     details.push(`launchd plists: ${present.length}/${expected.length} files in ${dir}`);
-    const launchctl = opts?.launchctlExec ?? defaultLaunchctl;
+    const launchctl = opts?.launchctlExec ?? (allowHost ? defaultLaunchctl : undefined);
+    if (!launchctl) {
+      details.push("launchctl probe skipped in sandboxed home");
+      return { ok: false, backend: "launchd", details };
+    }
     let loadedCount = 0;
     for (const label of LAUNCHD_LABELS) {
       try {
@@ -1036,7 +1073,8 @@ export function checkSchedulerHealth(
 
   const inspectWindows = (): SchedulerHealthReport | null => {
     if (platform !== "win32" && !opts?.schtasksExec) return null;
-    const schtasks = opts?.schtasksExec ?? defaultSchtasks;
+    const schtasks = opts?.schtasksExec ?? (allowHost ? defaultSchtasks : undefined);
+    if (!schtasks) return null;
     let found = 0;
     for (const name of WINDOWS_TASK_NAMES) {
       try {

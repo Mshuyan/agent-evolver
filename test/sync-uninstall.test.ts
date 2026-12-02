@@ -266,6 +266,7 @@ test("subscribe, sync targets, preserve user content, non-blocking AGY hook, sch
     assert.equal(settingsAfter.hooks.SessionStart, undefined);
 
     const unSched = uninstallScheduler(paths, {
+      platform: "linux",
       systemdUserDir: systemdDir,
       systemctlExec: () => "",
       crontabRead: () => fakeCron,

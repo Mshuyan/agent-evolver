@@ -79,7 +79,7 @@ function parseArgs(argv: string[]): ParsedFlags {
         flags[key] = textOptions.has(key) ? value : parseFlagValue(value);
       } else {
         const next = argv[i + 1];
-        if (positional[0] === "project" && projectBooleans.has(key)) {
+        if (key === "dry-run" || (positional[0] === "project" && projectBooleans.has(key))) {
           if (next !== undefined && /^(true|false|0|1)$/.test(next)) {
             flags[key] = parseFlagValue(next);
             i++;
@@ -132,7 +132,7 @@ Commands:
   uninstall [--keep-config]           Remove managed rules, skills, hooks, and scheduler timers
   collect [--since <ISO-date>]        Collect incremental redacted incidents and stitch Task Arcs
           [--dry-run]
-  eval [--date <YYYY-MM-DD>]          Evaluate version efficacy and check rollback thresholds
+  eval [--date <YYYY-MM-DD>] [--dry-run]  Evaluate version efficacy and check rollback thresholds
   evolve [--mode daily|weekly]        Run collect -> eval -> single-runner retro -> lint -> publish
          [--runner adapter/model] [--dry-run] [--force] [--date <YYYY-MM-DD>]
          [--scope global|project|all] [--project <dir>]
@@ -159,6 +159,10 @@ Boolean flags accept --flag, --flag=true/false, --flag=1/0, and --no-<flag>.
 
 function asString(val: string | boolean | undefined): string | undefined {
   return typeof val === "string" ? val : undefined;
+}
+
+function rejectUnsupportedDryRun(flags: ParsedFlags["flags"], label: string): void {
+  if (flags["dry-run"]) throw new Error(`${label} does not support --dry-run`);
 }
 
 function textFlag(flags: ParsedFlags["flags"], key: string): string | undefined {
@@ -302,7 +306,7 @@ async function main(): Promise<void> {
 
   switch (cmd) {
     case "init": {
-      if (flags["dry-run"]) throw new Error("init does not support --dry-run");
+      rejectUnsupportedDryRun(flags, "init");
       if (!fs.existsSync(paths.configFile) || flags.force) {
         config = createDefaultConfig(paths);
         saveConfig(paths, config);
@@ -383,6 +387,7 @@ async function main(): Promise<void> {
         mutated = true;
       }
       if (mutated || sub === "save" || flags["reload-scheduler"]) {
+        rejectUnsupportedDryRun(flags, "config");
         saveConfig(paths, config);
       }
       if (flags["reload-scheduler"]) {
@@ -398,6 +403,7 @@ async function main(): Promise<void> {
     }
 
     case "subscribe": {
+      rejectUnsupportedDryRun(flags, "subscribe");
       const src = positional[1];
       if (!src) throw new Error("subscribe requires <pack-path-or-git-url>");
       const result = await logRun("subscribe", { runtime: true }, (log) => {
@@ -451,6 +457,7 @@ async function main(): Promise<void> {
 
     case "scheduler": {
       const sub = positional[1];
+      if (sub === "install" || sub === "uninstall") rejectUnsupportedDryRun(flags, "scheduler " + sub);
       const backend = oneOfFlag(flags, "backend", ["auto", "systemd", "cron", "launchd", "windows-task"]);
       const healthFor = (selected: SchedulerBackend | "auto" | undefined = backend) =>
         checkSchedulerHealth(config, { paths, backend: selected });
@@ -503,7 +510,7 @@ async function main(): Promise<void> {
       if (sub === "list") {
         process.stdout.write(JSON.stringify({ ok: true, pendingReviews: listGlobalReviews(paths) }, null, 2) + "\n");
       } else if (sub === "apply") {
-        if (flags["dry-run"]) throw new Error("review apply does not support --dry-run");
+        rejectUnsupportedDryRun(flags, "review apply");
         const result = await applyGlobalReview(config, paths, { reviewPath: textFlag(flags, "review"), trigger });
         process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       } else {
@@ -534,6 +541,7 @@ async function main(): Promise<void> {
     }
 
     case "uninstall": {
+      rejectUnsupportedDryRun(flags, "uninstall");
       const tgt = uninstallTargets(paths);
       const sched = uninstallScheduler(paths);
       if (!flags["keep-config"] && fs.existsSync(paths.configFile)) {
@@ -574,10 +582,11 @@ async function main(): Promise<void> {
     }
 
     case "eval": {
+      const dryRun = Boolean(flags["dry-run"]);
       const date = validateDateFlag(flags);
       const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
-      const scorecard = await logRun("eval", {}, (log) => {
-        const evaluated = evaluateVersionEfficacy({ config, paths, packDir, date });
+      const scorecard = await logRun("eval", { disabled: dryRun }, (log) => {
+        const evaluated = evaluateVersionEfficacy({ config, paths, packDir, date, dryRun });
         log.versionAfter = evaluated.activeVersion;
         log.status = evaluated.rollbackDecision.shouldRollback ? "warn" : "ok";
         log.summary = "Evaluated " + evaluated.totalSessionsScanned + " session(s)";
@@ -589,6 +598,8 @@ async function main(): Promise<void> {
 
     case "project": {
       const sub = positional[1];
+      const mutating = sub !== undefined && ["enable", "disable", "apply", "rollback", "uninstall"].includes(sub);
+      if (mutating) rejectUnsupportedDryRun(flags, "project " + sub);
       const flaggedDir = textFlag(flags, "project");
       const positionalDir = positional[2];
       if (positional.length > 3 || (flaggedDir && positionalDir)) {
@@ -627,7 +638,6 @@ async function main(): Promise<void> {
             throw new Error("Usage: agent-evolver project <enable|disable|list|status|apply|rollback|uninstall> [dir] [options]");
         }
       };
-      const mutating = sub !== undefined && ["enable", "disable", "apply", "rollback", "uninstall"].includes(sub);
       const result = mutating ? await logRun("project", { action: sub, scope: "project" }, execute) : execute();
       process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       return;
@@ -701,6 +711,7 @@ async function main(): Promise<void> {
     }
 
     case "rollback": {
+      rejectUnsupportedDryRun(flags, "rollback");
       const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
       const reason = asString(flags.reason) ?? "Manual rollback requested via CLI";
       const result = await logRun("rollback", { version: globalVersion }, (log) => {
@@ -721,6 +732,7 @@ async function main(): Promise<void> {
     }
 
     case "record-mistake": {
+      rejectUnsupportedDryRun(flags, "record-mistake");
       const summary = asString(flags.summary);
       if (!summary) throw new Error("record-mistake requires --summary <text>");
       const sevRaw = asString(flags.severity);
