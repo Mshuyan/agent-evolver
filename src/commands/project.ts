@@ -81,6 +81,7 @@ export function enableProject(
     publishMode?: ProjectPublishMode;
     syncClaudeProjectRules?: boolean;
     syncSkills?: boolean;
+    keepDefaultScope?: boolean;
   } = {}
 ) {
   const rootPath = resolveCanonicalProjectRoot(opts.dir);
@@ -88,6 +89,7 @@ export function enableProject(
     throw new Error("Project publish mode must be review or auto");
   }
   const projects = config.projects ?? DEFAULT_PROJECTS_CONFIG;
+  const defaultScopeAutoUpgraded = projects.defaultScope === "global" && !opts.keepDefaultScope;
   const existing = projects.registered.find((entry) => samePath(rootPath, entry.rootPath));
   const entry: ProjectEvolutionEntry = {
     id: existing?.id ?? computeProjectId(rootPath),
@@ -103,6 +105,7 @@ export function enableProject(
     ...config,
     projects: {
       ...projects,
+      defaultScope: defaultScopeAutoUpgraded ? "all" : projects.defaultScope,
       registered: [...projects.registered.filter((p) => p.id !== entry.id), entry],
     },
   };
@@ -125,7 +128,7 @@ export function enableProject(
       fs.rmSync(stagingDir, { recursive: true, force: true });
     }
   }
-  return { ok: true as const, project: entry, manifest, snapshotDir, config: updatedConfig };
+  return { ok: true as const, project: entry, manifest, snapshotDir, config: updatedConfig, defaultScopeAutoUpgraded };
 }
 
 export function disableProject(config: EvolverConfig, paths: EvolverPaths, dirOrId?: string): ProjectEvolutionEntry {

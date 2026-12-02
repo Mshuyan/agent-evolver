@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { loadDeployments } from "../collect/attribution.js";
+import { getGlobalDenylistPatterns } from "../config.js";
 import { lintPack } from "../pack/lint.js";
 import { lintProjectPack } from "../pack/project-pack.js";
 import type { EvolverPaths } from "../paths.js";
@@ -104,7 +105,7 @@ export async function runDoctor(
   const packRepo = expandTilde(config.pack.localRepo, paths.homeDir);
   if (fs.existsSync(packRepo)) {
     const lint = lintPack(packRepo, {
-      extraDenylist: config.redaction.denylistPatterns,
+      extraDenylist: getGlobalDenylistPatterns(config),
     });
     checks.push({
       name: "pack-lint",

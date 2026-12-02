@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { saveConfig } from "../config.js";
+import { getGlobalDenylistPatterns, saveConfig } from "../config.js";
 import { lintPack } from "../pack/lint.js";
 import { readManifest } from "../pack/manifest.js";
 import type { EvolverPaths } from "../paths.js";
@@ -87,7 +87,7 @@ export function isSyncStateStale(
 
 function lintErrors(packDir: string, config: EvolverConfig): string | null {
   const lint = lintPack(packDir, {
-    extraDenylist: config.redaction.denylistPatterns,
+    extraDenylist: getGlobalDenylistPatterns(config),
   });
   if (lint.ok) return null;
   return lint.issues

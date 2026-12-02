@@ -135,6 +135,7 @@ export interface EvolverConfig {
   };
   redaction: {
     denylistPatterns: string[];
+    globalDenylistPatterns?: string[];
   };
   paseo: {
     enabled: "auto" | "always" | "off";

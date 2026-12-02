@@ -220,7 +220,7 @@ test("v0.5 samples substantive clean sessions and enriches real correction evide
   const correction = detectFrictionSignals({ ...session, turns: [...turns, turn(6, "user", "请撤回你刚才的修改")] });
   assert.equal(correction.length, 1);
   assert.equal(correction[0]?.type, "USER_CORRECTION");
-  assert.match(correction[0]!.evidenceExcerpt, /整理验证记录[\s\S]*fixture failure[\s\S]*Assistant: 可以讨论交互方案[\s\S]*User: 请撤回你刚才的修改/);
+  assert.match(correction[0]!.evidenceExcerpt, /^User correction: 请撤回你刚才的修改[\s\S]*Prior assistant: 可以讨论交互方案[\s\S]*fixture failure[\s\S]*Initial goal: 整理验证记录/);
 });
 
 test("v0.5 stitched clean sessions each retain their own redacted sample incident", async (t) => {
@@ -442,7 +442,10 @@ test("v0.5 review CLI restores the reviewed Git tree, syncs, records approval, a
   const initialHead = runGit(["rev-parse", "HEAD"], { cwd: f.pack });
   f.config.publish.mode = "review";
   saveConfig(f.paths, f.config);
-  assert.equal(f.cli("--version").stdout, "0.5.0\n");
+  const { version } = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "../package.json"), "utf8")) as {
+    version: string;
+  };
+  assert.equal(f.cli("--version").stdout, version + "\n");
   assert.match(f.cli("--help").stdout, /review apply[\s\S]*inspect/);
   assert.deepEqual(cliJson(f.cli("review", "list")).pendingReviews, []);
   seedIncidents(f, [incident("one", ["s1"], { severity: "high", inferredMistakeClass: CLASS })]);

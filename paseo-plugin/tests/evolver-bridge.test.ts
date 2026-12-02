@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 import type { AgentToolContext, PluginHandlerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.ts";
 import {
-  evolverConfigGetRpc, evolverInspectRpc, evolverLookupResultSchema, evolverReviewApplyRpc, evolverStatusRpc,
+  evolverConfigGetRpc, evolverConfigSaveRpc, evolverConfigSchema, evolverInspectRpc, evolverLookupResultSchema,
+  evolverReviewApplyRpc, evolverStatusRpc,
 } from "../shared/contracts.ts";
 import {
   createEvolverTools,
@@ -305,6 +306,41 @@ test("passes model-specific effort and explicit clearing through config --patch"
     assert.equal(result.config?.runner.primary.effort, effort === undefined ? "high" : effort || undefined);
     assert.equal(result.config?.runner.reviewer?.effort, "off");
   }
+});
+
+test("defaults, preserves and validates the two redaction pattern arrays", () => {
+  const denylistPatterns = ["^fixture-private$"];
+  const globalDenylistPatterns = ["^fixture-term{1,2}$"];
+  assert.deepEqual(evolverConfigSchema.parse({}).redaction, { denylistPatterns: [], globalDenylistPatterns: [] });
+  assert.deepEqual(evolverConfigSchema.parse({ redaction: { denylistPatterns } }).redaction, {
+    denylistPatterns, globalDenylistPatterns: [],
+  });
+  const redaction = { denylistPatterns, globalDenylistPatterns };
+  assert.deepEqual(evolverConfigSchema.parse({ redaction }).redaction, redaction);
+  for (const field of ["denylistPatterns", "globalDenylistPatterns"]) {
+    assert.equal(evolverConfigSchema.safeParse({ redaction: { ...redaction, [field]: [42] } }).success, false);
+  }
+});
+
+test("round-trips both redaction lists and the scope-only update through config --patch", async (t) => {
+  const opts = await makeCliFixture(t, [
+    'const [command, flag, body, ...extra] = process.argv.slice(2);',
+    'if (command !== "config" || flag !== "--patch" || extra.length) process.exit(1);',
+    'const patch = JSON.parse(body);',
+    'console.log(JSON.stringify({ ...patch, patch }));',
+  ].join("\n"));
+  const redaction = { denylistPatterns: ["^fixture-private$"], globalDenylistPatterns: ["^fixture-term{1,2}$"] };
+  const redactionPatch = { redaction };
+  const saved = evolverConfigSaveRpc.output.parse(await saveEvolverConfig(evolverConfigSaveRpc.input.parse({ patch: redactionPatch }), opts));
+  assert.equal(saved.ok, true, saved.error ?? undefined);
+  assert.deepEqual(saved.config?.patch, redactionPatch);
+  assert.deepEqual(saved.config?.redaction, redaction);
+
+  const scopePatch = { projects: { defaultScope: "all" } };
+  const scope = await saveEvolverConfig(evolverConfigSaveRpc.input.parse({ patch: scopePatch }), opts);
+  assert.equal(scope.ok, true, scope.error ?? undefined);
+  assert.deepEqual(scope.config?.patch, scopePatch);
+  assert.equal(scope.config?.projects.defaultScope, "all");
 });
 
 const fixtureDate = "2026-01-01";

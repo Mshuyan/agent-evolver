@@ -64,7 +64,13 @@ import {
   updateCandidatesFromRun,
 } from "./candidates.js";
 import { loadRecentIncidents, loadRecentRetros, loadRecentScorecards } from "./eval.js";
-import { GLOBAL_ELEVATION_CRITERIA, parseEvolutionProposal, parseReviewerFeedback } from "./prompts.js";
+import {
+  formatIncidentSelectionSummary,
+  GLOBAL_ELEVATION_CRITERIA,
+  parseEvolutionProposal,
+  parseReviewerFeedback,
+  selectPrioritizedIncidents,
+} from "./prompts.js";
 import { invokeReviewer, runLintRepair, runWithOptionalFallback } from "./runners.js";
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -376,8 +382,8 @@ function budgetText(manifest: ProjectPackManifest, core: string): string {
   ].join("\n");
 }
 
-function incidentEvidence(incidents: RedactedIncident[]) {
-  return incidents.slice(0, 30).map((incident) => ({
+function compactProjectIncidents(incidents: RedactedIncident[]) {
+  return selectPrioritizedIncidents(incidents).map((incident) => ({
     id: incident.id,
     sessionIds: incident.sessionIds,
     severity: incident.severity,
@@ -390,6 +396,7 @@ function incidentEvidence(incidents: RedactedIncident[]) {
 }
 
 export function buildProjectEvolutionPrompt(ctx: ProjectPromptContext): string {
+  const selected = compactProjectIncidents(ctx.incidents);
   let globalIndex: string[] = [];
   try {
     globalIndex = readManifest(expandTilde(ctx.config.pack.localRepo, ctx.paths.homeDir))
@@ -407,7 +414,7 @@ export function buildProjectEvolutionPrompt(ctx: ProjectPromptContext): string {
     budgetText(ctx.manifest, ctx.coreMarkdown),
     "## 全局已覆盖排重索引（请勿在项目层重复沉淀）\n" + (globalIndex.join("\n") || "（无可读全局清单）"),
     "## 当前项目宪章\n" + ctx.coreMarkdown,
-    "## 项目事件\n" + JSON.stringify(incidentEvidence(ctx.incidents)),
+    "## 项目事件\n" + formatIncidentSelectionSummary(ctx.incidents, selected.length) + "\n" + JSON.stringify(selected),
     "## 项目孵化池\n" + JSON.stringify(ctx.candidates.slice(0, 30)),
     "## 项目评分卡\n" + JSON.stringify(ctx.scorecard),
   ];
@@ -470,7 +477,7 @@ export function buildProjectReviewerPrompt(ctx: ProjectReviewerPromptContext): s
     "## 变更前宪章\n" + ctx.currentCore,
     "## 暂存宪章\n" + ctx.stagedCore,
     "## 暂存清单\n" + JSON.stringify(ctx.stagedManifest),
-    "## 证据\n" + JSON.stringify({ incidents: incidentEvidence(ctx.incidents ?? []), candidates: ctx.candidates ?? [], scorecard: ctx.scorecard }),
+    "## 证据\n" + JSON.stringify({ incidents: compactProjectIncidents(ctx.incidents ?? []), candidates: ctx.candidates ?? [], scorecard: ctx.scorecard }),
     "## 提案\n" + JSON.stringify(ctx.proposal),
     '仅输出 JSON {"approved": false, "blockingIssues": [], "warnings": [], "notes": ""}。',
   ].join("\n\n");

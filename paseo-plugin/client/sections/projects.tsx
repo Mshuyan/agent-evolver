@@ -3,7 +3,7 @@ import { Modal, SettingsAction, SettingsCard, SettingsInput, SettingsRow, Settin
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Text } from "react-native";
-import { evolverProjectRpc, projectDetailsSchema, projectListEntrySchema, type WorkspaceChoice } from "../../shared/contracts.ts";
+import { evolverConfigSaveRpc, evolverProjectRpc, projectDetailsSchema, projectListEntrySchema, type WorkspaceChoice } from "../../shared/contracts.ts";
 import { choice, Confirm, JsonText, message, queryRoot, useAction, type Theme } from "./common.tsx";
 import type { z } from "zod";
 
@@ -11,10 +11,11 @@ type Entry = z.infer<typeof projectListEntrySchema>;
 type Dialog = { kind: "detail" | "rollback" | "uninstall"; project: Entry };
 const modes = [{ value: "review", label: "审校后应用" }, { value: "auto", label: "自动应用" }] as const;
 
-export function Projects({ host, theme, cliReady, workspaces }: {
-  host: string; theme: Theme; cliReady: boolean; workspaces: WorkspaceChoice[];
+export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
+  host: string; theme: Theme; cliReady: boolean; defaultScope?: string; workspaces: WorkspaceChoice[];
 }) {
   const rpc = useRpc(evolverProjectRpc);
+  const saveScope = useAction(useRpc(evolverConfigSaveRpc), { host, success: "默认进化范围已切换为全局与项目 (all)" });
   const [workspaceId, setWorkspace] = useState("");
   const [dir, setDir] = useState("");
   const [name, setName] = useState("");
@@ -81,6 +82,13 @@ export function Projects({ host, theme, cliReady, workspaces }: {
       </SettingsCard>
     </SettingsSection>
     <SettingsSection title="已注册项目">
+      {defaultScope === "global" && projects.success && projects.data.some((project) => project.enabled) && <SettingsCard>
+        <SettingsRow label="定时任务不会进化已启用的项目"
+          hint="默认进化范围为全局 (global)，每日和每周定时任务都会跳过项目进化。切换后，后续定时任务会包含全局和已启用的项目。" />
+        <SettingsAction label="更改默认进化范围" actionLabel="切换为全局与项目 (all)"
+          disabled={saveScope.isPending} onPress={() => saveScope.mutate({ patch: { projects: { defaultScope: "all" } } })} />
+        {saveScope.data?.error && <SettingsRow label="切换未完成" error={saveScope.data.error} />}
+      </SettingsCard>}
       <SettingsCard>
         <SettingsAction label="重新读取项目列表" actionLabel="刷新" onPress={() => { void list.refetch(); }} disabled={disabled || list.isFetching} />
         {!cliReady && <SettingsRow label="尚未找到独立核心" hint="请在插件设置里检查 CLI 路径。" />}

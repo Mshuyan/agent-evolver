@@ -128,7 +128,10 @@ export const evolverConfigSchema = z.looseObject({
     crossProjectPromoteMinProjects: z.number().int().min(2).default(2),
     registered: z.array(projectEntrySchema).default([]),
   }).prefault({}),
-  redaction: z.looseObject({ denylistPatterns: z.array(z.string()).default([]) }).prefault({}),
+  redaction: z.looseObject({
+    denylistPatterns: z.array(z.string()).default([]),
+    globalDenylistPatterns: z.array(z.string()).default([]),
+  }).prefault({}),
 });
 
 export const workspaceSchema = z.object({ workspaceId: text, title: z.string(), cwd: text });

@@ -322,15 +322,22 @@ test("failed edits (isError: true) never trigger EDIT_REVERT_THRASHING; successf
   ]);
   assert.equal(signalTypes(mixedEdits).has("EDIT_REVERT_THRASHING"), false);
 
-  // Positive control: 3 successful edits within the short window do thrash.
+  // Three clean edits in one turn are not enough; intervening friction is.
+  const edit = { name: "edit_file", filePaths: ["/tmp/proj/a.ts"], isError: false };
   const okEdits = makeSession("sess-ok-edits", [
-    makeTurn(0, "assistant", "editing", [
-      { name: "edit_file", filePaths: ["/tmp/proj/a.ts"], isError: false },
-      { name: "edit_file", filePaths: ["/tmp/proj/a.ts"], isError: false },
-      { name: "edit_file", filePaths: ["/tmp/proj/a.ts"], isError: false },
-    ]),
+    makeTurn(0, "assistant", "editing", [edit, edit, edit]),
   ]);
-  assert.ok(signalTypes(okEdits).has("EDIT_REVERT_THRASHING"));
+  assert.equal(signalTypes(okEdits).has("EDIT_REVERT_THRASHING"), false);
+  const withError = makeSession("sess-edits-with-error", [
+    makeTurn(0, "assistant", "editing", [edit, failedEdits[0]!, edit, edit]),
+  ]);
+  assert.ok(signalTypes(withError).has("EDIT_REVERT_THRASHING"));
+  const sustained = makeSession("sess-sustained-edits", [
+    makeTurn(0, "assistant", "editing", [edit, edit]),
+    makeTurn(1, "assistant", "editing", [edit, edit]),
+    makeTurn(2, "assistant", "editing", [edit]),
+  ]);
+  assert.ok(signalTypes(sustained).has("EDIT_REVERT_THRASHING"));
 });
 
 // ---------------------------------------------------------------------------

@@ -4,6 +4,7 @@ import type {
   ProjectPackManifest,
   CrossProjectSignal,
   EvolutionProposal,
+  FrictionSignalType,
   PackManifest,
   RedactedIncident,
   ReviewerFeedback,
@@ -178,8 +179,59 @@ function renderWeeklyContext(ctx: PromptContext): string {
   return sections.join("\n\n");
 }
 
+const INCIDENT_PRIORITY: Record<FrictionSignalType, { rank: number; quota: number }> = {
+  MANUAL_RECORD: { rank: 6, quota: Infinity },
+  USER_CORRECTION: { rank: 5, quota: 12 },
+  REPEAT_COMMAND_FAILURE: { rank: 4, quota: 8 },
+  TOOL_OR_PERMISSION_LOOP: { rank: 4, quota: 8 },
+  UNVERIFIED_COMPLETION: { rank: 3, quota: 6 },
+  EDIT_REVERT_THRASHING: { rank: 2, quota: 5 },
+  SESSION_REVIEW_SAMPLE: { rank: 1, quota: 4 },
+};
+
+export function selectPrioritizedIncidents(incidents: RedactedIncident[], maxCount = 30): RedactedIncident[] {
+  const limit = Math.max(0, Math.floor(maxCount));
+  if (!limit) return [];
+  const ranked = incidents.map((incident) => {
+    const occurredAt = Date.parse(incident.occurredAt ?? incident.createdAt);
+    const createdAt = Date.parse(incident.createdAt);
+    const time = Number.isFinite(occurredAt) ? occurredAt : Number.isFinite(createdAt) ? createdAt : -Infinity;
+    return { incident, time };
+  }).sort((a, b) =>
+    INCIDENT_PRIORITY[b.incident.signalType].rank - INCIDENT_PRIORITY[a.incident.signalType].rank ||
+    Number(b.incident.severity === "high") - Number(a.incident.severity === "high") ||
+    b.time - a.time
+  );
+  const selected: RedactedIncident[] = [];
+  const overflow: RedactedIncident[] = [];
+  const counts = new Map<FrictionSignalType, number>();
+  for (const { incident } of ranked) {
+    const count = counts.get(incident.signalType) ?? 0;
+    if (count >= INCIDENT_PRIORITY[incident.signalType].quota) {
+      overflow.push(incident);
+      continue;
+    }
+    selected.push(incident);
+    counts.set(incident.signalType, count + 1);
+    if (selected.length === limit) return selected;
+  }
+  return selected.concat(overflow.slice(0, limit - selected.length));
+}
+
+export function summarizeIncidentTypes(incidents: RedactedIncident[]): Record<string, number> {
+  const counts = new Map<FrictionSignalType, number>();
+  for (const { signalType } of incidents) counts.set(signalType, (counts.get(signalType) ?? 0) + 1);
+  return Object.fromEntries(counts);
+}
+
+export function formatIncidentSelectionSummary(incidents: RedactedIncident[], selectedCount: number): string {
+  const types = Object.entries(summarizeIncidentTypes(incidents))
+    .map(([type, count]) => `${type}=${count}`).join("，");
+  return `总计 ${incidents.length} 条，按优先级选取 ${selectedCount} 条。类型分布（全量） ${types || "无"}`;
+}
+
 export function buildEvolutionPrompt(ctx: PromptContext): string {
-  const truncatedIncidents = ctx.incidents.slice(0, 30);
+  const prioritizedIncidents = selectPrioritizedIncidents(ctx.incidents);
   const modeGuidance =
     ctx.mode === "weekly"
       ? "本次为【每周全局整合重构】：重点吸收近 7 天评分卡与候选池，执行原则合并去重、精简超预算条目、将过细操作下沉到 SKILL.md，禁止无脑追加。"
@@ -228,9 +280,10 @@ ${JSON.stringify(ctx.scorecard, null, 2)}
 ${JSON.stringify(ctx.candidates, null, 2)}
 \`\`\`
 
-## 本期脱敏摩擦/事故证据 (${truncatedIncidents.length} 条)
+## 本期脱敏摩擦/事故证据 (${prioritizedIncidents.length} 条)
+${formatIncidentSelectionSummary(ctx.incidents, prioritizedIncidents.length)}
 \`\`\`json
-${JSON.stringify(truncatedIncidents, null, 2)}
+${JSON.stringify(prioritizedIncidents, null, 2)}
 \`\`\`
 
 ## 输出要求

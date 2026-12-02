@@ -108,12 +108,28 @@ export function stitchTaskArcs(
 ): NormalizedArc[] {
   if (sessions.length === 0) return [];
 
-  const sorted = [...sessions].sort(
-    (a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt)
-  );
+  const bounds = sessions.map((session) => {
+    const start = Date.parse(session.startedAt);
+    const end = Date.parse(session.endedAt);
+    return {
+      session, start, end,
+      first: Number.isFinite(start) ? start : Number.isFinite(end) ? end : Infinity,
+      last: Number.isFinite(end) ? end : Number.isFinite(start) ? start : -Infinity,
+    };
+  }).sort((a, b) => a.first - b.first);
+  const sorted = bounds.map(({ session }) => session);
   const n = sorted.length;
   const parent = Array.from({ length: n }, (_, i) => i);
+  const compStart = bounds.map(({ first }) => first);
+  const compEnd = bounds.map(({ last }) => last);
+  const compSize = Array<number>(n).fill(1);
   const pairReasons = new Map<number, Set<LinkReason>>();
+
+  const maxGapMs = Math.max(1, maxGapMinutes) * 60 * 1000;
+  const MAX_WORKSPACE_GAP_MS = Math.max(maxGapMs, 2 * 60 * 60 * 1000);
+  const MAX_ARC_SPAN_MS = 6 * 60 * 60 * 1000;
+  const MAX_HANDOFF_SPAN_MS = 12 * 60 * 60 * 1000;
+  const MAX_ARC_SESSIONS = 12;
 
   const find = (x: number): number => {
     while (parent[x] !== x) {
@@ -123,33 +139,41 @@ export function stitchTaskArcs(
     return x;
   };
 
-  const union = (a: number, b: number, reason: LinkReason) => {
+  const tryUnion = (a: number, b: number, reason: LinkReason, maxSpanMs: number): boolean => {
     const ra = find(a);
     const rb = find(b);
     const root = Math.min(ra, rb);
     const other = Math.max(ra, rb);
     if (root !== other) {
+      const start = Math.min(compStart[root]!, compStart[other]!);
+      const end = Math.max(compEnd[root]!, compEnd[other]!);
+      const size = compSize[root]! + compSize[other]!;
+      if (size > MAX_ARC_SESSIONS ||
+          (Number.isFinite(start) && Number.isFinite(end) && end - start > maxSpanMs)) return false;
+
       parent[other] = root;
+      compStart[root] = start;
+      compEnd[root] = end;
+      compSize[root] = size;
       const merged = new Set<LinkReason>([
         ...(pairReasons.get(root) ?? []),
         ...(pairReasons.get(other) ?? []),
         reason,
       ]);
       pairReasons.set(root, merged);
+      pairReasons.delete(other);
     } else {
       const existing = pairReasons.get(root) ?? new Set<LinkReason>();
       existing.add(reason);
       pairReasons.set(root, existing);
     }
+    return true;
   };
 
   const bySessionId = new Map<string, number>();
   sorted.forEach((s, idx) => bySessionId.set(s.sessionId, idx));
 
-  const maxGapMs = Math.max(1, maxGapMinutes) * 60 * 1000;
-
-  // Tier 1a: shared paseoWorkspaceId — an explicit workspace anchor links
-  // sessions regardless of the time gap (no artificial 2x maxGap cutoff).
+  // Tier 1a: nearby consecutive sessions sharing an explicit workspace anchor.
   const byWorkspace = new Map<string, number[]>();
   sorted.forEach((s, idx) => {
     if (s.paseoWorkspaceId) {
@@ -160,7 +184,11 @@ export function stitchTaskArcs(
   });
   for (const idxs of byWorkspace.values()) {
     for (let i = 1; i < idxs.length; i++) {
-      union(idxs[i - 1]!, idxs[i]!, "paseo-workspace");
+      const prev = idxs[i - 1]!;
+      const curr = idxs[i]!;
+      if (bounds[curr]!.start - bounds[prev]!.end <= MAX_WORKSPACE_GAP_MS) {
+        tryUnion(prev, curr, "paseo-workspace", MAX_ARC_SPAN_MS);
+      }
     }
   }
 
@@ -171,7 +199,12 @@ export function stitchTaskArcs(
     for (const refId of s.referencedSessionIds) {
       const targetIdx = bySessionId.get(refId);
       if (targetIdx !== undefined && targetIdx !== idx) {
-        union(idx, targetIdx, "handoff-ref");
+        const earlier = bounds[Math.min(idx, targetIdx)]!;
+        const later = bounds[Math.max(idx, targetIdx)]!;
+        const gap = Math.max(0, later.first - earlier.last);
+        if (gap <= MAX_HANDOFF_SPAN_MS) {
+          tryUnion(idx, targetIdx, "handoff-ref", MAX_HANDOFF_SPAN_MS);
+        }
       }
     }
   });
@@ -185,13 +218,13 @@ export function stitchTaskArcs(
     const a = sorted[i]!;
     const cwdA = normalizedCwds[i];
     if (!cwdA) continue;
-    const endA = Date.parse(a.endedAt);
+    const endA = bounds[i]!.end;
 
     for (let j = i + 1; j < n; j++) {
       const b = sorted[j]!;
-      const startB = Date.parse(b.startedAt);
+      const startB = bounds[j]!.start;
       const gapMs = startB - endA;
-      if (gapMs > maxGapMs) continue;
+      if (!(gapMs <= maxGapMs)) continue;
       if (gapMs < -5 * 60 * 1000) continue; // Ignore unrelated deeply concurrent sessions
 
       if (cwdA !== normalizedCwds[j]) continue;
@@ -199,7 +232,7 @@ export function stitchTaskArcs(
       const hasFileOverlap = setsOverlap(a.touchedFiles, b.touchedFiles);
       const hasTopicOverlap = topicOverlap(keywords[i]!, keywords[j]!);
       if (hasFileOverlap || hasTopicOverlap) {
-        union(i, j, "heuristic-cwd-time");
+        tryUnion(i, j, "heuristic-cwd-time", MAX_ARC_SPAN_MS);
       }
     }
   }

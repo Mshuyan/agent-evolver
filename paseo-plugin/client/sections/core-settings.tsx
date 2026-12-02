@@ -148,11 +148,14 @@ function ConfigForm({ config, host, providerCatalog }: { config: EvolverConfig; 
   });
   const [defaultScope, setDefaultScope] = useState(config.projects.defaultScope);
   const initialPatterns = config.redaction.denylistPatterns.length ? JSON.stringify(config.redaction.denylistPatterns) : "";
+  const initialGlobalPatterns = config.redaction.globalDenylistPatterns.length ? JSON.stringify(config.redaction.globalDenylistPatterns) : "";
   const [denylist, setDenylist] = useState(initialPatterns);
+  const [globalDenylist, setGlobalDenylist] = useState(initialGlobalPatterns);
   const save = useAction(useRpc(evolverConfigSaveRpc), { host, success: "核心配置已保存" });
   const busy = save.isPending;
   const timeout = Number(primary.timeoutSeconds.trim());
   const denylistPatterns = parsePatterns(denylist);
+  const globalDenylistPatterns = parsePatterns(globalDenylist);
   const validRunners = [primary, fallback, reviewer].every((value) => !value || value.model.trim());
   const validTimeout = Number.isFinite(timeout) && timeout > 0;
   return <>
@@ -194,15 +197,20 @@ function ConfigForm({ config, host, providerCatalog }: { config: EvolverConfig; 
     </SettingsSection>
     <SettingsSection title="本机私有脱敏规则">
       <SettingsCard>
-        <SettingsInput label="拒绝保留的模式" hint="仅保存在所选守护进程的本机核心配置，不会同步到方法论包或订阅仓库。用逗号分隔。正则含逗号时请使用 JSON 字符串数组。"
+        <SettingsInput label="通用私有脱敏规则（全局 + 项目）"
+          hint="保护全局和项目方法论包中的姓名、主机名和凭据。规则仅保存在所选守护进程的本机配置，不会同步。用逗号分隔，正则含逗号时请使用 JSON 字符串数组。"
           initialValue={initialPatterns} onChangeText={setDenylist} disabled={busy}
           error={denylistPatterns ? null : "请输入有效的 JSON 字符串数组。"} />
+        <SettingsInput label="仅全局业务脱敏规则（不拦截项目专属词）"
+          hint="阻止业务或仓库词汇进入全局 CORE.md 和全局事件记录，这组规则不会拦截项目方法论包或项目事件记录中的专属词。规则仅保存在本机。用逗号分隔，正则含逗号时请使用 JSON 字符串数组。"
+          initialValue={initialGlobalPatterns} onChangeText={setGlobalDenylist} disabled={busy}
+          error={globalDenylistPatterns ? null : "请输入有效的 JSON 字符串数组。"} />
         <SettingsAction label="将更改写入本机核心配置" actionLabel={busy ? "保存中…" : "保存核心配置"}
-          disabled={busy || !validRunners || !validTimeout || !denylistPatterns}
-          onPress={() => { if (denylistPatterns) save.mutate({ patch: {
+          disabled={busy || !validRunners || !validTimeout || !denylistPatterns || !globalDenylistPatterns}
+          onPress={() => { if (denylistPatterns && globalDenylistPatterns) save.mutate({ patch: {
             runner: { primary: runnerPatch(primary), fallback: runnerPatch(fallback), reviewer: runnerPatch(reviewer) },
             sources: { enabled: sources }, targets: { enabled: targets, ...targetOptions }, publish,
-            projects: { defaultScope }, redaction: { denylistPatterns },
+            projects: { defaultScope }, redaction: { denylistPatterns, globalDenylistPatterns },
           } }); }} />
         {save.data?.error && <Result label="保存未完成" error={save.data.error} />}
       </SettingsCard>

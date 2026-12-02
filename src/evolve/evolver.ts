@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { collectSessionsAndIncidents, isPathWithinProject, type CollectSummary } from "../collect/collector.js";
 import { findRegisteredProject } from "../commands/project.js";
+import { getGlobalDenylistPatterns } from "../config.js";
 import { countChineseChars, lintPack } from "../pack/lint.js";
 import {
   applyCoreAndManifestChanges,
@@ -225,7 +226,7 @@ async function runEvolveInner(
       reason: scorecard.rollbackDecision.reason,
       autoGitCommitTag: config.publish.autoGitCommitTag,
       autoGitPush: config.publish.autoGitPush,
-      extraDenylist: config.redaction.denylistPatterns,
+      extraDenylist: getGlobalDenylistPatterns(config),
       branch: config.pack.branch,
     });
     let syncNote = "";
@@ -401,7 +402,7 @@ async function runEvolveInner(
   try {
     let stagingPack = path.join(stagingRoot, "pack-initial");
     const nextVersion = stageGlobalProposal(packDir, stagingPack, dateStr, proposal);
-    const lintOpts = { extraDenylist: config.redaction.denylistPatterns };
+    const lintOpts = { extraDenylist: getGlobalDenylistPatterns(config) };
     let lint = lintPack(stagingPack, lintOpts);
     let lintRepairNote = "";
     if (!lint.ok) {
@@ -571,7 +572,7 @@ async function runEvolveInner(
     const pub = publishPackChanges(packDir, {
       autoGitCommitTag: config.publish.autoGitCommitTag,
       autoGitPush: config.publish.autoGitPush,
-      extraDenylist: config.redaction.denylistPatterns,
+      extraDenylist: getGlobalDenylistPatterns(config),
       commitMessage: `chore(pack): evolve ${pubLabel(opts.mode)} v${nextVersion}`,
       branch: config.pack.branch,
     });
@@ -589,7 +590,7 @@ async function runEvolveInner(
           reason: "Post-publish sync failed; automatically rolled back to previous stable release",
           autoGitCommitTag: config.publish.autoGitCommitTag,
           autoGitPush: config.publish.autoGitPush,
-          extraDenylist: config.redaction.denylistPatterns,
+          extraDenylist: getGlobalDenylistPatterns(config),
           branch: config.pack.branch,
         });
       } catch (rbErr) {
@@ -697,7 +698,7 @@ export async function applyGlobalReview(
     assertSeparateGlobalPack(config, packDir);
     const before = readManifest(packDir).packVersion;
     const startedAt = new Date();
-    const lintOpts = { extraDenylist: config.redaction.denylistPatterns };
+    const lintOpts = { extraDenylist: getGlobalDenylistPatterns(config) };
     const checkLint = (candidate: string) => {
       const lint = lintPack(candidate, lintOpts);
       if (!lint.ok) throw new Error("Global review failed lint: " +

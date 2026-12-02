@@ -54,7 +54,8 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
         error={status.error ? message(status.error) : undefined}
         refresh={() => { void status.refetch(); }} openPlugin={() => setTab("plugin")} />
     </View>
-    {tab === "projects" && <Projects host={host.id} theme={theme} cliReady={cliReady} workspaces={config.data?.workspaces ?? []} />}
+    {tab === "projects" && <Projects host={host.id} theme={theme} cliReady={cliReady}
+      defaultScope={status.data?.defaultScope} workspaces={config.data?.workspaces ?? []} />}
     {tab === "schedule" && <ScheduleLogs host={host.id} theme={theme} cliReady={cliReady} />}
     {tab === "config" && <CoreSettings host={host.id} data={config.data?.config ?? null}
       providerCatalog={config.data?.providerCatalog}

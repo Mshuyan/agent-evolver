@@ -18,6 +18,7 @@ import { recordMistake } from "./commands/record-mistake.js";
 import {
   applyConfigPatch,
   createDefaultConfig,
+  getGlobalDenylistPatterns,
   loadConfig,
   parseRunnerSpec,
   saveConfig,
@@ -54,7 +55,7 @@ function parseFlagValue(raw: string): string | boolean {
 function parseArgs(argv: string[]): ParsedFlags {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
-  const projectBooleans = new Set(["claude-rules", "skills", "keep-config", "remove-private"]);
+  const projectBooleans = new Set(["claude-rules", "skills", "keep-config", "remove-private", "keep-default-scope"]);
   const textOptions = new Set(["backend", "command", "limit", "patch", "review", "status", "trigger"]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -134,7 +135,7 @@ Commands:
          [--runner adapter/model] [--dry-run] [--force] [--date <YYYY-MM-DD>]
          [--scope global|project|all] [--project <dir>]
   project enable [dir] [--name <name>] [--publish-mode review|auto]
-                 [--claude-rules] [--skills=false|--no-skills]
+                 [--claude-rules] [--skills=false|--no-skills] [--keep-default-scope]
   project disable [dir]              Disable collection and evolution for a registered project
   project list                       List registered projects and private pack status
   project status [dir]               Inspect the charter, snapshots, reviews, and scorecard
@@ -592,6 +593,7 @@ async function main(): Promise<void> {
               publishMode: oneOfFlag(flags, "publish-mode", ["review", "auto"]),
               syncClaudeProjectRules: typeof flags["claude-rules"] === "boolean" ? flags["claude-rules"] : undefined,
               syncSkills: typeof flags.skills === "boolean" ? flags.skills : undefined,
+              keepDefaultScope: flags["keep-default-scope"] === true,
             });
             return enabled;
           }
@@ -680,7 +682,7 @@ async function main(): Promise<void> {
         ? path.resolve(positional[1])
         : expandTilde(config.pack.localRepo, paths.homeDir);
       const res = lintPack(targetDir, {
-        extraDenylist: config.redaction.denylistPatterns,
+        extraDenylist: getGlobalDenylistPatterns(config),
       });
       process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       if (!res.ok) process.exitCode = 1;
@@ -696,7 +698,7 @@ async function main(): Promise<void> {
           reason,
           autoGitCommitTag: config.publish.autoGitCommitTag,
           autoGitPush: config.publish.autoGitPush,
-          extraDenylist: config.redaction.denylistPatterns,
+          extraDenylist: getGlobalDenylistPatterns(config),
         });
         const synced = syncNow(config, paths, { noPull: true, cliEntryPath });
         log.status = synced.warnings?.length ? "warn" : "ok";

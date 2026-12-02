@@ -13,6 +13,7 @@ import { commandExists, execCliSync, findExecutable, unwrapWindowsCmdShim } from
 import { appendRunLog, readRunLogs, resolveRunTrigger } from "../dist/utils/run-log.js";
 
 const CLI = path.resolve(import.meta.dirname, "../dist/cli.js");
+const PKG_VERSION = (JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "../package.json"), "utf8")) as { version: string }).version;
 
 function fixture(t: TestContext) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-v040-"));
@@ -272,7 +273,7 @@ function checkRuntime(paths: ReturnType<typeof resolvePaths>) {
   const metadata = JSON.parse(fs.readFileSync(paths.runtimeFile, "utf8")) as RuntimeMetadata;
   assert.deepEqual({ ...metadata, updatedAt: null }, {
     schemaVersion: 1, cliEntryPath: CLI, nodeExecPath: process.execPath,
-    platform: process.platform, packageVersion: "0.5.0", updatedAt: null,
+    platform: process.platform, packageVersion: PKG_VERSION, updatedAt: null,
   });
   assert.ok(Number.isFinite(Date.parse(metadata.updatedAt)));
 }
@@ -280,7 +281,7 @@ function checkRuntime(paths: ReturnType<typeof resolvePaths>) {
 test("CLI keeps inspection and dry runs read-only, records runtime discovery on init/sync, and logs failures", (t) => {
   const { paths } = fixture(t);
   const run = (args: string[], env?: NodeJS.ProcessEnv) => runCli(paths, args, env);
-  assert.equal(run(["--version"]).stdout, "0.5.0\n");
+  assert.equal(run(["--version"]).stdout, `${PKG_VERSION}\n`);
   assert.deepEqual(json(run(["logs"])), { ok: true, logFile: paths.runsLogFile, total: 0, entries: [] });
   assert.equal(json<{ dryRun: boolean }>(run(["collect", "--dry-run"])).dryRun, true);
   assert.equal(json<{ scope: string }>(run(["evolve", "--scope", "project", "--dry-run"])).scope, "project");

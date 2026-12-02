@@ -5,6 +5,7 @@ import { attributeVersion, loadDeployments } from "../collect/attribution.js";
 import { redactProjectText } from "../collect/collector.js";
 import { inferMistakeClass } from "../collect/detectors.js";
 import { redactText } from "../collect/redactor.js";
+import { getGlobalDenylistPatterns } from "../config.js";
 import { updateCandidatesFromRun } from "../evolve/candidates.js";
 import { readProjectManifest } from "../pack/project-pack.js";
 import { resolveProjectPrivatePaths, resolveProjectRepoPaths, type EvolverPaths } from "../paths.js";
@@ -59,7 +60,9 @@ export function recordMistake(opts: RecordMistakeOptions): RedactedIncident {
 
   const redactOpts = {
     homeDir: opts.paths.homeDir,
-    denylistPatterns: opts.config.redaction.denylistPatterns,
+    denylistPatterns: scope === "global"
+      ? getGlobalDenylistPatterns(opts.config)
+      : opts.config.redaction.denylistPatterns,
   };
 
   const redact = (text: string) => project

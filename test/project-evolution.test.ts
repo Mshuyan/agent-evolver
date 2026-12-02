@@ -477,7 +477,7 @@ test("record-mistake and doctor use project-private data, and the CLI validates 
     assert.equal(invalid.status, 1);
     assert.match(invalid.stderr, /Invalid --scope/);
     assert.equal(runCli(["record-mistake", "--summary", "invalid", "--scope", "all"]).status, 1);
-    const legacy = runCli(["evolve", "--dry-run"]);
+    const legacy = runCli(["evolve", "--scope", "global", "--dry-run"]);
     assert.equal(legacy.status, 0, legacy.stderr);
     assert.equal(JSON.parse(legacy.stdout).action, "no_incidents");
     assert.ok(!("projects" in JSON.parse(legacy.stdout)));

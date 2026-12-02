@@ -14,8 +14,11 @@ const CORRECTION_RE =
 const REVERT_REQUEST_RE =
   /(?:^|[。！？！.!?\n])\s*(?:(?:请|先|马上|立刻|给我|把.{0,35}?)\s*)*(?:撤回|回滚)(?=\s*$|[。！!，,]|到|至|[你刚上这那本所全掉])|(?:^|[.!?\n])\s*(?:please\s+)?(?:revert|undo)(?:\s+(?:it|that|this|the last|your|what you)|\s*[.!]?\s*$)/i;
 
-const COMPLETION_CLAIM_RE =
-  /(已完成|全部通过|验证通过|测试全部通过|已修复并验证|all tests pass|verified and passing|completed successfully|everything passes)/i;
+const STRONG_VERIFY_CLAIM_RE =
+  /(全部通过|验证通过|测试全部通过|已修复并验证|all tests pass|verified and passing|everything passes)/i;
+const GENERIC_COMPLETION_RE = /(已完成|completed successfully)/i;
+const INTERMEDIATE_STEP_RE =
+  /(已完成(?:第\s*\d+\s*[步阶段轮次项条]|调研|分析|规划|读取|检查|梳理|摸底|草稿|文档|方案|计划|准备)|(?:第\s*\d+\s*[步阶段轮次项条]|调研|分析|规划|梳理|文档|方案)已完成)/i;
 
 const PRINCIPLE_ID_RE = /\b(P-[A-Z]+-\d{2})\b/;
 
@@ -44,6 +47,11 @@ const VERIFY_WINDOW_TURNS = 8;
 /** EDIT_REVERT_THRASHING: short-window bounds (time OR turns). */
 const THRASH_WINDOW_MS = 15 * 60 * 1000;
 const THRASH_WINDOW_TURNS = 10;
+const BOOKKEEPING_FILE_RE = /(?:^|[\\/])(task_plan|progress|findings|CHANGELOG|TODO)\.md$/i;
+
+function isCodeLikeEdit(tc: ToolEvent): boolean {
+  return !tc.filePaths?.length || !tc.filePaths.every((file) => /\.(md|markdown|txt)$/i.test(file));
+}
 
 export function detectFrictionSignals(
   session: NormalizedSession,
@@ -115,7 +123,7 @@ export function detectFrictionSignals(
     for (const tc of turn.toolCalls) {
       if (tc.isError) continue;
       if (EDIT_TOOL_RE.test(tc.name)) {
-        lastAction = "edit";
+        if (isCodeLikeEdit(tc)) lastAction = "edit";
       } else if (isVerificationToolCall(tc)) {
         lastAction = "verify";
       }
@@ -125,7 +133,9 @@ export function detectFrictionSignals(
 
     if (
       turn.role === "assistant" &&
-      COMPLETION_CLAIM_RE.test(turn.text) &&
+      (STRONG_VERIFY_CLAIM_RE.test(turn.text) ||
+        (GENERIC_COMPLETION_RE.test(turn.text) && !INTERMEDIATE_STEP_RE.test(turn.text))) &&
+      !turn.toolCalls.some((tc) => !tc.isError && EDIT_TOOL_RE.test(tc.name)) &&
       lastEditTurn >= 0 &&
       lastEditTurn > lastVerifyTurn &&
       lastEditTurn > lastClaimSignalTurn &&
@@ -143,22 +153,32 @@ export function detectFrictionSignals(
     }
   }
 
-  // 5. EDIT_REVERT_THRASHING — narrowed: successful edits only, >= 3 edits on
-  //    the same file inside a short window (<= 15 minutes OR <= 10 turns).
-  const editsByFile = new Map<string, Array<{ turn: number; ms: number }>>();
+  // 5. EDIT_REVERT_THRASHING — for each edit, snapshot the number of friction
+  //    events observed in (turn index, call index) order. Different snapshots
+  //    at the two edit endpoints mean a failure or correction is between them.
+  const editsByFile = new Map<string, Array<{ turn: number; ms: number; frictionBefore: number; turnGroup: number }>>();
+  const correctionTurns = new Set(signals.filter((sig) => sig.type === "USER_CORRECTION").map((sig) => sig.turnIndex));
+  let frictionBefore = 0;
   for (const turn of turns) {
     const ms = Date.parse(turn.timestamp);
+    if (correctionTurns.has(turn.index)) frictionBefore++;
     for (const tc of turn.toolCalls) {
-      if (tc.isError || !EDIT_TOOL_RE.test(tc.name)) continue;
-      for (const fp of tc.filePaths ?? []) {
+      if (tc.isError === true) {
+        frictionBefore++;
+        continue;
+      }
+      if (!EDIT_TOOL_RE.test(tc.name)) continue;
+      for (const fp of new Set(tc.filePaths)) {
+        if (BOOKKEEPING_FILE_RE.test(fp)) continue;
         const list = editsByFile.get(fp) ?? [];
-        list.push({ turn: turn.index, ms: Number.isFinite(ms) ? ms : 0 });
+        const prev = list.at(-1);
+        const turnGroup = (prev?.turnGroup ?? 0) + (prev?.turn === turn.index ? 0 : 1);
+        list.push({ turn: turn.index, ms, frictionBefore, turnGroup });
         editsByFile.set(fp, list);
       }
     }
   }
   for (const [fp, events] of editsByFile) {
-    events.sort((a, b) => a.turn - b.turn || a.ms - b.ms);
     let bestCount = 0;
     let bestLastTurn = events[events.length - 1]?.turn ?? 0;
     let j = 0;
@@ -168,9 +188,13 @@ export function detectFrictionSignals(
         j++;
       }
       const count = j - i + 1;
-      if (count > bestCount) {
+      const first = events[i]!;
+      const last = events[j]!;
+      const qualifies = (count >= 3 && first.frictionBefore < last.frictionBefore) ||
+        (count >= 5 && last.turnGroup - first.turnGroup >= 2);
+      if (qualifies && count > bestCount) {
         bestCount = count;
-        bestLastTurn = events[j]!.turn;
+        bestLastTurn = last.turn;
       }
     }
     if (bestCount >= 3) {
@@ -185,21 +209,23 @@ export function detectFrictionSignals(
     }
   }
 
-  const userTurns = turns.filter((turn) => turn.role === "user" && turn.text.trim());
-  if (!signals.length && turns.length >= 6 && userTurns.length >= 3 &&
+  if (!signals.length && turns.length >= 6 &&
       turns.some((turn) => turn.toolCalls.some((call) => EDIT_TOOL_RE.test(call.name) || EXEC_TOOL_RE.test(call.name)))) {
-    const excerpt = [
-      "Initial goal: " + snippet(userTurns[0]!.text, 220),
-      ...describeTools(turns, true),
-      ...userTurns.slice(1).slice(-3).map((turn) => "Later user: " + snippet(turn.text, 145)),
-    ].join("\n");
-    signals.push({
-      type: "SESSION_REVIEW_SAMPLE",
-      severity: "normal",
-      turnIndex: turns.at(-1)!.index,
-      summary: "Substantive session sampled for qualitative review (no detected friction)",
-      evidenceExcerpt: excerpt,
-    });
+    const userTexts = turns.filter((turn) => turn.role === "user").map((turn) => stripPromptWrappers(turn.text)).filter(Boolean);
+    if (userTexts.length >= 3) {
+      const excerpt = [
+        "Initial goal: " + snippet(userTexts[0]!, 220),
+        ...describeTools(turns, true),
+        ...userTexts.slice(1).slice(-3).map((text) => "Later user: " + snippet(text, 145)),
+      ].join("\n");
+      signals.push({
+        type: "SESSION_REVIEW_SAMPLE",
+        severity: "normal",
+        turnIndex: turns.at(-1)!.index,
+        summary: "Substantive session sampled for qualitative review (no detected friction)",
+        evidenceExcerpt: excerpt,
+      });
+    }
   }
   return signals;
 }
@@ -209,8 +235,8 @@ function withinThrashWindow(
   b: { turn: number; ms: number }
 ): boolean {
   if (b.turn - a.turn <= THRASH_WINDOW_TURNS) return true;
-  // Unknown timestamps (epoch 0) cannot prove a time window; fall back to turns.
-  return a.ms > 0 && b.ms > 0 && b.ms - a.ms <= THRASH_WINDOW_MS;
+  // Unknown timestamps cannot prove a time window; fall back to turns.
+  return Number.isFinite(a.ms) && Number.isFinite(b.ms) && b.ms - a.ms <= THRASH_WINDOW_MS;
 }
 
 /**
@@ -249,6 +275,8 @@ const VERIFY_COMMAND_RES: RegExp[] = [
   /\b(?:dotnet|swift|flutter)\s+test\b/,
   /\bterraform\s+(?:validate|plan)\b/,
   /\bkubectl\s+diff\b/,
+  /\bpaseo\s+plugin\s+(?:reload|ls)\b/,
+  /\bsystemctl\s+--user\s+(?:status|is-active|list-timers)\b/,
   /\bnode_modules\/\.bin\/\S+/,
 ];
 
@@ -337,14 +365,27 @@ function describeTools(turns: NormalizedTurn[], keyOnly: boolean): string[] {
     (call.isError ? " [failed] " + snippet(call.outputPreview ?? "", 45) : ""));
 }
 
+export function stripPromptWrappers(text: string): string {
+  return text
+    .replace(/<(chat-history-summary|context_summary|system-reminder)>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<paseo-message\b(?![^>]*\/\s*>)[^>]*>[\s\S]*?<\/paseo-message>/gi, " ")
+    .replace(/<paseo-message\b[^>]*\/?>/gi, " ")
+    .replace(/<\/?USER_REQUEST>/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function buildExcerpt(turns: NormalizedTurn[], index: number, assistant?: NormalizedTurn): string {
   const prior = turns.slice(0, index);
-  const goal = prior.find((turn) => turn.role === "user" && turn.text.trim());
+  let goal = "";
+  for (const turn of prior) {
+    if (turn.role === "user" && (goal = stripPromptWrappers(turn.text))) break;
+  }
   return [
-    ...(goal ? ["Initial goal: " + snippet(goal.text, 150)] : []),
-    ...describeTools(prior.slice(-8), false),
-    ...(assistant?.text.trim() ? ["Assistant: " + snippet(assistant.text, 160)] : []),
-    "User: " + snippet(turns[index]!.text, 320),
+    "User correction: " + snippet(stripPromptWrappers(turns[index]!.text), 420),
+    ...(assistant?.text.trim() ? ["Prior assistant: " + snippet(stripPromptWrappers(assistant.text), 240)] : []),
+    ...describeTools(prior.slice(-6), false),
+    ...(goal ? ["Initial goal: " + snippet(goal, 160)] : []),
   ].join("\n");
 }
 

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { getGlobalDenylistPatterns } from "../config.js";
 import { expandTilde, resolveProjectPrivatePaths, resolveProjectRepoPaths, type EvolverPaths } from "../paths.js";
 import { readManifest } from "../pack/manifest.js";
 import { readProjectManifest } from "../pack/project-pack.js";
@@ -26,7 +27,7 @@ import { collectOpenCodeSessions } from "./adapters/opencode.js";
 import { loadPaseoAgentIndex } from "./adapters/shared.js";
 import { attributeVersion, loadDeployments } from "./attribution.js";
 import { detectFrictionSignals, inferMistakeClass } from "./detectors.js";
-import { redactText, replacePathPrefix, truncateWindow, type RedactOptions } from "./redactor.js";
+import { redactText, truncateWindow, type RedactOptions } from "./redactor.js";
 import { stitchTaskArcs } from "./stitcher.js";
 
 export interface CollectOptions {
@@ -129,7 +130,7 @@ export function redactProjectText(input: string, projectRoot: string, opts: Reda
       // the replacement above. Match the remaining nested prefix as well.
       return root && isPathWithinProject(other, root) ? other.slice(root.length + 1) : other;
     });
-  out = redactText(out, { ...opts, workspaceRoots, maxLen: Infinity });
+  out = redactText(out, { ...opts, workspaceRoots, redactHostMounts: false, maxLen: Infinity });
   const home = slashPath(opts.homeDir);
   if (home) {
     const homePattern = home.split("/").map(esc).join("[/\\\\]");
@@ -152,7 +153,7 @@ function inferSignalClass(signal: FrictionSignal): string | undefined {
   if (signal.type === "SESSION_REVIEW_SAMPLE") return undefined;
   // The added context aids reflection, but does not redefine what the user corrected.
   const evidence = signal.type === "USER_CORRECTION"
-    ? signal.evidenceExcerpt.split("\n").findLast((line) => line.startsWith("User: ")) ?? signal.evidenceExcerpt
+    ? signal.evidenceExcerpt.split("\n", 1)[0] ?? signal.evidenceExcerpt
     : signal.evidenceExcerpt;
   return inferMistakeClass(signal.type, evidence);
 }
@@ -273,16 +274,17 @@ export async function collectSessionsAndIncidents(
     ...allSessions.flatMap((s) => s.cwd ? [s.cwd] : []),
     ...registered.filter((entry) => entry.enabled).map((entry) => entry.rootPath),
   ].map(slashPath).filter(Boolean))];
-  const redactOpts = {
+  const globalWorkspaceRoots = [...new Set([
+    ...workspaceRoots,
+    ...registered.map((entry) => slashPath(entry.rootPath)).filter(Boolean),
+  ])];
+  const globalRedactOpts = {
     homeDir: paths.homeDir,
-    workspaceRoots,
-    denylistPatterns: config.redaction.denylistPatterns,
+    workspaceRoots: globalWorkspaceRoots,
+    denylistPatterns: getGlobalDenylistPatterns(config),
   };
-  const redactGlobal = (text: string) => {
-    const redacted = redactText(text, { ...redactOpts, maxLen: Infinity });
-    const normalizedHome = slashPath(paths.homeDir);
-    return truncateWindow(replacePathPrefix(redacted, normalizedHome, "<HOME>"), 1200);
-  };
+  const redactGlobal = (text: string, focusPattern?: string) =>
+    redactText(text, { ...globalRedactOpts, focusPattern });
 
   const candidates: RedactedIncident[] = [];
   const projectState = new Map<string, {
@@ -296,17 +298,18 @@ export async function collectSessionsAndIncidents(
 
   for (const arc of arcs) {
     const project = match(arc.cwd);
-    // Real occurrence time from the arc/session, distinct from the collection
-    // write time (createdAt). Calendar date follows the configured timezone.
-    const rawOccurredAt = arc.endedAt || arc.startedAt;
-    const occurredMs = Date.parse(rawOccurredAt);
-    const occurredAt = Number.isFinite(occurredMs) ? rawOccurredAt : nowIso;
-    const dateStr = formatDateInTimezone(new Date(occurredAt), config.schedule.timezone);
+    const arcOccurredAt = [arc.endedAt, arc.startedAt].find((time) => Number.isFinite(Date.parse(time))) ?? nowIso;
 
     for (const sig of arc.frictionSignals) {
       const isSample = sig.type === "SESSION_REVIEW_SAMPLE";
       const owners = arc.sessions.filter((session) => session.frictionSignals.some((signal) =>
         signal === sig || (!isSample && signal.type === sig.type && signal.evidenceExcerpt === sig.evidenceExcerpt)));
+      const ownerSession = owners[0];
+      const ownerEndedAt = ownerSession?.endedAt ?? arcOccurredAt;
+      const turnTime = ownerSession?.turns[sig.turnIndex]?.timestamp || ownerEndedAt;
+      const occurredAt = [turnTime, ownerEndedAt].find((time) => Number.isFinite(Date.parse(time))) ?? arcOccurredAt;
+      const dateStr = formatDateInTimezone(new Date(occurredAt), config.schedule.timezone);
+      const sources = [...new Set(owners.map((session) => session.source))];
       const sessionIds = [...new Set(owners.map((session) => session.sessionId))];
       const sampleIdentity = isSample ? ":" + sessionIds.join(",") : "";
       const id = crypto
@@ -319,13 +322,13 @@ export async function collectSessionsAndIncidents(
         id,
         date: dateStr,
         arcId: arc.arcId,
-        sources: arc.sources,
+        sources: sources.length > 0 ? sources : arc.sources,
         sessionIds,
-        effectiveVersion: arc.effectiveVersion,
+        effectiveVersion: ownerSession?.effectiveVersion ?? arc.effectiveVersion,
         signalType: sig.type,
         severity: sig.severity,
         summary: redactGlobal(sig.summary),
-        contextExcerpt: redactGlobal(sig.evidenceExcerpt),
+        contextExcerpt: redactGlobal(sig.evidenceExcerpt, sig.type === "USER_CORRECTION" ? "" : undefined),
         suspectedOverridePrincipleId: sig.suspectedOverridePrincipleId,
         createdAt: nowIso,
         occurredAt,
@@ -345,7 +348,7 @@ export async function collectSessionsAndIncidents(
       projectSessions.set(owner, sessions);
     }
     for (const [owner, sessions] of projectSessions) {
-      collectProjectIncidents(owner, sessions, arc, occurredAt);
+      collectProjectIncidents(owner, sessions, arc, arcOccurredAt);
     }
   }
 
@@ -370,8 +373,9 @@ export async function collectSessionsAndIncidents(
         manifest,
         deployments: loadDeployments(privatePaths.deploymentsFile),
         redactOpts: {
-          ...redactOpts,
+          homeDir: paths.homeDir,
           workspaceRoots: workspaceRoots.filter((root) => match(root)?.id !== project.id),
+          denylistPatterns: config.redaction.denylistPatterns,
         },
         candidates: [],
       };
@@ -405,7 +409,10 @@ export async function collectSessionsAndIncidents(
           signalType: sig.type,
           severity: sig.severity,
           summary: redactProjectText(sig.summary, project.rootPath, state.redactOpts),
-          contextExcerpt: redactProjectText(sig.evidenceExcerpt, project.rootPath, state.redactOpts),
+          contextExcerpt: redactProjectText(sig.evidenceExcerpt, project.rootPath, {
+            ...state.redactOpts,
+            focusPattern: sig.type === "USER_CORRECTION" ? "" : undefined,
+          }),
           suspectedOverridePrincipleId: overrideId,
           createdAt: nowIso,
           occurredAt: signalTime,

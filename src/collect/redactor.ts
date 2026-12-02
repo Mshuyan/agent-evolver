@@ -2,6 +2,8 @@ export interface RedactOptions {
   homeDir: string;
   workspaceRoots?: string[];
   denylistPatterns?: string[];
+  /** Project redaction supplies its own fallback for unknown home/host paths. */
+  redactHostMounts?: boolean;
   maxLen?: number;
   /**
    * Optional focus for window truncation: a RegExp or a literal keyword.
@@ -43,6 +45,12 @@ const DEFAULT_FOCUS_RE =
 
 /** Characters that may legitimately terminate a filesystem path prefix. */
 const PATH_BOUNDARY_RE = /[/\\\s"')\],;:]/;
+
+const HOST_MOUNT_PATH_RES = [
+  /\/mnt\/host-[a-z](?:\/[^\s"'\x60<>()[\]{},;]+)+/g,
+  /\/mnt\/[a-z]\/Users\/[^\s"'\x60<>()[\]{},;]+/g,
+  /[A-Za-z]:[\\/]Users[\\/][^\s"'\x60<>()[\]{},;]+/gi,
+];
 
 export function redactText(input: string, opts: RedactOptions): string {
   if (!input) return "";
@@ -92,7 +100,14 @@ export function redactText(input: string, opts: RedactOptions): string {
 
   // 4. Home directory path (boundary-aware as well)
   if (opts.homeDir) {
-    out = replacePathPrefix(out, opts.homeDir, "<HOME>");
+    for (const home of new Set([opts.homeDir, opts.homeDir.replace(/\\/g, "/"), opts.homeDir.replace(/\//g, "\\")])) {
+      out = replacePathPrefix(out, home, "<HOME>");
+    }
+  }
+
+  // Known prefixes keep their more useful labels. Mask only remaining host paths.
+  if (opts.redactHostMounts !== false) {
+    for (const re of HOST_MOUNT_PATH_RES) out = out.replace(re, "<HOST_PATH>");
   }
 
   // 5. Network & personal identifiers

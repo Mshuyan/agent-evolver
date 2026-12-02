@@ -314,7 +314,13 @@ export function buildSchedulerUnits(
   }
   const tzSuffix = tzValid ? ` ${tz}` : "";
 
+  const envPath = [...new Set([
+    path.posix.dirname(process.execPath.replace(/\\/g, "/")),
+    path.posix.join(paths.homeDir.replace(/\\/g, "/"), ".local/bin"),
+    "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin",
+  ])].join(":");
   const envLines = [
+    `Environment="PATH=${envPath}"`,
     `Environment="TZ=${tz}"`,
     `Environment="AGENT_EVOLVER_HOME=${paths.evolverHome}"`,
     `Environment="AGENT_EVOLVER_TEST_HOME=${paths.homeDir}"`,

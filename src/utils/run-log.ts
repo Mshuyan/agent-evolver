@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { redactText } from "../collect/redactor.js";
+import { getGlobalDenylistPatterns } from "../config.js";
 import { writeRuntimeMetadata, type EvolverPaths } from "../paths.js";
 import type { EvolverConfig, RunLogCommand, RunLogEntry, RunLogStatus, RunTrigger, RuntimeMetadata } from "../types.js";
 import { writeFileAtomic } from "./fs.js";
@@ -52,7 +53,7 @@ export function appendRunLog(
   config: EvolverConfig,
   entryInput: Omit<RunLogEntry, "id">,
 ): RunLogEntry {
-  const redaction = { homeDir: paths.homeDir, denylistPatterns: config.redaction.denylistPatterns, maxLen: 400 };
+  const redaction = { homeDir: paths.homeDir, denylistPatterns: getGlobalDenylistPatterns(config), maxLen: 400 };
   const entry: RunLogEntry = {
     ...entryInput,
     id: crypto.randomBytes(6).toString("hex"),

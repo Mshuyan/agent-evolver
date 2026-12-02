@@ -121,6 +121,7 @@ export function createDefaultConfig(
     },
     redaction: {
       denylistPatterns: [],
+      globalDenylistPatterns: [],
     },
     paseo: {
       enabled: "auto",
@@ -180,7 +181,11 @@ export function loadConfig(paths: EvolverPaths): EvolverConfig {
     schedule: { ...defaults.schedule, ...loaded.schedule },
     publish: { ...defaults.publish, ...loaded.publish },
     rollback: { ...defaults.rollback, ...loaded.rollback },
-    redaction: { ...defaults.redaction, ...loaded.redaction },
+    redaction: {
+      ...defaults.redaction,
+      ...loaded.redaction,
+      globalDenylistPatterns: loaded.redaction?.globalDenylistPatterns ?? [],
+    },
     paseo: { ...defaults.paseo, ...loaded.paseo },
     projects: {
       defaultScope:
@@ -199,6 +204,10 @@ export function loadConfig(paths: EvolverPaths): EvolverConfig {
 
 export function saveConfig(paths: EvolverPaths, config: EvolverConfig): void {
   writeJsonAtomic(paths.configFile, config);
+}
+
+export function getGlobalDenylistPatterns(config: EvolverConfig): string[] {
+  return [...new Set([...config.redaction.denylistPatterns, ...(config.redaction.globalDenylistPatterns ?? [])])];
 }
 
 const VALID_ADAPTERS: ReadonlySet<string> = new Set<RunnerAdapterName>([
@@ -336,7 +345,7 @@ const mergeConfigPatch = object({
     windowMinDays: field("a non-negative number", (v) => typeof v === "number" && Number.isFinite(v) && v >= 0),
     windowMinSessions: nonNegativeInt,
   }),
-  redaction: object({ denylistPatterns: listOf() }),
+  redaction: object({ denylistPatterns: listOf(), globalDenylistPatterns: listOf() }),
   paseo: object({ enabled: oneOf(["auto", "always", "off"]), hostUrl: stringField, pushOnlineHosts: booleanField }),
   projects: object({
     defaultScope: oneOf(VALID_SCOPES),
@@ -366,6 +375,7 @@ const LIST_VALUE_PATHS: ReadonlySet<string> = new Set([
   "sources.enabled",
   "targets.enabled",
   "redaction.denylistPatterns",
+  "redaction.globalDenylistPatterns",
 ]);
 
 export function setConfigByDotPath(
