@@ -1,0 +1,440 @@
+import type {
+  CandidateItem,
+  CrossProjectSignal,
+  EvolutionProposal,
+  PackManifest,
+  RedactedIncident,
+  ReviewerFeedback,
+  VersionScorecard,
+} from "../types.js";
+
+export interface PromptContext {
+  mode: "daily" | "weekly";
+  date: string;
+  coreMarkdown: string;
+  manifest: PackManifest;
+  incidents: RedactedIncident[];
+  candidates: CandidateItem[];
+  scorecard: VersionScorecard;
+  crossProjectSignals?: CrossProjectSignal[];
+  /** Recent daily scorecards (weekly mode: past 7 days, ascending by date). */
+  recentScorecards?: VersionScorecard[];
+  /** Recent daily retro summaries (weekly mode: past 7 days). */
+  recentRetros?: Array<{ date: string; summary: string }>;
+  /** Current CORE.md budget utilization for consolidation decisions. */
+  budgetUtilization?: {
+    chineseChars: number;
+    maxChineseChars: number;
+    principles: number;
+    maxPrinciples: number;
+    bytes: number;
+    maxBytes: number;
+  };
+}
+
+function pct(used: number, max: number): string {
+  if (!Number.isFinite(max) || max <= 0) return "n/a";
+  return `${Math.round((used / max) * 100)}%`;
+}
+
+function normalizeClassKey(value: string): string {
+  return value.toLowerCase().replace(/[-_\s]+/g, "-");
+}
+
+/**
+ * Weekly global-consolidation context: 7-day per-principle observation/reach/
+ * repeat/override/verdict trends, retro summaries, pending promote/demote/harden
+ * lists and the current CORE.md budget utilization.
+ */
+function renderWeeklyContext(ctx: PromptContext): string {
+  const sections: string[] = [];
+  const cards = ctx.recentScorecards ?? [];
+
+  if (cards.length > 0) {
+    interface Trend {
+      status: string;
+      daysObserved: number;
+      relevantSessions: number;
+      overridePeak: number;
+      overrideTotal: number;
+      verdicts: string[];
+      repeats: number;
+    }
+    const trends = new Map<string, Trend>();
+    const metaById = new Map(ctx.manifest.principles.map((p) => [p.id, p]));
+
+    for (const sc of cards) {
+      // mistakeClassCounts is day-scoped, so summing across daily cards yields
+      // the true 7-day repeat total per (normalized) mistake class.
+      const classCounts = new Map<string, number>();
+      for (const [key, count] of Object.entries(sc.positiveEfficacy?.mistakeClassCounts ?? {})) {
+        const norm = normalizeClassKey(key);
+        classCounts.set(norm, (classCounts.get(norm) ?? 0) + count);
+      }
+      for (const v of sc.verdicts ?? []) {
+        const t: Trend = trends.get(v.principleId) ?? {
+          status: v.status,
+          daysObserved: 0,
+          relevantSessions: 0,
+          overridePeak: 0,
+          overrideTotal: 0,
+          verdicts: [],
+          repeats: 0,
+        };
+        t.status = v.status;
+        t.daysObserved = Math.max(t.daysObserved, v.daysObserved);
+        t.relevantSessions = Math.max(t.relevantSessions, v.relevantSessions);
+        t.overridePeak = Math.max(t.overridePeak, v.overrideSignals);
+        t.overrideTotal += v.overrideSignals;
+        t.verdicts.push(v.verdict);
+        const targetClass = metaById.get(v.principleId)?.targetMistakeClass;
+        if (targetClass) {
+          t.repeats += classCounts.get(normalizeClassKey(targetClass)) ?? 0;
+        }
+        trends.set(v.principleId, t);
+      }
+    }
+
+    const range = `${cards[0]!.date} ~ ${cards[cards.length - 1]!.date}`;
+    const lines = [
+      `## 近 7 天评分卡汇总（${cards.length} 份，${range}）`,
+      "",
+      "| 原则 | 状态 | 观察天数(峰值) | 触达 session(峰值) | 覆写(峰值/累计) | 目标失误复发(7天) | verdict 趋势 |",
+      "| --- | --- | --- | --- | --- | --- | --- |",
+    ];
+    for (const [pid, t] of [...trends.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      lines.push(
+        `| ${pid} | ${t.status} | ${t.daysObserved} | ${t.relevantSessions} | ${t.overridePeak}/${t.overrideTotal} | ${t.repeats} | ${t.verdicts.join(" → ")} |`
+      );
+    }
+    sections.push(lines.join("\n"));
+  }
+
+  const retros = ctx.recentRetros ?? [];
+  if (retros.length > 0) {
+    const lines = [`## 近 7 天复盘摘要（${retros.length} 份）`, ""];
+    for (const r of retros) {
+      lines.push(`- ${r.date}: ${r.summary || "（无摘要）"}`);
+    }
+    sections.push(lines.join("\n"));
+  }
+
+  const pending = { promote: [] as string[], demote: [] as string[], harden: [] as string[] };
+  for (const v of ctx.scorecard.verdicts ?? []) {
+    if (v.verdict === "promote" || v.verdict === "demote" || v.verdict === "harden") {
+      pending[v.verdict].push(`\`${v.principleId}\`（${v.rationale}）`);
+    }
+  }
+  sections.push(
+    [
+      "## 待处理原则清单（今日评分卡裁决）",
+      "",
+      `- 待转正 promote（probation → active）：${pending.promote.length > 0 ? pending.promote.join("；") : "（无）"}`,
+      `- 待下沉 demote（操作细则迁入 Skill）：${pending.demote.length > 0 ? pending.demote.join("；") : "（无）"}`,
+      `- 待固化 harden（改为确定性机制）：${pending.harden.length > 0 ? pending.harden.join("；") : "（无）"}`,
+    ].join("\n")
+  );
+
+  const budget =
+    ctx.budgetUtilization ?? {
+      chineseChars: (ctx.coreMarkdown.match(/[\u4e00-\u9fff]/g) || []).length,
+      maxChineseChars: ctx.manifest.coreBudget.maxChineseChars,
+      principles: ctx.manifest.principles.length,
+      maxPrinciples: ctx.manifest.coreBudget.maxPrinciples,
+      bytes: new TextEncoder().encode(ctx.coreMarkdown).length,
+      maxBytes: ctx.manifest.coreBudget.maxBytes,
+    };
+  sections.push(
+    [
+      "## 当前 CORE.md 预算占比",
+      "",
+      `- 中文字符：${budget.chineseChars} / ${budget.maxChineseChars}（${pct(budget.chineseChars, budget.maxChineseChars)}）`,
+      `- 原则条数：${budget.principles} / ${budget.maxPrinciples}（${pct(budget.principles, budget.maxPrinciples)}）`,
+      `- 字节数：${budget.bytes} / ${budget.maxBytes}（${pct(budget.bytes, budget.maxBytes)}）`,
+      "",
+      "预算吃紧时必须优先 merge 去重、demote 下沉与精简，而不是继续 add。",
+    ].join("\n")
+  );
+
+  if (ctx.crossProjectSignals?.length) {
+    sections.push([
+      "## 跨项目共性升格候选（Project → Global）",
+      ...ctx.crossProjectSignals.map((signal) =>
+        "- " + signal.targetMistakeClass + "（" + signal.domain + "，" + signal.projectIds.length +
+        " 个项目）｜已知原则：" + (signal.principleTitles.join("、") || "（无）") + "｜" + signal.summary
+      ),
+      "仅将跨项目成立的根因抽象为通用 P-<DOMAIN>-<NN> 原则或 Skill 更新。不要保留项目名称、业务术语、仓库路径或专有实现。先与已有全局规则排重。",
+    ].join("\n"));
+  }
+  return sections.join("\n\n");
+}
+
+export function buildEvolutionPrompt(ctx: PromptContext): string {
+  const truncatedIncidents = ctx.incidents.slice(0, 30);
+  const modeGuidance =
+    ctx.mode === "weekly"
+      ? "本次为【每周全局整合重构】：重点吸收近 7 天评分卡与候选池，执行原则合并去重、精简超预算条目、将过细操作下沉到 SKILL.md，禁止无脑追加。"
+      : "本次为【每日复盘与增量优化】：重点评估新版本正负效果、把常规单次事故写入候选孵化池，仅在复现 >=2 次或高严重度事故时才谨慎晋升至 probation。";
+
+  const weeklyContext = ctx.mode === "weekly" ? `\n${renderWeeklyContext(ctx)}\n` : "";
+
+  return `你正在执行跨智能体方法论自我进化任务（Single-Model Two-Pass Protocol）。
+${modeGuidance}
+
+## 严格隐私与质量红线
+1. 绝对禁止在输出的方法论原则或 Skill 中出现任何具体项目名、公司名、仓库路径、本地主机名、账号、密钥或特定技术栈专有名词；必须抽象为通用工程/认知原则。
+2. 核心宪章 CORE.md 预算硬上限：中文字符 <= ${ctx.manifest.coreBudget.maxChineseChars} 字，原则总数 <= ${ctx.manifest.coreBudget.maxPrinciples} 条，每条必须包含 触发/动作/反模式/自检。
+3. 技能 SKILL.md 只允许扩展或优化操作步骤，不得修改标准 name/description 规范。
+4. 晋升门槛由代码确定性强制：normal 失误必须有 >= 2 个独立 session 复现，high 严重度允许 >= 1 个独立 session；不满足门槛的 promote_principle 提案会被自动驳回为孵化观察。
+${weeklyContext}
+## Pass 1：L0→L3 深度归因与方法论重构草案
+请阅读以下脱敏输入后完成：
+- L0（表层报错/现象）→ L1（操作失误）→ L2（流程/契约缺口）→ L3（深层认知/思维根因）；
+- 判断是已有原则触发不清（tune）、需要下沉至 Skill（demote/update_skill）、还是确需新增/合并 CORE 原则。
+
+## Pass 2：内置对抗自审（必须亲自批判 Pass 1 草案）
+在输出最终 JSON 前，必须逐项核查：
+- 是否针对单次偶发报错过度拟合？
+- 新增或改写原则是否会诱发“过度保守追问”或“教条阻塞正常操作”？
+- 是否严格做到了零业务词、零私密信息泄露？若存在高风险，必须主动收敛为 "incubate" 或 "no_change"。
+
+## 当前 CORE.md
+\`\`\`markdown
+${ctx.coreMarkdown}
+\`\`\`
+
+## 当前 manifest.json
+\`\`\`json
+${JSON.stringify(ctx.manifest, null, 2)}
+\`\`\`
+
+## 今日版本效果评分卡
+\`\`\`json
+${JSON.stringify(ctx.scorecard, null, 2)}
+\`\`\`
+
+## 本地候选孵化池 (candidates.yaml)
+\`\`\`json
+${JSON.stringify(ctx.candidates, null, 2)}
+\`\`\`
+
+## 本期脱敏摩擦/事故证据 (${truncatedIncidents.length} 条)
+\`\`\`json
+${JSON.stringify(truncatedIncidents, null, 2)}
+\`\`\`
+
+## 输出要求
+请只输出一个合法 JSON 对象（可用 \`\`\`json ... \`\`\` 包裹），严格匹配以下 Schema：
+{
+  "analysisSummary": "简明中文复盘摘要",
+  "l0ToL3Findings": [
+    {
+      "mistakeClass": "kebab-case-mistake-class",
+      "l0Symptom": "...",
+      "l1ActionError": "...",
+      "l2ProcessGap": "...",
+      "l3CognitiveRootCause": "...",
+      "severity": "normal | high",
+      "recommendedAction": "incubate | promote_principle | update_skill | tune_existing | no_change"
+    }
+  ],
+  "selfCritiquePass": {
+    "overfittingRisk": "low | medium | high",
+    "sideEffectRisk": "low | medium | high",
+    "leakageCheckPassed": true,
+    "notes": "对抗自审说明"
+  },
+  "bumpLevel": "none | patch | minor",
+  "changelogBullets": ["..."],
+  "principleChanges": [
+    {
+      "action": "add | update | merge | demote | deprecate | promote",
+      "id": "P-DOMAIN-01",
+      "title": "原则短标题",
+      "domain": "diagnosis | architecture | verification | collaboration | goal | knowledge | safety",
+      "targetMistakeClass": "kebab-case-mistake-class",
+      "playbook": "methodology-diagnosis",
+      "trigger": "何时触发",
+      "actionText": "具体认知动作",
+      "antiPattern": "禁止做法",
+      "selfCheck": "客观自检标准",
+      "replacesIds": [],
+      "demoteToSkill": "仅 demote 时必填：承接操作细则的目标 Skill 名",
+      "demotedGuidance": "仅 demote 时必填：完整迁入目标 Skill 的指导文本，禁止丢失"
+    }
+  ],
+  "skillUpdates": [
+    {
+      "name": "methodology-diagnosis",
+      "appendSectionMarkdown": "## 新增操作检查项\\n- ..."
+    }
+  ],
+  "hardenSuggestions": [
+    {
+      "title": "将反复失效的检查固化为确定性机制",
+      "targetMistakeClass": "kebab-case-mistake-class",
+      "mechanism": "hook | lint | script | ci",
+      "description": "机制如何自动强制执行该检查",
+      "relatedPrincipleId": "P-DOMAIN-01"
+    }
+  ]
+}
+
+动作语义约束：
+- "promote"：仅用于 probation 原则观察期满且零覆写/零复发后的转正（probation → active），卡片内容保持不变。
+- "demote"：必须同时给出 demoteToSkill 与 demotedGuidance，操作细则完整迁入 Skill 后才从 CORE 移除。
+- "merge"：合并同类原则，用 replacesIds 列出被吸收的原则 ID。
+- "hardenSuggestions"：针对评分卡中 harden 裁决或反复失效（>=3 次且 >=2 个独立 session）的失误类，提出钩子/lint/脚本/CI 确定性机制，而不是继续追加文字规则。
+`;
+}
+
+function normalizeSelfCritique(
+  raw: unknown
+): EvolutionProposal["selfCritiquePass"] {
+  const validRisk = (v: unknown): "low" | "medium" | "high" | null =>
+    v === "low" || v === "medium" || v === "high" ? v : null;
+
+  // Never silently fabricate a passing self-critique: an omitted pass is a
+  // high-risk, leakage-failing, explicitly-missing critique.
+  if (!raw || typeof raw !== "object" || Object.keys(raw).length === 0) {
+    return {
+      overfittingRisk: "high",
+      sideEffectRisk: "high",
+      leakageCheckPassed: false,
+      missing: true,
+      notes: "Model omitted selfCritiquePass",
+    };
+  }
+  const sc = raw as Partial<EvolutionProposal["selfCritiquePass"]>;
+  return {
+    overfittingRisk: validRisk(sc.overfittingRisk) ?? "high",
+    sideEffectRisk: validRisk(sc.sideEffectRisk) ?? "high",
+    leakageCheckPassed: sc.leakageCheckPassed === true,
+    notes: typeof sc.notes === "string" ? sc.notes : "",
+    ...(sc.missing === true ? { missing: true } : {}),
+  };
+}
+
+export function parseEvolutionProposal(rawOutput: string): EvolutionProposal {
+  const trimmed = rawOutput.trim();
+  const fenced = /```(?:json)?\s*\n([\s\S]*?)\n```/.exec(trimmed);
+  const candidate = fenced?.[1] ? fenced[1].trim() : extractBracedJson(trimmed);
+
+  const parsed = JSON.parse(candidate) as Partial<EvolutionProposal>;
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Runner output did not parse to a JSON object");
+  }
+
+  return {
+    analysisSummary: parsed.analysisSummary ?? "No summary provided",
+    l0ToL3Findings: Array.isArray(parsed.l0ToL3Findings) ? parsed.l0ToL3Findings : [],
+    selfCritiquePass: normalizeSelfCritique(parsed.selfCritiquePass),
+    bumpLevel:
+      parsed.bumpLevel === "patch" || parsed.bumpLevel === "minor"
+        ? parsed.bumpLevel
+        : "none",
+    changelogBullets: Array.isArray(parsed.changelogBullets) ? parsed.changelogBullets : [],
+    principleChanges: Array.isArray(parsed.principleChanges) ? parsed.principleChanges : [],
+    skillUpdates: Array.isArray(parsed.skillUpdates) ? parsed.skillUpdates : [],
+    ...(Array.isArray(parsed.hardenSuggestions)
+      ? { hardenSuggestions: parsed.hardenSuggestions }
+      : {}),
+  };
+}
+
+export interface ReviewerPromptContext {
+  proposal: EvolutionProposal;
+  currentCore: string;
+  stagedCore: string;
+  stagedManifest: PackManifest;
+  scorecard: VersionScorecard;
+}
+
+/**
+ * Build the independent adversarial review prompt: the reviewer sees the
+ * current vs staged CORE.md, the staged manifest, the full proposal and the
+ * efficacy scorecard, and must answer with a strict JSON verdict.
+ */
+export function buildReviewerPrompt(ctx: ReviewerPromptContext): string {
+  return `你是一名独立对抗审校员（Reviewer），与提案生成模型完全隔离。你的职责是对即将发版的方法论包变更做红队审查：宁可错杀（fail-closed），不可放过泄露、过拟合或指导丢失。
+
+## 审查输入
+
+### 当前线上 CORE.md
+\`\`\`markdown
+${ctx.currentCore}
+\`\`\`
+
+### 暂存（待发版）CORE.md
+\`\`\`markdown
+${ctx.stagedCore}
+\`\`\`
+
+### 暂存 manifest.json
+\`\`\`json
+${JSON.stringify(ctx.stagedManifest, null, 2)}
+\`\`\`
+
+### 演进提案
+\`\`\`json
+${JSON.stringify(ctx.proposal, null, 2)}
+\`\`\`
+
+### 今日版本效果评分卡
+\`\`\`json
+${JSON.stringify(ctx.scorecard, null, 2)}
+\`\`\`
+
+## 逐项审查清单
+1. 零泄露：暂存内容不得出现项目名、公司名、仓库路径、主机名、账号、密钥、内网地址或特定业务词。
+2. 过拟合：normal 失误晋升必须有 >= 2 个独立 session 复现证据；high 严重度允许 >= 1 个；单次偶发报错不得直接晋升。
+3. 微结构完整：每条新增/改写原则必须包含非空的 触发/动作/反模式/自检。
+4. demote 安全：必须给出 demoteToSkill 与 demotedGuidance，操作细则完整迁入目标 Skill，无指导丢失。
+5. promote 语义：仅允许 probation → active 且评分卡支持（零覆写、零目标失误复发、观察期满）。
+6. 预算：暂存 CORE.md 不得超出 manifest.coreBudget（中文字符/原则条数/字节）。
+7. 副作用：新规则是否会诱发过度保守追问、教条阻塞或回合膨胀。
+8. 自我批判：提案 selfCritiquePass 缺失（missing=true）或 leakageCheckPassed=false 时必须拒绝。
+
+## 输出要求
+只输出一个合法 JSON 对象（可用 \`\`\`json ... \`\`\` 包裹），严格匹配：
+{
+  "approved": true,
+  "blockingIssues": ["拒绝发版的阻塞问题（approved=false 时必须非空）"],
+  "warnings": ["不阻塞但需要人工注意的问题"],
+  "notes": "总体审查结论"
+}
+存在任何阻塞问题时 approved 必须为 false 并列出 blockingIssues；无法判断时倾向拒绝。
+`;
+}
+
+/**
+ * Parse the reviewer's JSON verdict (fenced JSON compatible). Fail-closed:
+ * `approved` is true only when the reviewer explicitly said so.
+ */
+export function parseReviewerFeedback(raw: string): ReviewerFeedback {
+  const trimmed = raw.trim();
+  const fenced = /```(?:json)?\s*\n([\s\S]*?)\n```/.exec(trimmed);
+  const candidate = fenced?.[1] ? fenced[1].trim() : extractBracedJson(trimmed);
+
+  const parsed = JSON.parse(candidate) as Partial<ReviewerFeedback>;
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Reviewer output did not parse to a JSON object");
+  }
+  const stringList = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  return {
+    approved: parsed.approved === true,
+    blockingIssues: stringList(parsed.blockingIssues),
+    warnings: stringList(parsed.warnings),
+    notes: typeof parsed.notes === "string" ? parsed.notes : "",
+  };
+}
+
+function extractBracedJson(text: string): string {
+  const first = text.indexOf("{");
+  const last = text.lastIndexOf("}");
+  if (first === -1 || last === -1 || last <= first) {
+    throw new Error("Could not locate JSON object in runner response");
+  }
+  return text.slice(first, last + 1);
+}

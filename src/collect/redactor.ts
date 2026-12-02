@@ -1,0 +1,223 @@
+export interface RedactOptions {
+  homeDir: string;
+  workspaceRoots?: string[];
+  denylistPatterns?: string[];
+  maxLen?: number;
+  /**
+   * Optional focus for window truncation: a RegExp or a literal keyword.
+   * When omitted, a built-in friction/error keyword pattern is used so the
+   * retained window centers on the interesting part instead of the head.
+   */
+  focusPattern?: RegExp | string;
+}
+
+const SECRET_REGEXES: RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{16,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi,
+  /\b(password|passwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*(['"]?)[^\s'",;]{6,}\2/gi,
+];
+
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const IPV4_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b/g;
+const HIGH_ENTROPY_TOKEN_RE = /\b(?=[A-Za-z0-9_-]{32,}\b)(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9_-]{32,}\b/g;
+
+/**
+ * IPv6 addresses (full, compressed, and leading/trailing `::` forms).
+ * The lookarounds keep C++ scope operators (`std::vector`), ratios and
+ * clock times (`12:34:56`) from matching: a candidate must not be embedded
+ * in a larger word/number token, and times never contain `::`.
+ */
+const IPV6_RE =
+  /(?<![A-Za-z0-9_.:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,7}:|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}|::(?:[0-9A-Fa-f]{1,4}:){0,6}[0-9A-Fa-f]{1,4}|::)(?![A-Za-z0-9_.:])/g;
+
+/** Internal-only DNS zones: *.internal, *.local, *.corp, *.lan. */
+const INTERNAL_HOST_RE = /\b(?:[A-Za-z0-9-]+\.)+(?:internal|local|corp|lan)\b/gi;
+
+/** Default truncation focus: friction keywords and error locations. */
+const DEFAULT_FOCUS_RE =
+  /(错误|失败|异常|报错|不对|冲突|超时|error|fail(?:ed|ure)?|exception|traceback|panic|denied|conflict|timeout)/i;
+
+/** Characters that may legitimately terminate a filesystem path prefix. */
+const PATH_BOUNDARY_RE = /[/\\\s"')\],;:]/;
+
+export function redactText(input: string, opts: RedactOptions): string {
+  if (!input) return "";
+  let out = input;
+
+  // 1. Secrets & credentials first, with deterministic per-call numbering.
+  //    Identical secret values reuse the same number; numbering follows
+  //    first-occurrence order, so output is stable for identical input.
+  let secretCounter = 0;
+  const secretNumbers = new Map<string, number>();
+  const secretLabel = (value: string): string => {
+    let n = secretNumbers.get(value);
+    if (n === undefined) {
+      n = ++secretCounter;
+      secretNumbers.set(value, n);
+    }
+    return `<REDACTED:SECRET_${n}>`;
+  };
+  for (const re of SECRET_REGEXES) {
+    out = out.replace(re, (full: string, ...args: unknown[]) => {
+      const keyName = typeof args[0] === "string" ? args[0] : undefined;
+      return keyName ? `${keyName}=${secretLabel(full)}` : secretLabel(full);
+    });
+  }
+  out = out.replace(HIGH_ENTROPY_TOKEN_RE, (full: string) => secretLabel(full));
+
+  // 2. Custom denylist patterns: `/regex/flags` syntax or plain literals.
+  //    An invalid /regex/ gracefully degrades to a literal match.
+  for (const pattern of opts.denylistPatterns ?? []) {
+    if (!pattern) continue;
+    out = out.replace(compileDenylistPattern(pattern), "<REDACTED:CUSTOM>");
+  }
+
+  // 3. Known workspace roots (longest first to avoid partial match shadowing).
+  //    Boundary-aware: `/home/u` must not clobber `/home/user2`.
+  const roots = [...new Set((opts.workspaceRoots ?? []).filter(Boolean))].sort(
+    (a, b) => b.length - a.length
+  );
+  roots.forEach((root, idx) => {
+    const label = `<WORKSPACE_${idx + 1}>`;
+    out = replacePathPrefix(out, root, label);
+    const winStyle = root.replace(/\//g, "\\");
+    if (winStyle !== root) {
+      out = replacePathPrefix(out, winStyle, label);
+    }
+  });
+
+  // 4. Home directory path (boundary-aware as well)
+  if (opts.homeDir) {
+    out = replacePathPrefix(out, opts.homeDir, "<HOME>");
+  }
+
+  // 5. Network & personal identifiers
+  out = out.replace(EMAIL_RE, "<EMAIL>");
+  out = out.replace(IPV6_RE, "<INTERNAL_HOST>");
+  out = out.replace(INTERNAL_HOST_RE, "<INTERNAL_HOST>");
+  out = replaceIpv4ProtectingVersions(out);
+
+  const maxLen = opts.maxLen ?? 1200;
+  return truncateWindow(out, maxLen, opts.focusPattern);
+}
+
+/**
+ * Compile a denylist entry. `/source/flags` is treated as a regular expression
+ * (global flag enforced); anything else is a case-insensitive literal.
+ * Invalid regex syntax degrades to a literal match of the whole entry.
+ */
+function compileDenylistPattern(pattern: string): RegExp {
+  const slashForm = /^\/(.+)\/([a-z]*)$/s.exec(pattern);
+  if (slashForm) {
+    try {
+      const flags = slashForm[2]!.includes("g") ? slashForm[2]! : `${slashForm[2]!}g`;
+      return new RegExp(slashForm[1]!, flags);
+    } catch {
+      // Invalid regex: fall through to literal matching of the raw entry.
+    }
+  }
+  const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(escaped, "gi");
+}
+
+/**
+ * Replace `prefix` only at path boundaries: the character immediately after
+ * the prefix must be a path separator, whitespace, quote, closing bracket,
+ * comma, semicolon, colon, or end of text. Prevents `/home/u` from matching
+ * inside `/home/user2`.
+ */
+export function replacePathPrefix(
+  haystack: string,
+  prefix: string,
+  replacement: string
+): string {
+  if (!prefix) return haystack;
+  let out = "";
+  let i = 0;
+  for (;;) {
+    const idx = haystack.indexOf(prefix, i);
+    if (idx === -1) {
+      out += haystack.slice(i);
+      break;
+    }
+    out += haystack.slice(i, idx);
+    const after = haystack[idx + prefix.length];
+    const atBoundary = after === undefined || PATH_BOUNDARY_RE.test(after);
+    if (atBoundary) {
+      out += replacement;
+    } else {
+      out += prefix;
+    }
+    i = idx + prefix.length;
+  }
+  return out;
+}
+
+/**
+ * IPv4 redaction that protects version-like numbers: `v1.2.3.4`, `@1.2.3.4`,
+ * `version 1.2.3.4`, and dotted sequences longer than four octets are kept.
+ */
+function replaceIpv4ProtectingVersions(text: string): string {
+  return text.replace(IPV4_RE, (match: string, offset: number, full: string) => {
+    const before = full.slice(Math.max(0, offset - 16), offset);
+    const after = full.slice(offset + match.length);
+    // Directly attached version markers: v1.2.3.4 / @1.2.3.4
+    if (/[vV@]$/.test(before)) return match;
+    // Word-qualified versions: "version 1.2.3.4", "ver 1.2.3.4", "release ..."
+    if (/(?:version|ver|release|build|v)\s*$/i.test(before)) return match;
+    // Part of a longer dotted number (e.g. 0.1.2.3.4 or 1.2.3.4.5)
+    if (/\d\.$/.test(before)) return match;
+    if (/^\.\d/.test(after)) return match;
+    return "<IP>";
+  });
+}
+
+/**
+ * Truncate `text` to a window of at most `maxLen` characters. When a focus
+ * pattern (RegExp or literal keyword) matches, the window is centered on the
+ * first match so friction keywords / error locations survive truncation;
+ * otherwise the head of the text is kept. `[...]` markers show omitted sides.
+ */
+export function truncateWindow(
+  text: string,
+  maxLen: number,
+  focusPattern?: RegExp | string
+): string {
+  if (maxLen <= 0) return "";
+  if (text.length <= maxLen) return text;
+
+  const focus =
+    focusPattern === undefined
+      ? DEFAULT_FOCUS_RE
+      : typeof focusPattern === "string"
+        ? focusPattern
+          ? new RegExp(focusPattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")
+          : null
+        : focusPattern;
+
+  let matchIdx = -1;
+  let matchLen = 0;
+  if (focus) {
+    const re = new RegExp(focus.source, focus.flags.replace("g", ""));
+    const m = re.exec(text);
+    if (m && m[0]) {
+      matchIdx = m.index;
+      matchLen = m[0].length;
+    }
+  }
+
+  if (matchIdx < 0) {
+    return `${text.slice(0, maxLen)}... [truncated]`;
+  }
+
+  const center = matchIdx + Math.floor(matchLen / 2);
+  const start = Math.max(0, Math.min(center - Math.floor(maxLen / 2), text.length - maxLen));
+  const end = Math.min(text.length, start + maxLen);
+  const prefix = start > 0 ? "[...]" : "";
+  const suffix = end < text.length ? "[...]" : "";
+  return `${prefix}${text.slice(start, end)}${suffix}`;
+}
