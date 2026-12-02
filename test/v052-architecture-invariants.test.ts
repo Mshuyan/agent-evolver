@@ -300,7 +300,7 @@ test("audit CLI is read-only, builds all pack prompts, and fails on a real trans
   assert.equal(audit.ok, true, JSON.stringify(audit));
   assert.equal(audit.summary.sessions, 1);
   assert.equal(audit.summary.globalIncidents, 1);
-  assert.equal(audit.summary.prompts, 4);
+  assert.equal(audit.summary.prompts, 7);
   assert.equal(audit.checks.length, 8);
   assert.deepEqual(audit.violations, []);
   assert.doesNotMatch(JSON.stringify(audit), /fixture-denylist/);
@@ -322,8 +322,10 @@ test("audit CLI is read-only, builds all pack prompts, and fails on a real trans
       f.config.runner.primary = { ...primary, adapter: "antigravity-cli" };
       const blocked = await runPipelineAudit(f.config, f.paths, { date: DATE });
       assert.equal(blocked.ok, false);
-      assert.equal(blocked.summary.prompts, 4);
-      assert.equal(blocked.violations.length, 4);
+      assert.equal(blocked.summary.prompts, 7);
+      for (const location of ["global.daily", "global.weekly", "project[0].daily", "project[0].weekly"]) {
+        assert.ok(blocked.violations.some((item) => item.location === location), location);
+      }
       assert.ok(blocked.violations.every((item) => item.reason === "Prompt does not fit configured runner transport"));
     } finally {
       if (envPath === undefined) delete process.env.PATH;
@@ -338,7 +340,7 @@ test("audit CLI is read-only, builds all pack prompts, and fails on a real trans
   assert.equal(broken.status, 1);
   const report = JSON.parse(broken.stdout) as typeof audit;
   assert.equal(report.ok, false);
-  assert.deepEqual(report.violations.map((item) => item.check),
-    ["prompt-budget-and-transport", "prompt-budget-and-transport"]);
+  assert.deepEqual(report.violations.map((item) => [item.check, item.location]),
+    ["daily", "weekly", "reviewer", "lint-repair"].map((phase) => ["prompt-budget-and-transport", "global." + phase]));
   assert.deepEqual(f.snapshot(), brokenBefore);
 });

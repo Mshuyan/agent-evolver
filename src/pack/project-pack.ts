@@ -30,7 +30,19 @@ import {
 } from "../utils/fs.js";
 import { compareSemverStrings, parseSemverTuple } from "../utils/git.js";
 import { parseSkillFrontmatter } from "../utils/yaml.js";
-import { countChineseChars } from "./lint.js";
+import {
+  cardFieldRegex,
+  compileDenylistPattern,
+  countChineseChars,
+  effectiveLimit,
+  escapesDir,
+  matchesDenylistPattern,
+  PERSONAL_PATH_PATTERNS,
+  REQUIRED_CARD_FIELDS,
+  SECRET_PATTERNS,
+  skillSymlinkEscapes,
+  stripCodeFences,
+} from "./lint-shared.js";
 import {
   applySkillUpdate,
   bumpSemver,
@@ -47,34 +59,10 @@ export const PROJECT_PRINCIPLE_ID_RE = /^PP-[A-Z]+-\d{2}$/;
 export const PROJECT_MANAGED_SKILL_PREFIX = "project-";
 
 const KEBAB_CASE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const REQUIRED_CARD_FIELDS = ["**触发**", "**动作**", "**反模式**", "**自检**"] as const;
 const VALID_PRINCIPLE_STATUSES = new Set(["active", "probation", "deprecated"]);
 const PROJECT_HEADER_TITLE_RE = /^### (PP-[A-Z]+-\d{2})\s+(.+)$/;
 const PROJECT_DEMOTED_HEADING = "## 下沉细则（从项目核心原则迁入）";
 const PROJECT_DEMOTED_HEADING_RE = /^## 下沉细则（从项目核心原则迁入）[ \t]*$/m;
-
-const PROJECT_SECRET_PATTERNS: Array<{ code: string; regex: RegExp; label: string }> = [
-  { code: "LEAK_API_KEY", regex: /\bsk-[A-Za-z0-9_-]{16,}\b/, label: "OpenAI-style API key" },
-  { code: "LEAK_GH_TOKEN", regex: /\bgh[pousr]_[A-Za-z0-9]{16,}\b/, label: "GitHub token" },
-  { code: "LEAK_AWS_KEY", regex: /\bAKIA[0-9A-Z]{16}\b/, label: "AWS access key" },
-  {
-    code: "LEAK_PRIVATE_KEY",
-    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-    label: "PEM private key",
-  },
-  {
-    code: "LEAK_BEARER",
-    regex: /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/i,
-    label: "Bearer credential",
-  },
-];
-
-const PROJECT_PERSONAL_PATH_PATTERNS: Array<{ regex: RegExp; label: string }> = [
-  { regex: /\/mnt\/host-[a-z]\//i, label: "host mount path (/mnt/host-*)" },
-  { regex: /\/home\/[A-Za-z0-9._-]+\//, label: "personal Linux home path (/home/*)" },
-  { regex: /\/Users\/[A-Za-z0-9._-]+\//, label: "personal macOS home path (/Users/*)" },
-  { regex: /(?:^|[\s"'`(])[A-Za-z]:[/\\]/, label: "Windows drive path (X:/)" },
-];
 
 export const DEFAULT_PROJECT_BUDGET: ProjectBudget = {
   maxChineseChars: PROJECT_HARD_MAX_CHINESE_CHARS,
@@ -84,98 +72,6 @@ export const DEFAULT_PROJECT_BUDGET: ProjectBudget = {
 
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function stripCodeFences(text: string): string {
-  const out: string[] = [];
-  let inFence = false;
-  for (const line of text.split("\n")) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (!inFence) out.push(line);
-  }
-  return out.join("\n");
-}
-
-function cardFieldRegex(field: string): RegExp {
-  const label = field.slice(2, -2);
-  return new RegExp(`^[ \\t]*(?:-[ \\t]*)?\\*\\*${label}\\*\\*[ \\t]*[:：][ \\t]*(.*)$`, "m");
-}
-
-function effectiveLimit(manifestLimit: unknown, hardMax: number): number {
-  if (typeof manifestLimit !== "number" || !Number.isFinite(manifestLimit)) return hardMax;
-  return Math.min(manifestLimit, hardMax);
-}
-
-function compileDenylistPattern(pattern: string): RegExp {
-  const slashForm = /^\/([\s\S]+)\/([A-Za-z]*)$/.exec(pattern);
-  if (slashForm) {
-    try {
-      return new RegExp(slashForm[1]!, slashForm[2]!);
-    } catch {
-      return new RegExp(escapeRegex(pattern), "i");
-    }
-  }
-  try {
-    return new RegExp(pattern, "i");
-  } catch {
-    return new RegExp(escapeRegex(pattern), "i");
-  }
-}
-
-function escapesDir(rootDir: string, resolved: string): boolean {
-  const rel = path.relative(rootDir, resolved);
-  return rel === "" || rel.startsWith("..") || path.isAbsolute(rel);
-}
-
-function skillSymlinkEscapes(baseDir: string, resolvedSkillPath: string): boolean {
-  const resolvedBase = path.resolve(baseDir);
-  let baseReal = resolvedBase;
-  try {
-    baseReal = fs.realpathSync(resolvedBase);
-  } catch {
-    // Fallback to lexical containment
-  }
-  const rel = path.relative(resolvedBase, resolvedSkillPath);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) return true;
-
-  let cur = resolvedBase;
-  for (const part of rel.split(path.sep)) {
-    if (!part) continue;
-    cur = path.join(cur, part);
-    let st: fs.Stats;
-    try {
-      st = fs.lstatSync(cur);
-    } catch {
-      break;
-    }
-    if (st.isSymbolicLink()) {
-      let target: string;
-      try {
-        target = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
-      } catch {
-        return true;
-      }
-      if (escapesDir(resolvedBase, target)) return true;
-      if (fs.existsSync(target)) {
-        try {
-          if (escapesDir(baseReal, fs.realpathSync(target))) return true;
-        } catch {
-          return true;
-        }
-      }
-    }
-  }
-  if (fs.existsSync(resolvedSkillPath)) {
-    try {
-      if (escapesDir(baseReal, fs.realpathSync(resolvedSkillPath))) return true;
-    } catch {
-      return true;
-    }
-  }
-  return false;
 }
 
 export function createInitialProjectManifest(
@@ -657,7 +553,7 @@ export function lintProjectPack(
     .map((raw) => ({ raw, regex: compileDenylistPattern(raw) }));
 
   const scanText = (fileLabel: string, text: string) => {
-    for (const pat of PROJECT_SECRET_PATTERNS) {
+    for (const pat of SECRET_PATTERNS) {
       if (pat.regex.test(text)) {
         issues.push({
           severity: "error",
@@ -667,7 +563,7 @@ export function lintProjectPack(
         });
       }
     }
-    for (const pat of PROJECT_PERSONAL_PATH_PATTERNS) {
+    for (const pat of PERSONAL_PATH_PATTERNS) {
       if (pat.regex.test(text)) {
         issues.push({
           severity: "error",
@@ -678,8 +574,7 @@ export function lintProjectPack(
       }
     }
     for (const entry of extraDenylist) {
-      entry.regex.lastIndex = 0;
-      if (entry.regex.test(text)) {
+      if (matchesDenylistPattern(text, entry.regex)) {
         issues.push({
           severity: "error",
           code: "LEAK_CUSTOM_DENYLIST",

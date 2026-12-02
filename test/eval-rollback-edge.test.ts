@@ -438,20 +438,21 @@ test("strict 24h window uses occurredAt, not createdAt: 36h-old overrides collec
     const now = new Date(nowMs);
     const todayStr = formatDateInTimezone(now, config.schedule.timezone);
 
-    // First deployment of 1.1.0 only 1h ago => daysObserved 0, windowed impossible.
+    // First deployment was 40h ago: old overrides are eligible but outside the immediate window.
     writeDeployments(paths, [
       { version: "1.0.0", deployedAt: iso(nowMs - 10 * DAY_MS) },
-      { version: "1.1.0", deployedAt: iso(nowMs - 1 * HOUR_MS) },
+      { version: "1.1.0", deployedAt: iso(nowMs - 40 * HOUR_MS) },
     ]);
 
     // Occurred 36h ago (outside the strict 24h window) but collected/created NOW.
     const occurredAt = iso(nowMs - 36 * HOUR_MS);
+    const occurredDate = formatDateInTimezone(new Date(occurredAt), config.schedule.timezone);
     seedIncidents(paths, [
-      mkIncident("edge-old-1", todayStr, ["s1"], "USER_CORRECTION", occurredAt, {
+      mkIncident("edge-old-1", occurredDate, ["s1"], "USER_CORRECTION", occurredAt, {
         createdAt: iso(nowMs),
         suspectedOverridePrincipleId: "P-VERF-03",
       }),
-      mkIncident("edge-old-2", todayStr, ["s2"], "USER_CORRECTION", occurredAt, {
+      mkIncident("edge-old-2", occurredDate, ["s2"], "USER_CORRECTION", occurredAt, {
         createdAt: iso(nowMs),
         suspectedOverridePrincipleId: "P-VERF-03",
       }),
@@ -462,7 +463,7 @@ test("strict 24h window uses occurredAt, not createdAt: 36h-old overrides collec
     const v = verdictFor(sc, "P-VERF-03");
     assert.equal(v.overrideSignals, 2, "both overrides still count as friction signals");
     assert.equal(v.verdict, "tune", "36h-old occurrences must NOT trigger immediate rollback");
-    assert.equal(v.daysObserved, 0);
+    assert.equal(v.daysObserved, 1);
     assert.equal(sc.negativeSideEffects.overrideFrictionByPrinciple["P-VERF-03"], 2);
     assert.equal(sc.rollbackDecision.shouldRollback, false);
     assert.equal(sc.rollbackDecision.tier, "none");
@@ -516,7 +517,7 @@ test("2 independent overrides 2h ago after first deploy 3h ago => immediate roll
 // 3. Overrides before first deployment are excluded
 // ---------------------------------------------------------------------------
 
-test("overrides occurring BEFORE the principle's first deployment are excluded from the 24h set", async () => {
+test("overrides occurring BEFORE the principle's first deployment do not count as friction", async () => {
   await withSandbox(async ({ tmp, paths }) => {
     const packDir = seedStandardPack(tmp);
     const config = makeConfig(paths);
@@ -542,8 +543,8 @@ test("overrides occurring BEFORE the principle's first deployment are excluded f
 
     const sc = evalDryRun(config, paths, packDir, now);
     const v = verdictFor(sc, "P-VERF-03");
-    assert.equal(v.overrideSignals, 2, "friction signals still aggregate over the lookback");
-    assert.equal(v.verdict, "tune", "pre-deployment overrides cannot trigger immediate rollback");
+    assert.equal(v.overrideSignals, 0, "pre-deployment overrides cannot count as friction");
+    assert.equal(v.verdict, "keep");
     assert.equal(sc.rollbackDecision.shouldRollback, false);
     assert.equal(sc.rollbackDecision.tier, "none");
   });
@@ -557,7 +558,7 @@ test("Asia/Shanghai 03:00 anchor: local date rolls to next day; fresh overrides 
   // now = 2026-12-01T19:00Z = 2026-12-02 03:00 in Asia/Shanghai.
   const nowIso = "2026-12-01T19:00:00Z";
   const nowMs = Date.parse(nowIso);
-  const deployIso = "2026-12-01T17:00:00Z"; // 2h before now, local 2026-12-02 01:00
+  const deployIso = "2026-11-30T17:00:00Z"; // 26h before now, before both stale and fresh overrides
   const freshIso = "2026-12-01T18:00:00Z"; // 1h before now => inside strict 24h
   const staleIso = "2026-11-30T18:30:00Z"; // 24.5h before now => outside 24h
 
@@ -579,7 +580,7 @@ test("Asia/Shanghai 03:00 anchor: local date rolls to next day; fresh overrides 
       mkIncident("edge-tz-2", "2026-12-02", ["s2"], "USER_CORRECTION", freshIso, {
         suspectedOverridePrincipleId: "P-VERF-03",
       }),
-      mkIncident("edge-tz-3", "2026-11-30", ["s3"], "USER_CORRECTION", staleIso, {
+      mkIncident("edge-tz-3", "2026-12-01", ["s3"], "USER_CORRECTION", staleIso, {
         suspectedOverridePrincipleId: "P-VERF-03",
       }),
     ]);
@@ -606,12 +607,12 @@ test("Asia/Shanghai 03:00 anchor: local date rolls to next day; fresh overrides 
       { version: "1.1.0", deployedAt: deployIso },
     ]);
     seedIncidents(paths, [
-      mkIncident("edge-tz-old-1", "2026-11-30", ["s1"], "USER_CORRECTION", staleIso, {
+      mkIncident("edge-tz-old-1", "2026-12-01", ["s1"], "USER_CORRECTION", staleIso, {
         suspectedOverridePrincipleId: "P-VERF-03",
       }),
       mkIncident(
         "edge-tz-old-2",
-        "2026-11-30",
+        "2026-12-01",
         ["s2"],
         "USER_CORRECTION",
         "2026-11-30T18:40:00Z",

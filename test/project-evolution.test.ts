@@ -192,6 +192,20 @@ function overrideIncident(project: ProjectEvolutionEntry, id: string, occurs: st
   };
 }
 
+function seedPromotionEvidence(f: ReturnType<typeof fixture>, project: ProjectEvolutionEntry): void {
+  const now = new Date().toISOString();
+  const date = formatDateInTimezone(new Date(now), f.config.schedule.timezone);
+  const privatePaths = resolveProjectPrivatePaths(f.paths, project.id);
+  const incident: RedactedIncident = {
+    id: "project-promotion-evidence", date, arcId: "project-promotion-arc",
+    sources: ["claude"], sessionIds: ["project-promotion-session"], effectiveVersion: "1.0.0",
+    signalType: "MANUAL_RECORD", severity: "high", inferredMistakeClass: PROJECT_CLASS,
+    summary: "The result was not verified", contextExcerpt: "Check the current result",
+    createdAt: now, occurredAt: now, scope: "project", projectId: project.id,
+  };
+  appendJsonl(path.join(privatePaths.incidentsDir, date + ".jsonl"), incident);
+}
+
 test("enable/list/status/disable/uninstall preserves user prose, global block, and unrelated skills", async () => {
   const f = fixture();
   try {
@@ -207,6 +221,7 @@ test("enable/list/status/disable/uninstall preserves user prose, global block, a
 
     const unrelated = path.join(repo.projectSkillsDir, "user-owned", "SKILL.md");
     write(unrelated, "User-owned skill\n");
+    seedPromotionEvidence(f, project);
     const published = await runProjectEvolve(config, f.paths, project, {
       mode: "daily", skipCollect: true, force: true, mockHandler: () => JSON.stringify(patch("PP-TEST-01", true)),
     });
@@ -362,6 +377,7 @@ test("review mode stages privately and explicit apply changes managed files with
     const { config, project } = enableProject(f.config, f.paths, { dir: path.join(root, "src"), publishMode: "review", syncClaudeProjectRules: true });
     const repo = resolveProjectRepoPaths(root);
     assert.equal(project.rootPath, root);
+    seedPromotionEvidence(f, project);
     const before = captureTree(root);
     const review = await runProjectEvolve(config, f.paths, project, {
       mode: "daily", force: true, mockHandler: (prompt) => {
@@ -400,6 +416,7 @@ test("auto publishes new versions and rolls back content using private snapshots
     // Exercise the publication safety net as well as enable's baseline.
     assert.deepEqual(listProjectSnapshots(privatePaths), ["v1.0.0"]);
     fs.rmSync(path.join(privatePaths.snapshotsDir, "v1.0.0"), { recursive: true });
+    seedPromotionEvidence(f, project);
     const published = await runProjectEvolve(config, f.paths, project, {
       mode: "daily", force: true, mockHandler: () => JSON.stringify(patch("PP-TEST-02")),
     });
@@ -561,12 +578,14 @@ test("dry-run with no live manifest and malformed independent review never write
     const root = makeProject(f.tmp, "dry");
     const { config, project } = enableProject(f.config, f.paths, { dir: root, publishMode: "auto" });
     fs.rmSync(resolveProjectRepoPaths(root).manifestFile);
+    seedPromotionEvidence(f, project);
     const before = captureTree(f.tmp);
     const opts = { mode: "weekly", force: true, dryRun: true, skipCollect: true } as const;
     const preview = await runProjectEvolve(config, f.paths, project, {
       ...opts, mockHandler: () => JSON.stringify(patch()),
     });
     assert.equal(preview.action, "review_pending", JSON.stringify(preview.lint));
+    assert.equal(preview.scorecard.totalIncidents, 1);
     assert.equal(preview.reviewArtifactPath, undefined);
     assert.deepEqual(captureTree(f.tmp), before);
     config.runner.reviewer = { adapter: "mock", model: "review-fixture", timeoutSeconds: 5 };

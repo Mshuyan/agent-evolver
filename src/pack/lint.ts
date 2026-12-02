@@ -4,10 +4,24 @@ import type { CoreBudget, LintIssue, LintResult, PackManifest } from "../types.j
 import { listFilesRecursive } from "../utils/fs.js";
 import { parseSemverTuple } from "../utils/git.js";
 import { parseSkillFrontmatter } from "../utils/yaml.js";
+import {
+  cardFieldRegex,
+  compileDenylistPattern,
+  countChineseChars,
+  effectiveLimit,
+  escapesDir,
+  matchesDenylistPattern,
+  PERSONAL_PATH_PATTERNS,
+  REQUIRED_CARD_FIELDS,
+  SECRET_PATTERNS,
+  skillSymlinkEscapes,
+  stripCodeFences,
+} from "./lint-shared.js";
+
+export { countChineseChars } from "./lint-shared.js";
 
 const KEBAB_CASE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const PRINCIPLE_HEADING_RE = /^### (P-[A-Z]+-\d{2})\s+(.+)$/gm;
-const REQUIRED_CARD_FIELDS = ["**触发**", "**动作**", "**反模式**", "**自检**"] as const;
 
 /**
  * Non-bypassable hard ceilings for the always-on CORE.md charter. A manifest
@@ -20,31 +34,8 @@ export const HARD_MAX_PRINCIPLES = 15;
 export const HARD_MAX_BYTES = 12000;
 export const HARD_MAX_PRINCIPLE_CHINESE_CHARS = 140;
 
-const SECRET_PATTERNS: Array<{ code: string; regex: RegExp; label: string }> = [
-  { code: "LEAK_API_KEY", regex: /\bsk-[A-Za-z0-9_-]{16,}\b/, label: "OpenAI-style API key" },
-  { code: "LEAK_GH_TOKEN", regex: /\bgh[pou]_[A-Za-z0-9]{16,}\b/, label: "GitHub token" },
-  { code: "LEAK_AWS_KEY", regex: /\bAKIA[0-9A-Z]{16}\b/, label: "AWS access key" },
-  {
-    code: "LEAK_PRIVATE_KEY",
-    regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-    label: "PEM private key",
-  },
-  {
-    code: "LEAK_BEARER",
-    regex: /\bBearer\s+[A-Za-z0-9._-]{16,}\b/,
-    label: "Bearer credential",
-  },
-];
-
 const BUILTIN_FORBIDDEN_WORD_RE =
   /\b(maven|javabean|dao|dto|chrome|pod|docker|paseo)\b/i;
-
-const PERSONAL_PATH_PATTERNS: Array<{ regex: RegExp; label: string }> = [
-  { regex: /\/mnt\/host-[a-z]\//i, label: "host mount path (/mnt/host-*)" },
-  { regex: /\/home\/[A-Za-z0-9._-]+\//, label: "personal Linux home path (/home/*)" },
-  { regex: /\/Users\/[A-Za-z0-9._-]+\//, label: "personal macOS home path (/Users/*)" },
-  { regex: /(?:^|[\s"'`(])[A-Za-z]:[/\\]/, label: "Windows drive path (X:/)" },
-];
 
 /** RFC1918 private IPv4 ranges (10/8, 192.168/16, 172.16/12). */
 const PRIVATE_IPV4_RE =
@@ -76,16 +67,6 @@ export interface LintOptions {
   extraDenylist?: string[];
 }
 
-export function countChineseChars(text: string): number {
-  return (text.match(/[\u4e00-\u9fff]/g) || []).length;
-}
-
-/** Effective budget limit: manifest may tighten, never loosen, the hard ceiling. */
-function effectiveLimit(manifestLimit: unknown, hardMax: number): number {
-  if (typeof manifestLimit !== "number" || !Number.isFinite(manifestLimit)) return hardMax;
-  return Math.min(manifestLimit, hardMax);
-}
-
 /** Valid ISO date string: date-only (YYYY-MM-DD) or full ISO-8601 timestamp. */
 function isValidIsoDateString(value: unknown): value is string {
   if (typeof value !== "string") return false;
@@ -95,113 +76,6 @@ function isValidIsoDateString(value: unknown): value is string {
     return false;
   }
   return !Number.isNaN(Date.parse(value));
-}
-
-/**
- * Remove fenced code blocks (``` or ~~~) line-safely so card micro-structure
- * checks cannot be forged by code fences. An unclosed fence swallows the rest
- * of the card, which correctly fails the required-field checks.
- */
-function stripCodeFences(text: string): string {
-  const out: string[] = [];
-  let inFence = false;
-  for (const line of text.split("\n")) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (!inFence) out.push(line);
-  }
-  return out.join("\n");
-}
-
-/** Line-anchored matcher for `- **字段**：内容` (full-width or ASCII colon). */
-function cardFieldRegex(field: string): RegExp {
-  const label = field.slice(2, -2);
-  return new RegExp(`^[ \\t]*(?:-[ \\t]*)?\\*\\*${label}\\*\\*[ \\t]*[:：][ \\t]*(.*)$`, "m");
-}
-
-/** True when `resolved` (absolute) lies outside `rootDir` (absolute). */
-function escapesDir(rootDir: string, resolved: string): boolean {
-  const rel = path.relative(rootDir, resolved);
-  return rel === "" || rel.startsWith("..") || path.isAbsolute(rel);
-}
-
-/**
- * Detect symlinks along `skill.path` (or at the final file) that point outside
- * packDir. Lexical containment is checked against resolvedPackDir; existing
- * targets are additionally verified via realpath.
- */
-function skillSymlinkEscapes(packDir: string, resolvedSkillPath: string): boolean {
-  const resolvedPackDir = path.resolve(packDir);
-  let packReal = resolvedPackDir;
-  try {
-    packReal = fs.realpathSync(resolvedPackDir);
-  } catch {
-    // packDir itself unreadable; fall back to lexical containment.
-  }
-
-  const rel = path.relative(resolvedPackDir, resolvedSkillPath);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) return true;
-
-  let cur = resolvedPackDir;
-  for (const part of rel.split(path.sep)) {
-    if (!part) continue;
-    cur = path.join(cur, part);
-    let st: fs.Stats;
-    try {
-      st = fs.lstatSync(cur);
-    } catch {
-      break; // Missing component: MISSING_SKILL_FILE covers it.
-    }
-    if (st.isSymbolicLink()) {
-      let target: string;
-      try {
-        target = path.resolve(path.dirname(cur), fs.readlinkSync(cur));
-      } catch {
-        return true; // Unreadable link: treat as unsafe.
-      }
-      if (escapesDir(resolvedPackDir, target)) return true;
-      if (fs.existsSync(target)) {
-        try {
-          if (escapesDir(packReal, fs.realpathSync(target))) return true;
-        } catch {
-          return true;
-        }
-      }
-    }
-  }
-
-  if (fs.existsSync(resolvedSkillPath)) {
-    try {
-      if (escapesDir(packReal, fs.realpathSync(resolvedSkillPath))) return true;
-    } catch {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Compile a custom denylist entry, semantically consistent with redactor.ts:
- * - `/regex/flags` form is parsed as an explicit regular expression;
- * - any other string is first tried as a regex source, and when invalid falls
- *   back to case-insensitive literal matching.
- */
-function compileDenylistPattern(pattern: string): RegExp {
-  const slashForm = /^\/([\s\S]+)\/([A-Za-z]*)$/.exec(pattern);
-  if (slashForm) {
-    try {
-      return new RegExp(slashForm[1]!, slashForm[2]!);
-    } catch {
-      return new RegExp(escapeRegex(pattern), "i");
-    }
-  }
-  try {
-    return new RegExp(pattern, "i");
-  } catch {
-    return new RegExp(escapeRegex(pattern), "i");
-  }
 }
 
 export function lintPack(packDir: string, opts?: LintOptions): LintResult {
@@ -753,8 +627,7 @@ export function lintPack(packDir: string, opts?: LintOptions): LintResult {
     }
 
     for (const ex of extraMatchers) {
-      ex.re.lastIndex = 0;
-      if (ex.re.test(content)) {
+      if (matchesDenylistPattern(content, ex.re)) {
         issues.push({
           severity: "error",
           code: "LEAK_CUSTOM_DENYLIST",
@@ -775,8 +648,4 @@ export function lintPack(packDir: string, opts?: LintOptions): LintResult {
       skillCount,
     },
   };
-}
-
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

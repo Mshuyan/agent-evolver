@@ -199,6 +199,7 @@ async function runEvolveInner(
     packDir,
     date: dateStr,
     collectedArcs: collectSummary.arcs,
+    transientIncidents: opts.dryRun ? collectSummary.incidents : undefined,
     totalSessionsOverride: collectSummary.sessionsCollected,
     dryRun: opts.dryRun,
   });

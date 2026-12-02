@@ -406,7 +406,9 @@ test("v0.5 project lint repair and one-project qualitative elevation persist lin
   fs.mkdirSync(dir);
   const { project, config } = enableProject(f.config, f.paths, { dir, publishMode: "review" });
   const privatePaths = resolveProjectPrivatePaths(f.paths, project.id);
-  appendJsonl(path.join(privatePaths.incidentsDir, DATE + ".jsonl"), incident("project-event", ["project-session"], { scope: "project", projectId: project.id }));
+  appendJsonl(path.join(privatePaths.incidentsDir, DATE + ".jsonl"), incident("project-event", ["project-session"], {
+    scope: "project", projectId: project.id, severity: "high",
+  }));
   let calls = 0;
   const result = await runProjectEvolve(config, f.paths, project, {
     mode: "daily", date: DATE, skipCollect: true,

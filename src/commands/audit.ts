@@ -7,18 +7,22 @@ import {
   classifyToolCall, classifyUserTurnOrigin, cleanUserText, isHumanUserTurn,
   isInternalEvolverSession, startsWithProtocolEnvelope,
 } from "../collect/normalize.js";
-import { compileDenylistPattern, containsHostMountPath, replaceKnownPath } from "../collect/redactor.js";
+import { containsHostMountPath, replaceKnownPath } from "../collect/redactor.js";
 import { getGlobalDenylistPatterns } from "../config.js";
 import { loadCandidates } from "../evolve/candidates.js";
 import { evaluateVersionEfficacy, loadRecentIncidents, loadRecentRetros, loadRecentScorecards } from "../evolve/eval.js";
-import { buildProjectEvolutionPrompt, collectCrossProjectSignals, evaluateProjectEfficacy } from "../evolve/project-evolver.js";
-import { buildEvolutionPrompt, MAX_EVOLUTION_PROMPT_CHARS } from "../evolve/prompts.js";
+import { buildProjectEvolutionPrompt, buildProjectReviewerPrompt, collectCrossProjectSignals, evaluateProjectEfficacy } from "../evolve/project-evolver.js";
+import {
+  buildEvolutionPrompt, buildLintRepairPrompt, buildReviewerPrompt, MAX_EVOLUTION_PROMPT_CHARS, selectPrioritizedIncidents,
+} from "../evolve/prompts.js";
 import { buildRunnerCliInvocation } from "../evolve/runners.js";
+import { compileDenylistPattern, matchesDenylistPattern } from "../pack/lint-shared.js";
+import { lintPack } from "../pack/lint.js";
 import { readManifest } from "../pack/manifest.js";
 import { extractProjectBlockBody, readProjectManifest, renderProjectCharterMarkdown } from "../pack/project-pack.js";
 import { expandTilde, resolveProjectPrivatePaths, resolveProjectRepoPaths, type EvolverPaths } from "../paths.js";
 import { checkSchedulerHealth } from "../sync/scheduler.js";
-import type { EvolverConfig, RedactedIncident } from "../types.js";
+import type { CandidateItem, EvolverConfig, EvolutionProposal, RedactedIncident, RunnerSpec } from "../types.js";
 import { findExecutable, planCliInvocation } from "../utils/proc.js";
 import { addDaysToDateString, formatDateInTimezone, isValidDateString } from "../utils/time.js";
 import type { DoctorCheck } from "./doctor.js";
@@ -107,7 +111,7 @@ function auditCollectedData(
       }
       // Exclude redaction labels from literal/regex checks.
       const unmasked = text.replace(/<(?:REDACTED:[^>]+|HOME|HOST_PATH|WORKSPACE_\d+|EMAIL|IP|INTERNAL_HOST)>/g, "");
-      if (denylist.some((pattern) => unmasked.search(pattern) !== -1)) {
+      if (denylist.some((pattern) => matchesDenylistPattern(unmasked, pattern))) {
         report("redaction-hygiene", location, "Global denylist match remains");
       }
     }
@@ -139,6 +143,36 @@ function promptIncidents(
     .map((incident) => [incident.id, incident])).values()];
 }
 
+/** Exercise representative proposal inputs without generating or applying a proposal. */
+function auditProposal(incidents: RedactedIncident[], candidates: CandidateItem[]): EvolutionProposal {
+  const findings: EvolutionProposal["l0ToL3Findings"] = selectPrioritizedIncidents(incidents).map((incident) => ({
+    mistakeClass: incident.inferredMistakeClass ?? incident.signalType,
+    l0Symptom: incident.summary,
+    l1ActionError: incident.contextExcerpt,
+    l2ProcessGap: "",
+    l3CognitiveRootCause: "",
+    severity: incident.severity,
+    evidenceIncidentIds: [incident.id],
+    recommendedAction: "no_change",
+  }));
+  for (const candidate of candidates.slice(0, 30)) {
+    findings.push({
+      mistakeClass: candidate.mistakeClass, l0Symptom: candidate.summary ?? "",
+      l1ActionError: "", l2ProcessGap: "", l3CognitiveRootCause: candidate.l3RootCause ?? "",
+      severity: candidate.severity, recommendedAction: "no_change",
+    });
+  }
+  return {
+    analysisSummary: "Read-only transport audit",
+    l0ToL3Findings: findings,
+    selfCritiquePass: { overfittingRisk: "high", sideEffectRisk: "high", leakageCheckPassed: false, missing: true, notes: "" },
+    bumpLevel: "none",
+    changelogBullets: [],
+    principleChanges: [],
+    skillUpdates: [],
+  };
+}
+
 export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPaths, opts: AuditOptions = {}) {
   const timezone = config.schedule.timezone;
   const date = opts.date ?? formatDateInTimezone(new Date(), timezone);
@@ -155,9 +189,13 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
   const runner = config.runner.primary;
   const command = buildRunnerCliInvocation(runner, "")?.command;
   const executable = command ? findExecutable(command) : null;
+  const reviewer = config.runner.reviewer ?? runner;
+  const reviewerCommand = buildRunnerCliInvocation(reviewer, "")?.command;
+  const reviewerExecutable = reviewerCommand === command ? executable : reviewerCommand ? findExecutable(reviewerCommand) : null;
+  const transportUnavailable = (command && !executable) || (reviewerCommand && !reviewerExecutable);
   let prompts = 0;
   let maxPromptChars = 0;
-  const checkPrompt = (location: string, build: () => string) => {
+  const checkPrompt = (location: string, build: () => string, review = false) => {
     try {
       const prompt = build();
       prompts++;
@@ -165,10 +203,11 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
       if (prompt.length > MAX_EVOLUTION_PROMPT_CHARS) {
         report("prompt-budget-and-transport", location, "Prompt exceeds the character budget");
       }
-      const invocation = buildRunnerCliInvocation(runner, prompt);
-      if (executable && invocation) {
+      const invocation = buildRunnerCliInvocation(review ? reviewer : runner, prompt);
+      const transport = review ? reviewerExecutable : executable;
+      if (transport && invocation) {
         try {
-          planCliInvocation(executable, invocation.args, invocation.windowsPrompt);
+          planCliInvocation(transport, invocation.args, invocation.windowsPrompt);
         } catch {
           report("prompt-budget-and-transport", location, "Prompt does not fit configured runner transport");
         }
@@ -179,46 +218,77 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
   };
 
   const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
-  const enabledProjects = (config.projects?.registered ?? []).filter((project) => project.enabled);
-  for (const mode of ["daily", "weekly"] as const) {
-    const days = mode === "weekly" ? 7 : 2;
-    if (fs.existsSync(path.join(packDir, "manifest.json"))) {
+  if (fs.existsSync(path.join(packDir, "manifest.json"))) {
+    const core = () => fs.readFileSync(path.join(packDir, "CORE.md"), "utf8");
+    const candidates = () => loadCandidates(paths.candidatesFile);
+    const incidents = (days: number) => promptIncidents(paths.incidentsDir, result.incidents, days, date, timezone);
+    const scorecard = () => evaluateVersionEfficacy({
+      config, paths, packDir, date, dryRun: true, collectedArcs: result.arcs, transientIncidents: result.incidents,
+    });
+    for (const mode of ["daily", "weekly"] as const) {
+      const days = mode === "weekly" ? 7 : 2;
       checkPrompt("global." + mode, () => buildEvolutionPrompt({
-        mode, date, coreMarkdown: fs.readFileSync(path.join(packDir, "CORE.md"), "utf8"),
-        manifest: readManifest(packDir),
-        incidents: promptIncidents(paths.incidentsDir, result.incidents, days, date, timezone),
-        candidates: loadCandidates(paths.candidatesFile),
-        scorecard: evaluateVersionEfficacy({
-          config, paths, packDir, date, dryRun: true, collectedArcs: result.arcs,
-        }),
+        mode, date, coreMarkdown: core(), manifest: readManifest(packDir),
+        incidents: incidents(days), candidates: candidates(), scorecard: scorecard(),
         recentScorecards: mode === "weekly" ? loadRecentScorecards(paths.evalsDir, date, days) : [],
         recentRetros: mode === "weekly" ? loadRecentRetros(paths.retrosDir, date, days) : [],
         crossProjectSignals: mode === "weekly" ? collectCrossProjectSignals(config, paths, date) : [],
       }));
     }
-    enabledProjects.forEach((project, i) => {
-      const { manifestFile, agentsMdFile } = resolveProjectRepoPaths(project.rootPath);
-      if (!fs.existsSync(manifestFile)) return;
-      const privatePaths = resolveProjectPrivatePaths(paths, project.id);
-      checkPrompt("project[" + i + "]." + mode, () => {
-        const manifest = readProjectManifest(manifestFile);
-        const coreMarkdown = (fs.existsSync(agentsMdFile)
-          ? extractProjectBlockBody(fs.readFileSync(agentsMdFile, "utf8")) : "") ||
-          renderProjectCharterMarkdown(project.name, manifest.packVersion, []);
-        return buildProjectEvolutionPrompt({
-          config, paths, project, mode, date, coreMarkdown, manifest,
-          incidents: promptIncidents(privatePaths.incidentsDir, result.projectIncidents?.[project.id] ?? [], days, date, timezone),
-          candidates: loadCandidates(privatePaths.candidatesFile),
-          scorecard: evaluateProjectEfficacy({ config, paths, project, date, dryRun: true, collectedArcs: result.arcs }),
-          recentScorecards: mode === "weekly" ? loadRecentScorecards(privatePaths.evalsDir, date, days) : [],
-          recentRetros: mode === "weekly" ? loadRecentRetros(privatePaths.retrosDir, date, days) : [],
-        });
+    checkPrompt("global.reviewer", () => {
+      const coreMarkdown = core();
+      return buildReviewerPrompt({
+        currentCore: coreMarkdown, stagedCore: coreMarkdown, stagedManifest: readManifest(packDir),
+        proposal: auditProposal(incidents(7), candidates()), scorecard: scorecard(),
       });
-    });
+    }, true);
+    checkPrompt("global.lint-repair", () => buildLintRepairPrompt({
+      mode: "daily", date, coreMarkdown: core(), manifest: readManifest(packDir),
+      originalProposal: auditProposal(incidents(7), candidates()),
+      lintIssues: lintPack(packDir, { extraDenylist: getGlobalDenylistPatterns(config) }).issues,
+    }));
   }
 
+  const enabledProjects = (config.projects?.registered ?? []).filter((project) => project.enabled);
+  enabledProjects.forEach((project, i) => {
+    const { manifestFile, agentsMdFile } = resolveProjectRepoPaths(project.rootPath);
+    if (!fs.existsSync(manifestFile)) return;
+    const privatePaths = resolveProjectPrivatePaths(paths, project.id);
+    const fresh = result.projectIncidents?.[project.id] ?? [];
+    const context = (days: number) => {
+      const manifest = readProjectManifest(manifestFile);
+      const coreMarkdown = (fs.existsSync(agentsMdFile)
+        ? extractProjectBlockBody(fs.readFileSync(agentsMdFile, "utf8")) : "") ||
+        renderProjectCharterMarkdown(project.name, manifest.packVersion, []);
+      return {
+        config, paths, project, date, coreMarkdown, manifest,
+        incidents: promptIncidents(privatePaths.incidentsDir, fresh, days, date, timezone),
+        candidates: loadCandidates(privatePaths.candidatesFile),
+        scorecard: evaluateProjectEfficacy({
+          config, paths, project, date, dryRun: true, collectedArcs: result.arcs, transientIncidents: fresh,
+        }),
+      };
+    };
+    const location = "project[" + i + "].";
+    for (const mode of ["daily", "weekly"] as const) {
+      const days = mode === "weekly" ? 7 : 2;
+      checkPrompt(location + mode, () => buildProjectEvolutionPrompt({
+        ...context(days), mode,
+        recentScorecards: mode === "weekly" ? loadRecentScorecards(privatePaths.evalsDir, date, days) : [],
+        recentRetros: mode === "weekly" ? loadRecentRetros(privatePaths.retrosDir, date, days) : [],
+      }));
+    }
+    checkPrompt(location + "reviewer", () => {
+      const { coreMarkdown, manifest, incidents, candidates, scorecard } = context(7);
+      return buildProjectReviewerPrompt({
+        currentCore: coreMarkdown, stagedCore: coreMarkdown, stagedManifest: manifest, scorecard, incidents, candidates,
+        proposal: auditProposal(incidents, candidates),
+      });
+    }, true);
+  });
+
   const scheduler = checkSchedulerHealth(config, { paths });
-  const preflightStatus = (command && !executable) || (scheduler.backend !== "none" && !scheduler.ok)
+  const preflightStatus = transportUnavailable || (scheduler.backend !== "none" && !scheduler.ok)
     ? "warn" : scheduler.backend === "none" ? "info" : "ok";
   const violationCounts = new Map<CheckName, number>();
   for (const item of violations) violationCounts.set(item.check, (violationCounts.get(item.check) ?? 0) + 1);
@@ -227,6 +297,8 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
       return {
         name, status: preflightStatus,
         detail: "runner=" + runner.adapter + (command ? executable ? " (found)" : " (not found)" : "") +
+          (config.runner.reviewer ? "; reviewer=" + reviewer.adapter +
+          (reviewerCommand ? reviewerExecutable ? " (found)" : " (not found)" : "") : "") +
           "; scheduler backend=" + scheduler.backend + (scheduler.backend === "none" ? "" : scheduler.ok ? " (healthy)" : " (unhealthy)"),
       };
     }
@@ -235,7 +307,7 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
       name,
       status: count ? "fail" : name === "prompt-budget-and-transport" && !prompts ? "info" : "ok",
       detail: count + " violation(s)" + (name === "prompt-budget-and-transport"
-        ? "; " + prompts + " prompt(s) built" + (command && !executable ? "; transport unavailable" : "") : ""),
+        ? "; " + prompts + " prompt(s) built" + (transportUnavailable ? "; transport unavailable" : "") : ""),
     };
   });
   return {

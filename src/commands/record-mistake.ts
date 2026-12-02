@@ -100,7 +100,7 @@ export function recordMistake(opts: RecordMistakeOptions): RedactedIncident {
     severity,
     summary,
     contextExcerpt,
-    suspectedOverridePrincipleId: opts.suspectedPrincipleId,
+    violatedPrincipleId: opts.suspectedPrincipleId,
     createdAt: occurredAt,
     occurredAt,
     inferredMistakeClass: inferMistakeClass("MANUAL_RECORD", contextExcerpt),

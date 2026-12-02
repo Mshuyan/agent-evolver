@@ -246,9 +246,10 @@ const isProtectedIncident = (incident: RedactedIncident) =>
 
 function compactIncident(incident: RedactedIncident, excerptLimit: number) {
   const { id, signalType, severity, occurredAt, createdAt, sessionIds, sources,
-    suspectedOverridePrincipleId, inferredMistakeClass, summary, contextExcerpt } = incident;
+    suspectedOverridePrincipleId, violatedPrincipleId, inferredMistakeClass, summary, contextExcerpt } = incident;
   return { id, signalType, severity, occurredAt: occurredAt ?? createdAt, sessionIds, sources,
-    suspectedOverridePrincipleId, inferredMistakeClass, summary, contextExcerpt: contextExcerpt.slice(0, excerptLimit) };
+    suspectedOverridePrincipleId: signalType === "MANUAL_RECORD" ? undefined : suspectedOverridePrincipleId,
+    violatedPrincipleId, inferredMistakeClass, summary, contextExcerpt: contextExcerpt.slice(0, excerptLimit) };
 }
 
 type PromptIncident = ReturnType<typeof compactIncident>;
@@ -333,29 +334,41 @@ function boundedPromptJson(value: unknown, limit: number): string {
   return (array ? "[" : "{") + parts.join(",") + (array ? "]" : "}");
 }
 
-export function buildBudgetedEvolutionPrompt(
-  incidents: RedactedIncident[],
-  render: (selected: PromptIncident[], data: {
-    text: (value: string) => string;
-    json: (value: unknown) => string;
-  }) => string,
+interface PromptBudget {
+  text: (value: string) => string;
+  json: (value: unknown) => string;
+}
+
+/** Fit dynamic sections without slicing the rendered instructions or breaking embedded JSON. */
+export function buildBudgetedPrompt(
+  render: (data: PromptBudget, maxPromptChars: number) => string | null,
+  maxPromptChars = MAX_EVOLUTION_PROMPT_CHARS,
 ): string {
-  const reserved = Math.min(5_000, JSON.stringify(
-    selectPrioritizedIncidents(incidents.filter(isProtectedIncident)).map((item) => compactIncident(item, 160)),
-  ).length);
-  for (const limit of [Infinity, 4_000, 2_000, 1_000, 500, 160]) {
+  for (const limit of [Infinity, 4_000, 2_000, 1_000, 500, 160, 64, 16]) {
     const data = {
       text: (value: string) => clipPromptText(value, limit),
       json: (value: unknown) => boundedPromptJson(value, limit),
     };
-    const base = render([], data);
-    if (base.length + reserved + 32 > MAX_EVOLUTION_PROMPT_CHARS && limit !== 160) continue;
-    // The allowance also covers the changing count in the rendered heading.
-    const selected = fitIncidentsToPromptBudget(incidents, base.length - 2, MAX_EVOLUTION_PROMPT_CHARS - 32);
-    const prompt = render(selected, data);
-    if (prompt.length <= MAX_EVOLUTION_PROMPT_CHARS) return prompt;
+    const prompt = render(data, maxPromptChars);
+    if (prompt !== null && prompt.length <= maxPromptChars) return prompt;
   }
-  throw new Error("Evolution prompt's fixed content exceeds the character budget");
+  throw new Error("Prompt's fixed content exceeds the character budget");
+}
+
+export function buildBudgetedEvolutionPrompt(
+  incidents: RedactedIncident[],
+  render: (selected: PromptIncident[], data: PromptBudget) => string,
+): string {
+  const reserved = Math.min(5_000, JSON.stringify(
+    selectPrioritizedIncidents(incidents.filter(isProtectedIncident)).map((item) => compactIncident(item, 160)),
+  ).length);
+  return buildBudgetedPrompt((data, maxPromptChars) => {
+    const base = render([], data);
+    if (base.length + reserved + 32 > maxPromptChars) return null;
+    // Also allow for the changing count in the evidence heading.
+    const selected = fitIncidentsToPromptBudget(incidents, base.length - 2, maxPromptChars - 32);
+    return render(selected, data);
+  });
 }
 
 export function buildEvolutionPrompt(ctx: PromptContext): string {
@@ -548,14 +561,14 @@ export interface LintRepairContext {
 }
 
 export function buildLintRepairPrompt(ctx: LintRepairContext): string {
-  return [
-    "# Lint repair — " + ctx.mode + " / " + ctx.date + "\n" + INTERNAL_EVOLVER_MARKER,
+  return buildBudgetedPrompt((data) => [
+    "# Lint repair — " + ctx.mode + " / " + data.text(ctx.date) + "\n" + INTERNAL_EVOLVER_MARKER,
     "仅修正下列 lint 问题。压缩超预算卡片、移除泄露词、替换冗长小节、补齐 触发/动作/反模式/自检。保留变更对象、操作、证据与版本意图，不添加无关变更。仅返回完整合法 JSON 提案。",
-    "## Lint issues\n" + JSON.stringify(ctx.lintIssues),
-    "## Original proposal\n" + JSON.stringify(ctx.originalProposal),
-    "## Current CORE.md\n" + ctx.coreMarkdown,
-    "## Current manifest\n" + JSON.stringify(ctx.manifest),
-  ].join("\n\n");
+    "## Lint issues\n" + data.json(ctx.lintIssues),
+    "## Original proposal\n" + data.json(ctx.originalProposal),
+    "## Current CORE.md\n" + data.text(ctx.coreMarkdown),
+    "## Current manifest\n" + data.json(ctx.manifest),
+  ].join("\n\n"));
 }
 
 /** A lint repair cannot add operations or rewrite the evidence used by the promotion gate. */
@@ -590,38 +603,38 @@ export interface ReviewerPromptContext {
 
 /**
  * Build the independent adversarial review prompt: the reviewer sees the
- * current vs staged CORE.md, the staged manifest, the full proposal and the
+ * current vs staged CORE.md, the staged manifest, the proposal and the
  * efficacy scorecard, and must answer with a strict JSON verdict.
  */
 export function buildReviewerPrompt(ctx: ReviewerPromptContext): string {
-  return `你是一名独立对抗审校员（Reviewer），与提案生成模型完全隔离。你的职责是对即将发版的方法论包变更做红队审查：宁可错杀（fail-closed），不可放过泄露、过拟合或指导丢失。
+  return buildBudgetedPrompt((data) => `你是一名独立对抗审校员（Reviewer），与提案生成模型完全隔离。你的职责是对即将发版的方法论包变更做红队审查：宁可错杀（fail-closed），不可放过泄露、过拟合或指导丢失。
 ${INTERNAL_EVOLVER_MARKER}
 
 ## 审查输入
 
 ### 当前线上 CORE.md
 \`\`\`markdown
-${ctx.currentCore}
+${data.text(ctx.currentCore)}
 \`\`\`
 
 ### 暂存（待发版）CORE.md
 \`\`\`markdown
-${ctx.stagedCore}
+${data.text(ctx.stagedCore)}
 \`\`\`
 
 ### 暂存 manifest.json
 \`\`\`json
-${JSON.stringify(ctx.stagedManifest, null, 2)}
+${data.json(ctx.stagedManifest)}
 \`\`\`
 
 ### 演进提案
 \`\`\`json
-${JSON.stringify(ctx.proposal, null, 2)}
+${data.json(ctx.proposal)}
 \`\`\`
 
 ### 今日版本效果评分卡
 \`\`\`json
-${JSON.stringify(ctx.scorecard, null, 2)}
+${data.json(ctx.scorecard)}
 \`\`\`
 
 ## 逐项审查清单
@@ -642,8 +655,8 @@ ${JSON.stringify(ctx.scorecard, null, 2)}
   "warnings": ["不阻塞但需要人工注意的问题"],
   "notes": "总体审查结论"
 }
-存在任何阻塞问题时 approved 必须为 false 并列出 blockingIssues；无法判断时倾向拒绝。
-`;
+存在任何阻塞问题时 approved 必须为 false 并列出 blockingIssues；若因输入裁剪或证据不足而无法判断，必须拒绝。
+`);
 }
 
 /**

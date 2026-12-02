@@ -10,6 +10,9 @@ import type {
   EvolverConfig,
   HardenSuggestion,
   NormalizedArc,
+  NormalizedSession,
+  PackManifest,
+  TargetName,
   PrincipleVerdict,
   RedactedIncident,
   RollbackDecision,
@@ -17,7 +20,7 @@ import type {
 } from "../types.js";
 import { readJson, readJsonl, writeJsonAtomic } from "../utils/fs.js";
 import { compareSemverStrings, gitListSemverTags, isGitRepo } from "../utils/git.js";
-import { formatDateInTimezone, isValidDateString } from "../utils/time.js";
+import { addDaysToDateString, formatDateInTimezone, isValidDateString } from "../utils/time.js";
 
 const MS_PER_DAY = 24 * 3600 * 1000;
 
@@ -38,43 +41,25 @@ export interface EvalOptions {
   now?: Date | string | number;
   collectedArcs?: NormalizedArc[];
   totalSessionsOverride?: number;
+  transientIncidents?: RedactedIncident[];
   /** When true, compute the scorecard but NEVER persist metrics/version-evals/<date>.json. */
   dryRun?: boolean;
 }
 
-/**
- * Compute UTC epoch ms corresponding to 23:59:59.999 of `dateStr` in `timeZone`
- * (gracefully falling back to UTC when `timeZone` is omitted or invalid).
- */
-function endOfDateInTimezoneMs(dateStr: string, timeZone?: string): number {
-  const utcEnd = Date.parse(`${dateStr}T23:59:59.999Z`);
-  if (!timeZone || !Number.isFinite(utcEnd)) return utcEnd;
-  try {
-    const noonUtc = Date.parse(`${dateStr}T12:00:00.000Z`);
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-    }).formatToParts(new Date(noonUtc));
-    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? "0");
-    const asUtc = Date.UTC(
-      get("year"),
-      get("month") - 1,
-      get("day"),
-      get("hour"),
-      get("minute"),
-      get("second")
-    );
-    const offsetMs = asUtc - noonUtc;
-    return utcEnd - offsetMs;
-  } catch {
-    return utcEnd;
+/** Last millisecond of a local day, including daylight-saving transitions. */
+export function endOfDateInTimezoneMs(date: string, timezone: string): number {
+  const tomorrow = addDaysToDateString(date, 1);
+  const utcMidnight = Date.parse(tomorrow + "T00:00:00.000Z");
+  let lo = utcMidnight - MS_PER_DAY;
+  let hi = utcMidnight + MS_PER_DAY;
+  // Find the first instant of the next local date. The offset at noon can
+  // differ from the offset at midnight on daylight-saving transition days.
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (formatDateInTimezone(new Date(mid), timezone) < tomorrow) lo = mid + 1;
+    else hi = mid;
   }
+  return lo - 1;
 }
 
 export function loadRecentIncidents(
@@ -191,46 +176,81 @@ function skillReadKey(read: string): string {
   return last.replace(/\.md$/i, "");
 }
 
+export function uniqueIncidents(incidents: RedactedIncident[]): RedactedIncident[] {
+  return [...new Map(incidents.map((incident) => [incident.id, incident])).values()];
+}
+
 export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
   const now = opts.now !== undefined ? new Date(opts.now) : new Date();
-  const todayStr = formatDateInTimezone(now, opts.config.schedule.timezone);
-  const dateStr = opts.date ?? todayStr;
-  const manifest = fs.existsSync(path.join(opts.packDir, "manifest.json"))
-    ? readManifest(opts.packDir)
-    : null;
+  const timezone = opts.config.schedule.timezone;
+  const today = formatDateInTimezone(now, timezone);
+  const date = opts.date ?? today;
+  const refNowMs = date === today ? now.getTime() : endOfDateInTimezoneMs(date, timezone);
+  const manifest = fs.existsSync(path.join(opts.packDir, "manifest.json")) ? readManifest(opts.packDir) : null;
 
   const deployments = loadDeployments(opts.paths.deploymentsFile);
-  const host = os.hostname();
-  let latestHostDeploy: DeploymentRecord | undefined;
-  for (let i = deployments.length - 1; i >= 0; i--) {
-    if (deployments[i]!.host === host) {
-      latestHostDeploy = deployments[i];
-      break;
-    }
-  }
-  const latestDeploy = latestHostDeploy ?? deployments[deployments.length - 1];
-  // activeVersion: prefer this host's latest real deployment record; fall back
-  // to the local manifest version only when this host never deployed.
+  const host = os.hostname().toLowerCase();
+  const deployed = deployments.filter((record) => Date.parse(record.deployedAt) <= refNowMs);
+  const latestHostDeploy = deployed.findLast((record) => record.host?.trim().toLowerCase() === host);
   const activeVersion = latestHostDeploy?.version ?? manifest?.packVersion ?? null;
+  const latestDeploy = latestHostDeploy ?? deployed.at(-1);
+  const startDate = addDaysToDateString(date, -6);
+  const incidents = uniqueIncidents([
+    ...loadRecentIncidents(opts.paths.incidentsDir, 7, date, timezone),
+    ...(opts.transientIncidents ?? []),
+  ]).filter((incident) => incident.date >= startDate && incident.date <= date && incident.scope !== "project");
 
-  const recentIncidents = loadRecentIncidents(opts.paths.incidentsDir, 7, dateStr)
-    .filter((incident) => incident.signalType !== "SESSION_REVIEW_SAMPLE");
-  const dayIncidents = recentIncidents.filter((inc) => inc.date === dateStr);
-
-  // Build unique session inventory from arcs if supplied, otherwise from incidents
   const sessionVersions = new Map<string, string | null>();
-  if (opts.collectedArcs) {
-    for (const arc of opts.collectedArcs) {
-      for (const s of arc.sessions) {
-        sessionVersions.set(s.sessionId, s.effectiveVersion ?? arc.effectiveVersion);
-      }
+  for (const arc of opts.collectedArcs ?? []) {
+    for (const session of arc.sessions) {
+      sessionVersions.set(session.sessionId, session.effectiveVersion ?? arc.effectiveVersion);
     }
   }
-  for (const inc of dayIncidents) {
+
+  const scorecard = computeVersionScorecardCore({
+    config: opts.config, date, now, refNowMs, manifest, deployments, activeVersion,
+    deployedTargets: latestDeploy?.targets ?? [], incidents, sessionVersions,
+    scannedSessions: (opts.collectedArcs ?? []).flatMap((arc) => arc.sessions),
+    totalSessionsOverride: opts.totalSessionsOverride, totalArcsScanned: opts.collectedArcs?.length,
+    listRollbackVersions: () => isGitRepo(opts.packDir) ? gitListSemverTags(opts.packDir) : [],
+  });
+  if (!opts.dryRun) writeJsonAtomic(path.join(opts.paths.evalsDir, date + ".json"), scorecard);
+  return scorecard;
+}
+
+interface VersionScorecardCoreOptions {
+  config: EvolverConfig;
+  date: string;
+  now: Date;
+  refNowMs: number;
+  manifest: Pick<PackManifest, "principles" | "updatedAt"> | null;
+  deployments: DeploymentRecord[];
+  activeVersion: string | null;
+  deployedTargets: TargetName[];
+  incidents: RedactedIncident[];
+  sessionVersions: ReadonlyMap<string, string | null>;
+  scannedSessions: NormalizedSession[];
+  totalSessionsOverride?: number;
+  totalArcsScanned?: number;
+  listRollbackVersions: () => string[];
+}
+
+/** Score scoped input with the same efficacy and rollback policy for every pack. */
+export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): VersionScorecard {
+  const { manifest, deployments, activeVersion, refNowMs, date: dateStr } = opts;
+  const cutoff24hMs = refNowMs - MS_PER_DAY;
+  const evidence = opts.incidents
+    .filter((inc) => inc.signalType !== "SESSION_REVIEW_SAMPLE")
+    .map((inc) => ({
+      inc,
+      occurrenceMs: Date.parse(inc.occurredAt || inc.createdAt || (inc.date + "T12:00:00.000Z")),
+      mistakeClass: inc.inferredMistakeClass || inferMistakeClass(inc.signalType, inc.contextExcerpt || inc.summary),
+    }));
+  const dayIncidents = evidence.filter(({ inc }) => inc.date === dateStr);
+  const sessionVersions = new Map(opts.sessionVersions);
+  for (const { inc } of dayIncidents) {
     for (const sid of inc.sessionIds) {
-      if (!sessionVersions.has(sid)) {
-        sessionVersions.set(sid, inc.effectiveVersion);
-      }
+      if (!sessionVersions.get(sid)) sessionVersions.set(sid, inc.effectiveVersion);
     }
   }
 
@@ -250,61 +270,50 @@ export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
   const overrideSessionsByPrinciple = new Map<string, Set<string>>();
   const recent24hOverrideSessionsByPrinciple = new Map<string, Set<string>>();
 
-  // Anchor rolling 24h window and daysObserved to actual wall-clock `now` when
-  // evaluating today's date in `schedule.timezone` (preventing UTC+N timezones
-  // from pushing cutoff24hMs into the future), or true local end-of-day for past dates.
-  const refNowMs =
-    dateStr === todayStr
-      ? now.getTime()
-      : endOfDateInTimezoneMs(dateStr, opts.config.schedule.timezone);
-  // Fixed: the immediate rollback window is strictly 24h (was mistakenly 48h).
-  const cutoff24hMs = refNowMs - 24 * 3600 * 1000;
-
-  // First-deployment timestamp per principle, used to validate that an override
-  // actually happened AFTER the principle was first deployed on this host.
-  const firstDeployMsByPrinciple = new Map<string, number | null>();
-  for (const p of manifest?.principles ?? []) {
-    const fd = deployments.find((d) => d.version === p.introducedIn);
-    const ms = fd ? Date.parse(fd.deployedAt) : NaN;
-    firstDeployMsByPrinciple.set(p.id, Number.isFinite(ms) ? ms : null);
-  }
-
-  for (const inc of recentIncidents) {
-    if (inc.date === dateStr) {
-      // Aggregate by inferred mistake class (deterministic detector fallback),
-      // not by raw signal type.
-      const mistakeClass =
-        inc.inferredMistakeClass ||
-        inferMistakeClass(inc.signalType, inc.contextExcerpt || inc.summary);
-      mistakeClassCounts[mistakeClass] = (mistakeClassCounts[mistakeClass] ?? 0) + 1;
-      if (inc.severity === "high") highSeverityCount++;
-      if (inc.signalType === "USER_CORRECTION") {
-        userCorrectionCount++;
-        if (OVER_CONSERVATIVE_RE.test(`${inc.summary} ${inc.contextExcerpt}`)) {
-          for (const sid of inc.sessionIds) overConservativeSessions.add(sid);
-        }
+  const principles = manifest?.principles ?? [];
+  const firstDeployMsByPrinciple = new Map<string, number>();
+  for (const p of principles) {
+    // A host may first receive the principle as part of a later pack version.
+    for (const deployment of deployments) {
+      if (compareSemverStrings(deployment.version, p.introducedIn) < 0) continue;
+      const ms = Date.parse(deployment.deployedAt);
+      if (Number.isFinite(ms)) {
+        firstDeployMsByPrinciple.set(p.id, Math.min(ms, firstDeployMsByPrinciple.get(p.id) ?? Infinity));
       }
     }
-
-    if (inc.suspectedOverridePrincipleId) {
-      const pid = inc.suspectedOverridePrincipleId;
-      const setAll = overrideSessionsByPrinciple.get(pid) ?? new Set<string>();
-      for (const sid of inc.sessionIds) setAll.add(sid);
-      overrideSessionsByPrinciple.set(pid, setAll);
-
-      // Fixed: compare against the REAL occurrence time (occurredAt), not the
-      // collection write time (createdAt), and require the override to happen
-      // after the principle's first deployment when a deployment record exists.
-      const incMs = Date.parse(
-        inc.occurredAt || inc.createdAt || `${inc.date}T12:00:00.000Z`
-      );
-      const firstDeployMs = firstDeployMsByPrinciple.get(pid) ?? null;
-      const afterFirstDeploy = firstDeployMs === null || incMs >= firstDeployMs;
-      if (Number.isFinite(incMs) && incMs >= cutoff24hMs && afterFirstDeploy) {
-        const set24 = recent24hOverrideSessionsByPrinciple.get(pid) ?? new Set<string>();
-        for (const sid of inc.sessionIds) set24.add(sid);
-        recent24hOverrideSessionsByPrinciple.set(pid, set24);
+  }
+  const wasExposed = ({ inc, occurrenceMs }: typeof evidence[number], p: PackManifest["principles"][number]) => {
+    const firstDeployMs = firstDeployMsByPrinciple.get(p.id);
+    return (firstDeployMs === undefined || occurrenceMs >= firstDeployMs) &&
+      (!inc.effectiveVersion || compareSemverStrings(inc.effectiveVersion, p.introducedIn) >= 0);
+  };
+  const principlesById = new Map(principles.map((p) => [p.id, p]));
+  const addOverrideSessions = (map: Map<string, Set<string>>, pid: string, ids: string[]) => {
+    const set = map.get(pid) ?? new Set<string>();
+    for (const id of ids) set.add(id);
+    map.set(pid, set);
+  };
+  for (const { inc, mistakeClass } of dayIncidents) {
+    mistakeClassCounts[mistakeClass] = (mistakeClassCounts[mistakeClass] ?? 0) + 1;
+    if (inc.severity === "high") highSeverityCount++;
+    if (inc.signalType === "USER_CORRECTION") {
+      userCorrectionCount++;
+      if (OVER_CONSERVATIVE_RE.test(inc.summary + " " + inc.contextExcerpt)) {
+        for (const sid of inc.sessionIds) overConservativeSessions.add(sid);
       }
+    }
+  }
+  for (const item of evidence) {
+    const { inc, occurrenceMs } = item;
+    const pid = inc.suspectedOverridePrincipleId;
+    // Legacy manual records used this field for violations, not user overrides.
+    if (inc.signalType === "MANUAL_RECORD" || !pid || occurrenceMs > refNowMs) continue;
+    const principle = principlesById.get(pid);
+    if (principle && !wasExposed(item, principle)) continue;
+    addOverrideSessions(overrideSessionsByPrinciple, pid, inc.sessionIds);
+    // Immediate rollback requires occurrence time, not collection time.
+    if (inc.occurredAt && occurrenceMs >= cutoff24hMs) {
+      addOverrideSessions(recent24hOverrideSessionsByPrinciple, pid, inc.sessionIds);
     }
   }
 
@@ -315,25 +324,21 @@ export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
 
   // Full-lifecycle four-dimension audit extras derived from scanned sessions.
   const skillReadCounts: Record<string, number> = {};
-  let scannedSessionCount = 0;
+  const scannedSessionCount = opts.scannedSessions.length;
   let totalTurns = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let sawTokenUsage = false;
-  for (const arc of opts.collectedArcs ?? []) {
-    for (const s of arc.sessions) {
-      scannedSessionCount++;
-      totalTurns += s.turns.length;
-      for (const read of s.skillReads ?? []) {
-        const key = skillReadKey(read);
-        if (!key) continue;
-        skillReadCounts[key] = (skillReadCounts[key] ?? 0) + 1;
-      }
-      if (s.tokenUsage) {
-        sawTokenUsage = true;
-        totalInputTokens += s.tokenUsage.input ?? 0;
-        totalOutputTokens += s.tokenUsage.output ?? 0;
-      }
+  for (const session of opts.scannedSessions) {
+    totalTurns += session.turns.length;
+    for (const read of session.skillReads ?? []) {
+      const key = skillReadKey(read);
+      if (key) skillReadCounts[key] = (skillReadCounts[key] ?? 0) + 1;
+    }
+    if (session.tokenUsage) {
+      sawTokenUsage = true;
+      totalInputTokens += session.tokenUsage.input ?? 0;
+      totalOutputTokens += session.tokenUsage.output ?? 0;
     }
   }
 
@@ -342,45 +347,36 @@ export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
   const immediateOffenders: string[] = [];
   const windowedOffenders: string[] = [];
 
-  for (const p of manifest?.principles ?? []) {
-    const firstDeploy = deployments.find((d) => d.version === p.introducedIn);
-    const introMs = Date.parse(firstDeploy?.deployedAt ?? manifest?.updatedAt ?? "");
+  for (const p of principles) {
+    const introMs = firstDeployMsByPrinciple.get(p.id) ?? Date.parse(manifest?.updatedAt ?? "");
     const daysObserved = Number.isFinite(introMs)
       ? Math.max(0, Math.floor((refNowMs - introMs) / MS_PER_DAY))
       : 0;
 
     // Count sessions attributed to versions >= p.introducedIn
     const seenSessions = new Set<string>();
-    for (const [sid, ver] of sessionVersions) {
+    for (const [sid, ver] of opts.sessionVersions) {
       if (ver && compareSemverStrings(ver, p.introducedIn) >= 0) {
         seenSessions.add(sid);
       }
     }
-    for (const inc of recentIncidents) {
-      if (
-        inc.effectiveVersion &&
-        compareSemverStrings(inc.effectiveVersion, p.introducedIn) >= 0
-      ) {
-        for (const sid of inc.sessionIds) seenSessions.add(sid);
-      }
-    }
-    const relevantSessions = seenSessions.size;
-
     const overrideCount = overrideSessionsByPrinciple.get(p.id)?.size ?? 0;
     const overrideRecent = recent24hOverrideSessionsByPrinciple.get(p.id)?.size ?? 0;
-
-    // Fixed: precise mistake-class matching via the deterministic detector
-    // contract. The old `signalType === targetMistakeClass` comparison could
-    // never match (signal types are UPPER_SNAKE, classes are kebab/snake words),
-    // which made the windowed-convergence rollback branch dead code.
     let targetRepeatCount = 0;
     const targetRepeatSessions = new Set<string>();
-    for (const inc of recentIncidents) {
-      if (matchesTargetMistakeClass(inc.signalType, inc.inferredMistakeClass, p.targetMistakeClass)) {
+    for (const item of evidence) {
+      const { inc, mistakeClass, occurrenceMs } = item;
+      if (occurrenceMs > refNowMs || !wasExposed(item, p)) continue;
+      for (const sid of inc.sessionIds) {
+        if (inc.effectiveVersion) seenSessions.add(sid);
+      }
+      if (inc.violatedPrincipleId === p.id ||
+          matchesTargetMistakeClass(inc.signalType, mistakeClass, p.targetMistakeClass)) {
         targetRepeatCount++;
         for (const sid of inc.sessionIds) targetRepeatSessions.add(sid);
       }
     }
+    const relevantSessions = seenSessions.size;
     const positiveEvidenceCount =
       relevantSessions > 0 && targetRepeatCount === 0 ? 1 : 0;
 
@@ -425,7 +421,7 @@ export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
           mechanism: "lint",
           description: `Active principle ${p.id} (${p.title}) targets mistake class "${p.targetMistakeClass}", which recurred ${targetRepeatCount} times across ${targetRepeatSessions.size} independent sessions in the lookback window. Replace reliance on prose with a deterministic mechanism (hook/lint/script/CI) that enforces the same check automatically.`,
           relatedPrincipleId: p.id,
-          createdAt: new Date().toISOString(),
+          createdAt: opts.now.toISOString(),
         });
       } else if (overrideCount >= 2) {
         verdict = "demote";
@@ -449,17 +445,9 @@ export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
     });
   }
 
-  let targetRollbackVersion: string | null = null;
-  if (
-    (immediateOffenders.length > 0 || windowedOffenders.length > 0) &&
-    activeVersion &&
-    isGitRepo(opts.packDir)
-  ) {
-    const tags = gitListSemverTags(opts.packDir).filter(
-      (t) => compareSemverStrings(t, `v${activeVersion}`) < 0
-    );
-    targetRollbackVersion = tags[tags.length - 1] ?? null;
-  }
+  const targetRollbackVersion = activeVersion && (immediateOffenders.length || windowedOffenders.length)
+    ? opts.listRollbackVersions().filter((version) => compareSemverStrings(version, activeVersion) < 0).at(-1) ?? null
+    : null;
 
   const shouldRollback =
     (immediateOffenders.length > 0 || windowedOffenders.length > 0) &&
@@ -482,17 +470,19 @@ export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
         tier: "none",
         targetVersion: null,
         offendingPrincipleIds: [],
-        reason: "Within acceptable efficacy and side-effect thresholds",
+        reason: immediateOffenders.length || windowedOffenders.length
+          ? "Regression detected but no older rollback version is available"
+          : "Within acceptable efficacy and side-effect thresholds",
       };
 
-  const scorecard: VersionScorecard = {
+  return {
     date: dateStr,
     activeVersion,
     totalSessionsScanned: opts.totalSessionsOverride ?? sessionVersions.size,
-    totalArcsScanned: opts.collectedArcs?.length ?? dayIncidents.length,
+    totalArcsScanned: opts.totalArcsScanned ?? new Set(dayIncidents.map(({ inc }) => inc.arcId)).size,
     totalIncidents: dayIncidents.length,
     reach: {
-      deployedTargets: latestDeploy?.targets ?? [],
+      deployedTargets: opts.deployedTargets,
       sessionsAttributedToLatest: latestCount,
       sessionsAttributedToOlder: olderCount,
       sessionsUnattributed: unattributedCount,
@@ -515,10 +505,4 @@ export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
     rollbackDecision,
     ...(hardenSuggestions.length > 0 ? { hardenSuggestions } : {}),
   };
-
-  // dryRun must never write metrics/version-evals/<date>.json.
-  if (!opts.dryRun) {
-    writeJsonAtomic(path.join(opts.paths.evalsDir, `${dateStr}.json`), scorecard);
-  }
-  return scorecard;
 }

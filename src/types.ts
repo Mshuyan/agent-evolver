@@ -318,6 +318,8 @@ export interface RedactedIncident {
   severity: "normal" | "high";
   summary: string;
   contextExcerpt: string;
+  /** Explicitly violated principle, not a user override. */
+  violatedPrincipleId?: string;
   suspectedOverridePrincipleId?: string;
   createdAt: string;
   /** Real session/Arc occurrence time, as opposed to the collection write time `createdAt`. */

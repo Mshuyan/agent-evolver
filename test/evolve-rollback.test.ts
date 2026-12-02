@@ -270,7 +270,7 @@ test("end-to-end daily evolve: lint rejects leaky proposal, auto-publishes valid
     assert.ok(fs.readFileSync(paths.claudeRulesFile, "utf8").includes("P-VERF-03"));
 
     // 5. Simulate 2 independent sessions after v1.1.0 deployment where users override P-VERF-03
-    const afterIso = new Date(Date.now() + 2000).toISOString();
+    const afterIso = new Date().toISOString();
     const makeOverrideSession = (id: string) =>
       [
         JSON.stringify({
