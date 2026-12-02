@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { EvolverBridgeOptions } from "./evolver-bridge.ts";
+import type { EvolverBridgeOptions } from "./types.ts";
 
 const JS = /\.[cm]?js$/i;
 const BATCH = /\.(cmd|bat)$/i;

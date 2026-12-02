@@ -9,7 +9,7 @@ import {
   runLogEntrySchema, subscribeResultSchema, workspaceSchema, type EvolverInspectResult, type ProviderCatalog,
 } from "../shared/contracts.ts";
 import { cliFlag, resolveDataHome, runCliJson } from "./cli-process.ts";
-import type { EvolverBridgeOptions, PaseoApi } from "./evolver-bridge.ts";
+import type { EvolverBridgeOptions, PaseoApi } from "./types.ts";
 
 type ConfigGet = z.infer<typeof evolverConfigGetRpc.output>;
 type ConfigSave = z.infer<typeof evolverConfigSaveRpc.output>;

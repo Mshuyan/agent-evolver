@@ -1,3 +1,5 @@
+import { isCaseInsensitivePath } from "../utils/platform.js";
+
 export interface RedactOptions {
   homeDir: string;
   workspaceRoots?: string[];
@@ -62,7 +64,7 @@ const slashPath = (value: string) => value.replace(/[/\\]+/g, "/").replace(/\/+$
 function pathPrefixPattern(prefix: string, suffix: string): RegExp {
   const escaped = slashPath(prefix).split("/").map((part) =>
     part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[/\\\\]+");
-  const flags = process.platform === "win32" || /^[a-z]:/i.test(prefix) ? "gi" : "g";
+  const flags = isCaseInsensitivePath(prefix) ? "gi" : "g";
   return new RegExp(PATH_START + escaped + suffix, flags);
 }
 
@@ -76,7 +78,7 @@ function projectRelativePaths(input: string, projectRoot: string, workspaceRoots
   const root = slashPath(projectRoot);
   if (!root) return { input, workspaceRoots };
   const key = (value: string) =>
-    process.platform === "win32" || /^[a-z]:/i.test(root) ? value.toLowerCase() : value;
+    isCaseInsensitivePath(root) ? value.toLowerCase() : value;
   return {
     input: input.replace(pathPrefixPattern(root, "[/\\\\]+"), "").replace(pathPrefixPattern(root, PATH_END), "."),
     workspaceRoots: workspaceRoots.map(slashPath).filter((candidate) => key(candidate) !== key(root))

@@ -1,4 +1,5 @@
 import { execFileSync, type ExecFileSyncOptions, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
+import { getEnvCaseInsensitive, isWindows } from "./platform.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -20,27 +21,21 @@ function isFile(candidate: string, executable = false): boolean {
   }
 }
 
-function envValue(env: NodeJS.ProcessEnv, key: string, platform: NodeJS.Platform): string | undefined {
-  if (platform !== "win32") return env[key];
-  const actual = Object.keys(env).sort().find((name) => name.toUpperCase() === key.toUpperCase());
-  return actual === undefined ? undefined : env[actual];
-}
-
 export function findExecutable(cmd: string, opts?: ExecutableOptions): string | null {
   if (!cmd) return null;
   const platform = opts?.platform ?? process.platform;
-  const windows = platform === "win32";
+  const windows = isWindows(platform);
   const extensions = windows
-    ? (opts?.pathExt ?? envValue(process.env, "PATHEXT", platform) ?? ".COM;.EXE;.BAT;.CMD")
+    ? (opts?.pathExt ?? getEnvCaseInsensitive(process.env, "PATHEXT", platform) ?? ".COM;.EXE;.BAT;.CMD")
       .split(";").map((ext) => ext.trim()).filter(Boolean)
     : [];
   const hasExtension = extensions.some((ext) => cmd.toLowerCase().endsWith(ext.toLowerCase()));
   const direct = /[/\\]/.test(cmd);
   const variants = windows && !hasExtension
-    ? extensions.flatMap((ext) => process.platform === "win32" ? [ext] : [ext, ext.toLowerCase()])
+    ? extensions.flatMap((ext) => isWindows() ? [ext] : [ext, ext.toLowerCase()])
     : [];
   const suffixes = direct ? ["", ...variants] : [...variants, ""];
-  const pathEnv = opts?.pathEnv ?? envValue(process.env, "PATH", platform);
+  const pathEnv = opts?.pathEnv ?? getEnvCaseInsensitive(process.env, "PATH", platform);
   // Accept a Windows PATH on non-Windows hosts when testing lookup.
   const delimiter = windows && pathEnv?.includes(";") ? ";" : path.delimiter;
   const directories = direct ? [""] : pathEnv?.split(delimiter) ?? [];
@@ -134,7 +129,7 @@ export function planCliInvocation(
     return { command, args: [...prefixArgs.slice(0, -1), '"' + line + '"'], viaShell, input };
   }
   const fullArgs = [...prefixArgs, ...args];
-  if (platform === "win32" &&
+  if (isWindows(platform) &&
       [command, ...fullArgs].map(quoteWindowsNativeArg).join(" ").length >= 32767) {
     throw new Error("Arguments exceed the Windows native command-line limit");
   }
@@ -146,8 +141,8 @@ export function execCliSync(cmd: string, args: string[], opts?: ExecCliSyncOptio
   const env = execOpts.env ?? process.env;
   const executable = findExecutable(cmd, {
     platform,
-    pathEnv: pathEnv ?? envValue(env, "PATH", platform),
-    pathExt: pathExt ?? envValue(env, "PATHEXT", platform),
+    pathEnv: pathEnv ?? getEnvCaseInsensitive(env, "PATH", platform),
+    pathExt: pathExt ?? getEnvCaseInsensitive(env, "PATHEXT", platform),
   });
   if (!executable) throw new Error("Executable not found: " + cmd);
   const plan = planCliInvocation(executable, args, windowsPrompt, platform);

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { isPathWithin, resolveCrossPlatformPath, toPosixSlashes } from "../utils/platform.js";
 import fs from "node:fs";
 import path from "node:path";
 import { getGlobalDenylistPatterns } from "../config.js";
@@ -73,28 +74,12 @@ function loadPackPrinciples(config: EvolverConfig, paths: EvolverPaths): Princip
 }
 
 function slashPath(value: string): string {
-  return value.replace(/\\/g, "/").replace(/\/+$/, "");
-}
-
-function projectPathKey(value: string): string {
-  const normalized = slashPath(value);
-  return process.platform === "win32" || /^[a-z]:/i.test(normalized)
-    ? normalized.toLowerCase()
-    : normalized;
+  return toPosixSlashes(value).replace(/\/+$/, "");
 }
 
 /** Lexical matching also works against paths recorded on another platform. */
 export function isPathWithinProject(value: string, root: string): boolean {
-  const normalized = projectPathKey(value);
-  const parent = projectPathKey(root);
-  return normalized === parent || normalized.startsWith(`${parent}/`);
-}
-
-function resolveSessionPath(cwd: string): string {
-  const normalized = cwd.replace(/\\/g, "/");
-  return path.win32.isAbsolute(normalized) && /^[a-z]:/i.test(normalized) && process.platform !== "win32"
-    ? path.win32.normalize(normalized)
-    : path.resolve(normalized);
+  return isPathWithin(value, root);
 }
 
 export function matchEnabledProject(
@@ -102,7 +87,7 @@ export function matchEnabledProject(
   registered: ProjectEvolutionEntry[]
 ): ProjectEvolutionEntry | null {
   if (!cwd || !registered.some((entry) => entry.enabled)) return null;
-  const resolved = resolveSessionPath(cwd);
+  const resolved = resolveCrossPlatformPath(cwd);
   const gitRoot = gitResolveRepoRoot(resolved);
   let best: ProjectEvolutionEntry | null = null;
   for (const entry of registered) {

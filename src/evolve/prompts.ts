@@ -1,3 +1,4 @@
+import { isJsonObject } from "../collect/adapters/shared.js";
 import type {
   CandidateItem,
   LintResult,
@@ -741,10 +742,6 @@ export function parseReviewerFeedback(raw: string): ReviewerFeedback {
     warnings: isStringList(parsed.warnings) ? parsed.warnings : [],
     notes: typeof parsed.notes === "string" ? parsed.notes : "",
   };
-}
-
-function isJsonObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function isStringList(value: unknown): value is string[] {

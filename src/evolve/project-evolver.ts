@@ -2,30 +2,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { attributeVersion, loadDeployments, projectExposureDeployments } from "../collect/attribution.js";
-import { collectSessionsAndIncidents, incompleteEvidenceReason, isPathWithinProject, redactProjectText, type CollectSummary } from "../collect/collector.js";
+import { collectSessionsAndIncidents, incompleteEvidenceReason, isPathWithinProject, type CollectSummary } from "../collect/collector.js";
 import { INTERNAL_EVOLVER_MARKER } from "../collect/normalize.js";
 import { countChineseChars } from "../pack/lint.js";
-import { bumpSemver, readManifest } from "../pack/manifest.js";
+import { readManifest } from "../pack/manifest.js";
 import {
-  applyProjectChangesToStaging,
   createInitialProjectManifest,
   extractProjectBlockBody,
   fingerprintProjectPack,
-  lintProjectPack,
   listProjectSnapshots,
   PROJECT_HARD_MAX_BYTES,
   PROJECT_HARD_MAX_CHINESE_CHARS,
   PROJECT_HARD_MAX_PRINCIPLE_CHINESE_CHARS,
   PROJECT_HARD_MAX_PRINCIPLES,
-  PROJECT_PRINCIPLE_ID_RE,
-  readProjectManifest,
   renderProjectCharterMarkdown,
   rollbackProjectFromSnapshot,
   saveProjectReviewArtifact,
   saveProjectSnapshot,
-  stageCurrentProjectPack,
   syncProjectArtifacts,
-  writeProjectManifest,
 } from "../pack/project-pack.js";
 import {
   expandTilde,
@@ -36,12 +30,10 @@ import {
 } from "../paths.js";
 import type {
   CandidateItem,
-  CrossProjectSignal,
   EvolverConfig,
   EvolutionProposal,
   EvolveResult,
   FailedSource,
-  HardenSuggestion,
   LintResult,
   NormalizedArc,
   NormalizedSession,
@@ -51,14 +43,11 @@ import type {
   ReviewerFeedback,
   VersionScorecard,
 } from "../types.js";
-import { copyDirAtomic, readJson, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
+import { writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
 import { withFileLock, withFileLockSync } from "../utils/lock.js";
 import { addDaysToDateString, formatDateInTimezone, isValidDateString } from "../utils/time.js";
 import {
   gateNewPrinciples,
-  incidentMatchesClass,
-  linkFindingIncidents,
-  mistakeClassKey as classKey,
   loadCandidates,
   markCandidatesPromoted,
   returnPrinciplesToIncubator,
@@ -69,8 +58,6 @@ import {
   computeVersionScorecardCore,
   endOfDateInTimezoneMs,
   loadRecentIncidents,
-  loadRecentRetros,
-  loadRecentScorecards,
   uniqueIncidents,
 } from "./eval.js";
 import {
@@ -84,6 +71,10 @@ import {
 } from "./prompts.js";
 import { runLintRepair, runReviewerGate, runWithOptionalFallback } from "./runners.js";
 import type { RedactOptions } from "../collect/redactor.js";
+import { optionalManifest, persistProjectFindings, readProjectWork, stageProjectProposal } from "./project/helpers.js";
+import { persistHardenSuggestions, promotedMistakeClasses } from "./shared.js";
+
+export { collectCrossProjectSignals } from "./project/helpers.js";
 
 export interface ProjectEvalOptions {
   config: EvolverConfig;
@@ -95,11 +86,6 @@ export interface ProjectEvalOptions {
   totalSessionsOverride?: number;
   transientIncidents?: RedactedIncident[];
   dryRun?: boolean;
-}
-
-function optionalManifest(project: ProjectEvolutionEntry): ProjectPackManifest | null {
-  const { manifestFile } = resolveProjectRepoPaths(project.rootPath);
-  return fs.existsSync(manifestFile) ? readProjectManifest(manifestFile) : null;
 }
 
 export function evaluateProjectEfficacy(opts: ProjectEvalOptions): VersionScorecard {
@@ -321,87 +307,6 @@ export interface ProjectEvolveResult {
   runnerUsed?: string;
 }
 
-interface ElevateCandidate {
-  mistakeClass: string;
-  l3RootCause: string;
-  summary: string;
-  severity: "normal" | "high";
-  recordedAt: string;
-  sessionIds?: string[];
-  elevateToGlobal?: boolean;
-}
-
-function elevateFile(privatePaths: ProjectPrivatePaths): string {
-  return path.join(privatePaths.rootDir, "elevates", "findings.json");
-}
-
-function loadElevates(privatePaths: ProjectPrivatePaths): ElevateCandidate[] {
-  const byClass = new Map<string, ElevateCandidate>();
-  for (const file of [path.join(privatePaths.rootDir, "elevate-candidates.json"), elevateFile(privatePaths)]) {
-    const items = readJson<ElevateCandidate[]>(file, []);
-    if (!Array.isArray(items)) continue;
-    for (const item of items) {
-      if (typeof item?.mistakeClass !== "string") continue;
-      const key = classKey(item.mistakeClass);
-      if (key) byClass.set(key, item);
-    }
-  }
-  return [...byClass.values()];
-}
-
-function persistProjectFindings(
-  privatePaths: ProjectPrivatePaths,
-  incidents: RedactedIncident[],
-  proposal: EvolutionProposal,
-  candidates: CandidateItem[],
-): void {
-  saveCandidates(privatePaths.candidatesFile, candidates);
-  const findings = proposal.l0ToL3Findings.filter((finding) => finding.elevateToGlobal === true);
-  if (!findings.length) return;
-  const items = new Map(loadElevates(privatePaths).map((item) => [classKey(item.mistakeClass), item]));
-  for (const finding of findings) {
-    const key = classKey(finding.mistakeClass);
-    if (!key) continue;
-    const previous = items.get(key);
-    const candidate = candidates.find((item) => classKey(item.mistakeClass) === key);
-    const evidence = linkFindingIncidents(incidents, finding);
-    const sessionIds = [...new Set([...(previous?.sessionIds ?? []), ...(candidate?.sessionIds ?? []),
-      ...evidence.flatMap((incident) => incident.sessionIds)])];
-    items.set(key, {
-      mistakeClass: key,
-      l3RootCause: finding.l3CognitiveRootCause,
-      summary: finding.l0Symptom,
-      severity: candidate?.severity === "high" || (previous?.severity === "high" && previous.sessionIds?.length) ? "high" : "normal",
-      recordedAt: new Date().toISOString(),
-      sessionIds,
-      elevateToGlobal: true,
-    });
-  }
-  writeJsonAtomic(elevateFile(privatePaths), Array.from(items.values()));
-}
-
-function persistHardenSuggestions(
-  privatePaths: ProjectPrivatePaths,
-  scorecard: VersionScorecard,
-  proposal?: EvolutionProposal
-): void {
-  const proposed = (proposal?.hardenSuggestions ?? []).map((suggestion) => ({
-    ...suggestion,
-    id: "harden-prop-" + suggestion.targetMistakeClass + "-" + suggestion.mechanism,
-    createdAt: new Date().toISOString(),
-  }));
-  const additions = [...(scorecard.hardenSuggestions ?? []), ...proposed];
-  if (!additions.length) return;
-  const existing = readJson<HardenSuggestion[]>(privatePaths.hardenSuggestionsFile, []);
-  const byKey = new Map<string, HardenSuggestion>();
-  for (const suggestion of [...(Array.isArray(existing) ? existing : []), ...additions]) {
-    if (typeof suggestion?.targetMistakeClass !== "string") continue;
-    const key = [classKey(suggestion.targetMistakeClass), suggestion.mechanism, suggestion.relatedPrincipleId ?? ""].join("|");
-    if (!byKey.has(key)) byKey.set(key, suggestion);
-  }
-  writeJsonAtomic(privatePaths.hardenSuggestionsFile, [...byKey.values()]);
-}
-
 export async function runProjectEvolve(
   config: EvolverConfig,
   paths: EvolverPaths,
@@ -460,7 +365,7 @@ async function runProjectEvolveInner(
     }
     return { action, status: action, date, scorecard, retroPath, ...details, ...(evidenceNote ? { failedSources } : {}) };
   };
-  if (!opts.dryRun) persistHardenSuggestions(privatePaths, scorecard);
+  if (!opts.dryRun) persistHardenSuggestions(privatePaths, scorecard, undefined, "project");
 
   const base = fingerprintProjectPack(project);
   const assertCurrentBase = () => {
@@ -492,20 +397,8 @@ async function runProjectEvolveInner(
     }, rollback.reason);
   }
 
-  const lookback = opts.mode === "weekly" ? 7 : 2;
-  const from = addDaysToDateString(date, -(lookback - 1));
-  const incidents = uniqueIncidents([
-    ...loadRecentIncidents(privatePaths.incidentsDir, lookback, date, timezone),
-    ...previewIncidents,
-  ]).filter((incident) => incident.date >= from && incident.date <= date &&
-    (!incident.projectId || incident.projectId === project.id) && incident.scope !== "global");
-  const candidates = loadCandidates(privatePaths.candidatesFile);
-  const recentScorecards = opts.mode === "weekly" ?
-    loadRecentScorecards(privatePaths.evalsDir, date, 7) : [];
-  const recentRetros = opts.mode === "weekly" ? loadRecentRetros(privatePaths.retrosDir, date, 7) : [];
-  const pending = scorecard.verdicts.some((verdict) => ["promote", "demote", "harden"].includes(verdict.verdict));
-  const noWork = incidents.length === 0 && !candidates.some((c) => c.status === "ready") &&
-    (opts.mode === "daily" || (!pending && candidates.length === 0 && recentScorecards.length === 0 && recentRetros.length === 0));
+  const { incidents, candidates, recentScorecards, recentRetros, noWork } =
+    readProjectWork(project, privatePaths, opts, date, timezone, previewIncidents, scorecard);
   if (!opts.force && noWork) return finish("no_incidents", {}, "No project incidents or pending evolution work");
 
   const currentManifest = manifest ?? createInitialProjectManifest(project);
@@ -537,7 +430,7 @@ async function runProjectEvolveInner(
   let proposal = gated.proposal;
   const gateDetails = gated.gatedDowngrades.length ? { gatedDowngrades: gated.gatedDowngrades } : {};
   let details = { proposal, ...gateDetails, runnerUsed: run.runnerUsed, usedFallback: run.usedFallback };
-  if (!opts.dryRun) persistHardenSuggestions(privatePaths, scorecard, proposal);
+  if (!opts.dryRun) persistHardenSuggestions(privatePaths, scorecard, proposal, "project");
 
   const hasPackEdits = proposal.principleChanges.length > 0 || proposal.skillUpdates.length > 0;
   if (proposal.bumpLevel === "none" || !hasPackEdits) {
@@ -545,53 +438,12 @@ async function runProjectEvolveInner(
   }
 
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-project-stage-"));
-  const stage = (attempt: "initial" | "repair", proposal: EvolutionProposal) => {
-    const attemptRoot = path.join(stagingRoot, attempt);
-    assertCurrentBase();
-    const stagingPack = path.join(attemptRoot, "pack");
-    // stageCurrentProjectPack seeds a missing live manifest. A preview or
-    // pending review is not authorization to create one.
-    const stagedCurrent = manifest ? stageCurrentProjectPack(project, stagingPack) : structuredClone(currentManifest);
-    if (!manifest) writeFileAtomic(path.join(stagingPack, "CORE.md"), core);
-    writeProjectManifest(path.join(stagingPack, "manifest.json"), stagedCurrent);
-    const snapshots = listProjectSnapshots(privatePaths);
-    const baseline = !opts.dryRun && !evidenceNote && project.publishMode === "auto" && snapshots.length === 0
-      ? path.join(attemptRoot, "baseline") : undefined;
-    if (baseline) copyDirAtomic(stagingPack, baseline);
-    let nextVersion = bumpSemver(stagedCurrent.packVersion, proposal.bumpLevel === "minor" ? "minor" : "patch");
-    while (snapshots.includes("v" + nextVersion)) nextVersion = bumpSemver(nextVersion, "patch");
-
-    // Validate operations that disappear from the final staged manifest (e.g.
-    // a malformed removal), in addition to linting the resulting pack.
-    const invalidChanges = proposal.principleChanges.filter((change) =>
-      !PROJECT_PRINCIPLE_ID_RE.test(change.id) ||
-      change.replacesIds?.some((id) => !PROJECT_PRINCIPLE_ID_RE.test(id)) ||
-      (change.action === "demote" && (!change.demoteToSkill?.trim() || !change.demotedGuidance?.trim())) ||
-      (change.action === "promote" && !scorecard.verdicts.some((v) => v.principleId === change.id && v.verdict === "promote")));
-    const blockedSkills = !project.syncSkills &&
-      (proposal.skillUpdates.length > 0 || proposal.principleChanges.some((change) => change.action === "demote"));
-    const summary = proposal.changelogBullets[0] ?? proposal.analysisSummary;
-    if (invalidChanges.length || blockedSkills) {
-      const lint = lintProjectPack(stagingPack, lintOptions);
-      lint.issues.push(...invalidChanges.map((change) => ({
-        severity: "error" as const, code: "INVALID_PROJECT_CHANGE", file: "proposal",
-        message: "Invalid project principle operation: " + change.action + " " + change.id,
-      })));
-      if (blockedSkills) lint.issues.push({
-        severity: "error", code: "PROJECT_SKILL_SYNC_DISABLED", file: "proposal",
-        message: "Publishing these changes would require project Skill syncing",
-      });
-      lint.ok = false;
-      return { stagingPack, stagedCurrent, stagedManifest: stagedCurrent, nextVersion, baseline, lint, summary };
-    }
-    const stagedManifest = applyProjectChangesToStaging(
-      stagingPack, proposal.principleChanges, proposal.skillUpdates, nextVersion, { changelogSummary: summary }
-    );
-    const lint = lintProjectPack(stagingPack, lintOptions);
-    return { stagingPack, stagedCurrent, stagedManifest, nextVersion, baseline, lint, summary };
+  const stageContext = {
+    stagingRoot, assertCurrentBase, manifest, currentManifest, project, privatePaths, core,
+    dryRun: opts.dryRun, evidenceNote, scorecard, lintOptions,
   };
   try {
-    let staged = stage("initial", proposal);
+    let staged = stageProjectProposal(stageContext, "initial", proposal);
     let lintRepairNote = "";
     if (!staged.lint.ok) {
       const firstIssues = staged.lint.issues.filter((issue) => issue.severity === "error").map((issue) => issue.code).join(", ");
@@ -601,7 +453,7 @@ async function runProjectEvolveInner(
           coreMarkdown: core, manifest: currentManifest,
         }, { mockHandler: opts.mockHandler });
         const repaired = repair.parsed!;
-        staged = stage("repair", repaired);
+        staged = stageProjectProposal(stageContext, "repair", repaired);
         proposal = repaired;
         details = { proposal, ...gateDetails, runnerUsed: repair.runnerUsed, usedFallback: run.usedFallback || repair.usedFallback };
         lintRepairNote = "Lint repair " + (staged.lint.ok ? "passed" : "failed") + " after: " + firstIssues;
@@ -634,108 +486,11 @@ async function runProjectEvolveInner(
       }
       if (baseline) saveProjectSnapshot(privatePaths, stagedCurrent.packVersion, baseline);
       const synced = syncProjectArtifacts(project, privatePaths, stagingPack, nextVersion);
-      const promoted = proposal.principleChanges.filter((change) => change.action === "add" || change.action === "promote")
-        .map((change) => change.targetMistakeClass);
-      markCandidatesPromoted(privatePaths.candidatesFile, promoted);
+      markCandidatesPromoted(privatePaths.candidatesFile, promotedMistakeClasses(proposal, "project"));
       return finish("published", { ...verified, updatedFiles: synced.updatedFiles },
         "Published project pack via private snapshot. " + lintRepairNote);
     });
   } finally {
     fs.rmSync(stagingRoot, { recursive: true, force: true });
   }
-}
-
-function addSessions(map: Map<string, Set<string>>, key: string, ids: string[]): void {
-  const sessions = map.get(key) ?? new Set<string>();
-  for (const id of ids) sessions.add(id);
-  map.set(key, sessions);
-}
-
-export function collectCrossProjectSignals(
-  config: EvolverConfig,
-  paths: EvolverPaths,
-  date = formatDateInTimezone(new Date(), config.schedule.timezone),
-): CrossProjectSignal[] {
-  const projects = (config.projects?.registered ?? []).filter((project) => project.enabled);
-  const signals = new Map<string, {
-    projects: Map<string, string>;
-    domains: Map<string, Set<string>>;
-    titles: Set<string>;
-    summaries: Set<string>;
-    sessionIds: Set<string>;
-    explicitElevation: boolean;
-    high: boolean;
-  }>();
-  for (const project of projects) {
-    const opts = {
-      homeDir: paths.homeDir,
-      workspaceRoots: projects.map((entry) => entry.rootPath),
-      denylistPatterns: config.redaction.denylistPatterns,
-      maxLen: 250,
-    };
-    const clean = (value: unknown) => typeof value === "string"
-      ? redactProjectText(value, project.rootPath, opts).replace(/\s+/g, " ").trim() : "";
-    const privatePaths = resolveProjectPrivatePaths(paths, project.id);
-    const candidates = loadCandidates(privatePaths.candidatesFile);
-    const projectIncidents = loadRecentIncidents(privatePaths.incidentsDir, 7, date, config.schedule.timezone)
-      .filter((inc) => inc.signalType !== "SESSION_REVIEW_SAMPLE");
-    const add = (mistakeClass: string, domain: string, title: string, summary: string, elevate?: ElevateCandidate) => {
-      const target = classKey(clean(mistakeClass));
-      if (!target) return;
-      const signal = signals.get(target) ?? {
-        projects: new Map<string, string>(), domains: new Map<string, Set<string>>(),
-        titles: new Set<string>(), summaries: new Set<string>(),
-        sessionIds: new Set<string>(), explicitElevation: false, high: false,
-      };
-      signal.projects.set(project.id, project.name);
-      signal.explicitElevation ||= elevate !== undefined;
-      const key = classKey(mistakeClass);
-      const evidence = [
-        ...candidates.filter((candidate) => classKey(candidate.mistakeClass) === key),
-        ...projectIncidents.filter((incident) => incidentMatchesClass(incident, key)),
-        ...(elevate ? [elevate] : []),
-      ];
-      for (const item of evidence) {
-        const ids = (item.sessionIds ?? []).filter((id) => typeof id === "string" && id.trim());
-        for (const id of ids) signal.sessionIds.add(id);
-        if (ids.length && item.severity === "high") signal.high = true;
-      }
-      if (domain) addSessions(signal.domains, domain, [project.id]);
-      if (title) signal.titles.add(title);
-      if (summary) signal.summaries.add(summary);
-      signals.set(target, signal);
-    };
-    let manifest: ProjectPackManifest | null = null;
-    try {
-      manifest = optionalManifest(project);
-    } catch {
-      // A broken or absent manifest must not suppress private evidence.
-    }
-    for (const principle of manifest?.principles ?? []) {
-      if (PROJECT_PRINCIPLE_ID_RE.test(principle.id) && (principle.status === "active" || principle.status === "probation")) {
-        add(principle.targetMistakeClass, clean(principle.domain), clean(principle.title), "");
-      }
-    }
-    for (const item of loadElevates(privatePaths)) {
-      if (item.elevateToGlobal === false) continue;
-      add(item.mistakeClass, "", "", [clean(item.summary), clean(item.l3RootCause)].filter(Boolean).join(" — "), item);
-    }
-  }
-  const threshold = config.projects?.crossProjectPromoteMinProjects ?? 2;
-  return [...signals].filter(([, signal]) => signal.explicitElevation || signal.projects.size >= threshold)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([targetMistakeClass, signal]) => {
-      const entries = [...signal.projects].sort(([a], [b]) => a.localeCompare(b));
-      const domain = [...signal.domains].sort(([a, pa], [b, pb]) => pb.size - pa.size || a.localeCompare(b))[0]?.[0] ?? "diagnosis";
-      return {
-        targetMistakeClass, domain,
-        projectIds: entries.map(([id]) => id),
-        projectNames: entries.map(([, name]) => name),
-        ...(signal.explicitElevation ? { explicitElevation: true } : {}),
-        sessionIds: [...signal.sessionIds].sort(),
-        severity: signal.high ? "high" : "normal",
-        principleTitles: [...signal.titles].sort(),
-        summary: [...signal.summaries].sort().join(" / ") || "Repeated mistake class across " + entries.length + " projects",
-      };
-    });
 }

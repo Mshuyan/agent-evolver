@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { applyPosixModeIfSupported, createPortableSymlink } from "./platform.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -101,22 +102,7 @@ export function readJsonl<T>(filePath: string): T[] {
 
 /** Copy links as links, including Windows junctions and cyclic links. */
 export function copySymbolicLink(source: string, dest: string): void {
-  const target = fs.readlinkSync(source);
-  if (process.platform !== "win32") {
-    fs.symlinkSync(target, dest);
-    return;
-  }
-  let directory = false;
-  try { directory = fs.statSync(source, { throwIfNoEntry: false })?.isDirectory() ?? false; }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ELOOP") throw error;
-  }
-  try { fs.symlinkSync(target, dest, directory ? "dir" : "file"); }
-  catch (error) {
-    if (!directory || !path.isAbsolute(target) ||
-        !["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-    fs.symlinkSync(target, dest, "junction");
-  }
+  createPortableSymlink(source, fs.readlinkSync(source), dest);
 }
 
 /** Recursively copy an owned tree without following any symlink or junction. */
@@ -137,7 +123,7 @@ export function copyTreePreservingLinks(src: string, dest: string, filter?: (sou
   } else {
     throw new Error("Unsupported copy source: " + src);
   }
-  if (!entry.isSymbolicLink() && process.platform !== "win32") fs.chmodSync(dest, entry.mode & 0o777);
+  if (!entry.isSymbolicLink()) applyPosixModeIfSupported(dest, entry.mode & 0o777);
 }
 
 /**

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { isSamePath } from "../utils/platform.js";
 import os from "node:os";
 import path from "node:path";
 import { isJsonObject } from "../collect/adapters/shared.js";
@@ -32,10 +33,6 @@ function resolveLocalDir(dir: string): string {
   return path.resolve(dir.replace(/\\/g, "/"));
 }
 
-function samePath(a: string, b: string): boolean {
-  return isPathWithinProject(a, b) && isPathWithinProject(b, a);
-}
-
 export function resolveCanonicalProjectRoot(dirPath = process.cwd()): string {
   const resolved = resolveLocalDir(dirPath);
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
@@ -53,14 +50,14 @@ export function findRegisteredProject(
   const byId = registered.find((entry) => entry.id === dirOrId);
   if (byId || registered.length === 0) return byId;
   const resolved = resolveLocalDir(dirOrId);
-  const exact = registered.find((entry) => samePath(entry.rootPath, resolved));
+  const exact = registered.find((entry) => isSamePath(entry.rootPath, resolved));
   if (exact) return exact;
   let canonical = resolved;
   if (fs.existsSync(resolved)) canonical = fs.realpathSync(resolved);
   const gitRoot = gitResolveRepoRoot(canonical);
   return registered
     .filter((entry) => isPathWithinProject(canonical, entry.rootPath) ||
-      (gitRoot !== null && samePath(entry.rootPath, gitRoot)))
+      (gitRoot !== null && isSamePath(entry.rootPath, gitRoot)))
     .sort((a, b) => b.rootPath.length - a.rootPath.length)[0];
 }
 
@@ -91,7 +88,7 @@ export function enableProject(
   }
   const projects = config.projects ?? DEFAULT_PROJECTS_CONFIG;
   const defaultScopeAutoUpgraded = projects.defaultScope === "global" && !opts.keepDefaultScope;
-  const existing = projects.registered.find((entry) => samePath(rootPath, entry.rootPath));
+  const existing = projects.registered.find((entry) => isSamePath(rootPath, entry.rootPath));
   const entry: ProjectEvolutionEntry = {
     id: existing?.id ?? computeProjectId(rootPath),
     rootPath,
@@ -268,9 +265,9 @@ export function uninstallProject(
   const root = path.resolve(privatePaths.rootDir);
   const expectedParent = path.resolve(paths.projectsPrivateDir);
   const removePrivate = Boolean(opts?.removePrivate && fs.existsSync(root));
-  if (removePrivate && (!samePath(path.dirname(root), expectedParent) ||
+  if (removePrivate && (!isSamePath(path.dirname(root), expectedParent) ||
       fs.lstatSync(root).isSymbolicLink() ||
-      !samePath(path.dirname(fs.realpathSync(root)), fs.realpathSync(expectedParent)))) {
+      !isSamePath(path.dirname(fs.realpathSync(root)), fs.realpathSync(expectedParent)))) {
     throw new Error("Refusing to remove a private directory outside the project store: " + root);
   }
   const removed = withFileLockSync(privatePaths.lockFile, () => {

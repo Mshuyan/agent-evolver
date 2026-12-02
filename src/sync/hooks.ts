@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { quoteHookCommandArg } from "../utils/platform.js";
 import path from "node:path";
 import { readJsonStrict, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
 
@@ -142,12 +143,8 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     ? value as Record<string, unknown> : null;
 }
 
-function quoteHookArg(value: string): string {
-  return process.platform === "win32" ? '"' + value + '"' : "'" + value.replaceAll("'", "'\\''") + "'";
-}
-
 function hookCommand(script: string): string {
-  return quoteHookArg(process.execPath) + " " + quoteHookArg(script);
+  return quoteHookCommandArg(process.execPath) + " " + quoteHookCommandArg(script);
 }
 
 // Parse the complete Node/script invocation, including older double-quoted entries.

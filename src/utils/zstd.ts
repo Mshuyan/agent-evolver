@@ -78,6 +78,8 @@ export function decompressMultiFrameZstd(filePath: string): string {
     return decompressMultiFrameZstdBuffer(buf);
   } catch {
     return execFileSync("zstd", ["-dc", filePath], {
+      windowsHide: true,
+      timeout: 30_000,
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
       stdio: ["ignore", "pipe", "pipe"],

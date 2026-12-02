@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isWindows, resolveWindowsLocalAppData } from "./utils/platform.js";
 import type { RuntimeMetadata } from "./types.js";
 import { writeJsonAtomic } from "./utils/fs.js";
 
@@ -77,9 +78,9 @@ export function resolvePaths(opts?: ResolvePathsOptions): EvolverPaths {
   const dshDir = path.join(homeDir, ".dsh");
   const opencodeConfigDir = path.join(homeDir, ".config", "opencode");
   let opencodeDb = path.join(homeDir, ".local", "share", "opencode", "opencode.db");
-  if (process.platform === "win32" && opts?.homeDir === undefined &&
+  if (isWindows() && opts?.homeDir === undefined &&
       process.env.AGENT_EVOLVER_TEST_HOME === undefined && !fs.existsSync(opencodeDb)) {
-    const localAppData = process.env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local");
+    const localAppData = resolveWindowsLocalAppData(homeDir);
     const fallback = path.join(localAppData, "opencode", "opencode.db");
     if (fs.existsSync(fallback)) opencodeDb = fallback;
   }

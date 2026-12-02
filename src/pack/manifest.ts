@@ -4,6 +4,7 @@ import path from "node:path";
 import type { PackManifest, PrincipleMeta, ProposedPrincipleChange, RevertedVersionRange } from "../types.js";
 import { writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
 import { compareSemverStrings, parseSemverTuple } from "../utils/git.js";
+import { escapeRegex } from "./lint-shared.js";
 
 /**
  * Read and structurally validate manifest.json. Throws a clear, actionable
@@ -163,10 +164,6 @@ export function bumpSemver(
   if (level === "major") return `${maj + 1}.0.0`;
   if (level === "minor") return `${maj}.${min + 1}.0`;
   return `${maj}.${min}.${pat + 1}`;
-}
-
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export function prependChangelogEntry(

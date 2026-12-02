@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { isPosixExecutableFile } from "../utils/platform.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { ReviewContentBinding } from "../types.js";
@@ -18,7 +19,7 @@ export function fingerprintPackTree(root: string, opts?: { includeGit?: boolean;
       if (entry.isDirectory()) walk(file);
       else if (entry.isSymbolicLink()) files.push([relative, "link", sha256(fs.readlinkSync(file))]);
       else if (entry.isFile()) {
-        const executable = opts?.includeExecutable && process.platform !== "win32" && (fs.statSync(file).mode & 0o100);
+        const executable = opts?.includeExecutable && isPosixExecutableFile(file);
         files.push([relative, executable ? "executable" : "file", sha256(fs.readFileSync(file))]);
       }
       else throw new Error("Unsupported pack entry: " + relative);

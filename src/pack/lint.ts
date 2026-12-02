@@ -1,28 +1,24 @@
 import fs from "node:fs";
-import { gitLsTrackedSymlinks, isGitRepo } from "../utils/git.js";
 import path from "node:path";
 import type { CoreBudget, LintIssue, LintResult, PackManifest } from "../types.js";
 import { listFilesRecursive } from "../utils/fs.js";
-import { parseSemverTuple } from "../utils/git.js";
-import { parseSkillFrontmatter } from "../utils/yaml.js";
+import { gitLsTrackedSymlinks, isGitRepo, parseSemverTuple } from "../utils/git.js";
+import { isWindows } from "../utils/platform.js";
 import { validRevertedVersionRanges } from "./manifest.js";
 import {
-  cardFieldRegex,
-  compileDenylistPattern,
   countChineseChars,
   effectiveLimit,
   escapesDir,
-  matchesDenylistPattern,
-  PERSONAL_PATH_PATTERNS,
-  REQUIRED_CARD_FIELDS,
-  SECRET_PATTERNS,
+  KEBAB_CASE_RE,
+  scanPackLeakage,
   skillSymlinkEscapes,
-  stripCodeFences,
+  validateMicroCardFields,
+  validateSkillFrontmatter,
+  VALID_PRINCIPLE_STATUSES,
 } from "./lint-shared.js";
 
 export { countChineseChars } from "./lint-shared.js";
 
-const KEBAB_CASE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const PRINCIPLE_HEADING_RE = /^### (P-[A-Z]+-\d{2})\s+(.+)$/gm;
 
 /**
@@ -35,35 +31,6 @@ export const HARD_MAX_CHINESE_CHARS = 2200;
 export const HARD_MAX_PRINCIPLES = 15;
 export const HARD_MAX_BYTES = 12000;
 export const HARD_MAX_PRINCIPLE_CHINESE_CHARS = 140;
-
-const BUILTIN_FORBIDDEN_WORD_RE =
-  /\b(maven|javabean|dao|dto|chrome|pod|docker|paseo)\b/i;
-
-/** RFC1918 private IPv4 ranges (10/8, 192.168/16, 172.16/12). */
-const PRIVATE_IPV4_RE =
-  /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/;
-
-/** IPv6 ULA (fc00::/7), link-local (fe80::/10) and loopback (::1). */
-const PRIVATE_IPV6_RE =
-  /\b(?:[fF][cCdD][0-9a-fA-F]{2}|[fF][eE][89aAbB][0-9a-fA-F]):(?:[0-9a-fA-F]{0,4}:){1,6}[0-9a-fA-F]{1,4}\b|(?:^|[\s"'`(=])::1(?:$|[\s"'`),;])/;
-
-const SYSTEM_PATH_RE = /\/(?:root|opt|tmp)\//;
-const UNC_PATH_RE = /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9.$_-]+/;
-const INTERNAL_DOMAIN_RE = /\b[A-Za-z0-9][A-Za-z0-9-]*\.(?:internal|local|corp|lan)\b/i;
-
-const NETWORK_LEAK_PATTERNS: Array<{ code: string; regex: RegExp; label: string }> = [
-  { code: "LEAK_PRIVATE_IP", regex: PRIVATE_IPV4_RE, label: "private IPv4 address" },
-  { code: "LEAK_PRIVATE_IP", regex: PRIVATE_IPV6_RE, label: "private/loopback IPv6 address" },
-  { code: "LEAK_SYSTEM_PATH", regex: SYSTEM_PATH_RE, label: "system path (/root/, /opt/, /tmp/)" },
-  { code: "LEAK_UNC_PATH", regex: UNC_PATH_RE, label: "UNC network path (\\\\server\\share)" },
-  {
-    code: "LEAK_INTERNAL_DOMAIN",
-    regex: INTERNAL_DOMAIN_RE,
-    label: "internal domain (*.internal / *.local / *.corp / *.lan)",
-  },
-];
-
-const VALID_PRINCIPLE_STATUSES = new Set(["active", "probation", "deprecated"]);
 
 export interface LintOptions {
   extraDenylist?: string[];
@@ -80,27 +47,7 @@ function isValidIsoDateString(value: unknown): value is string {
   return !Number.isNaN(Date.parse(value));
 }
 
-export function lintPack(packDir: string, opts?: LintOptions): LintResult {
-  const issues: LintIssue[] = [];
-  const corePath = path.join(packDir, "CORE.md");
-  const manifestPath = path.join(packDir, "manifest.json");
-  const changelogPath = path.join(packDir, "CHANGELOG.md");
-
-  for (const [label, filePath] of [
-    ["CORE.md", corePath],
-    ["manifest.json", manifestPath],
-    ["CHANGELOG.md", changelogPath],
-  ] as const) {
-    if (!fs.existsSync(filePath)) {
-      issues.push({
-        severity: "error",
-        code: "MISSING_REQUIRED_FILE",
-        file: label,
-        message: `Missing required methodology pack file: ${label}`,
-      });
-    }
-  }
-
+function readLintManifest(manifestPath: string, issues: LintIssue[]): PackManifest | null {
   let manifest: PackManifest | null = null;
   if (fs.existsSync(manifestPath)) {
     try {
@@ -114,7 +61,10 @@ export function lintPack(packDir: string, opts?: LintOptions): LintResult {
       });
     }
   }
+  return manifest;
+}
 
+function validateManifest(manifest: PackManifest | null, issues: LintIssue[]): void {
   const skillNames = new Set<string>();
   if (manifest && Array.isArray(manifest.skills)) {
     for (const skill of manifest.skills) {
@@ -270,158 +220,142 @@ export function lintPack(packDir: string, opts?: LintOptions): LintResult {
       }
     }
   }
+}
 
-  let chineseChars = 0;
-  let coreBytes = 0;
-  let principleCount = 0;
+function validateCore(
+  corePath: string,
+  manifest: PackManifest | null,
+  issues: LintIssue[],
+): Omit<LintResult["stats"], "skillCount"> {
+  if (!fs.existsSync(corePath)) return { chineseChars: 0, coreBytes: 0, principleCount: 0 };
+  const coreText = fs.readFileSync(corePath, "utf8");
+  const chineseChars = countChineseChars(coreText);
+  const coreBytes = Buffer.byteLength(coreText, "utf8");
 
-  if (fs.existsSync(corePath)) {
-    const coreText = fs.readFileSync(corePath, "utf8");
-    chineseChars = countChineseChars(coreText);
-    coreBytes = Buffer.byteLength(coreText, "utf8");
+  const maxChinese = effectiveLimit(manifest?.coreBudget?.maxChineseChars, HARD_MAX_CHINESE_CHARS);
+  const maxPrinciples = effectiveLimit(manifest?.coreBudget?.maxPrinciples, HARD_MAX_PRINCIPLES);
+  const maxBytes = effectiveLimit(manifest?.coreBudget?.maxBytes, HARD_MAX_BYTES);
 
-    const maxChinese = effectiveLimit(manifest?.coreBudget?.maxChineseChars, HARD_MAX_CHINESE_CHARS);
-    const maxPrinciples = effectiveLimit(manifest?.coreBudget?.maxPrinciples, HARD_MAX_PRINCIPLES);
-    const maxBytes = effectiveLimit(manifest?.coreBudget?.maxBytes, HARD_MAX_BYTES);
+  if (chineseChars > maxChinese) {
+    issues.push({
+      severity: "error",
+      code: "CORE_CHINESE_BUDGET_EXCEEDED",
+      file: "CORE.md",
+      message: `CORE.md Chinese character count ${chineseChars} exceeds limit ${maxChinese}`,
+    });
+  }
+  if (coreBytes > maxBytes) {
+    issues.push({
+      severity: "error",
+      code: "CORE_BYTE_BUDGET_EXCEEDED",
+      file: "CORE.md",
+      message: `CORE.md UTF-8 size ${coreBytes} exceeds limit ${maxBytes}`,
+    });
+  }
 
-    if (chineseChars > maxChinese) {
+  const coreCards = [...coreText.matchAll(PRINCIPLE_HEADING_RE)].map((m) => ({
+    id: m[1]!,
+    title: m[2]!.trim(),
+  }));
+  const principleCount = coreCards.length;
+
+  if (principleCount === 0) {
+    issues.push({
+      severity: "error",
+      code: "CORE_NO_PRINCIPLES",
+      file: "CORE.md",
+      message: "CORE.md contains zero structured ### P-<DOMAIN>-<NN> principles",
+    });
+  }
+  if (principleCount > maxPrinciples) {
+    issues.push({
+      severity: "error",
+      code: "CORE_PRINCIPLE_COUNT_EXCEEDED",
+      file: "CORE.md",
+      message: `CORE.md principle count ${principleCount} exceeds limit ${maxPrinciples}`,
+    });
+  }
+
+  // Duplicate principle IDs inside CORE.md.
+  const coreIdCounts = new Map<string, number>();
+  for (const c of coreCards) {
+    coreIdCounts.set(c.id, (coreIdCounts.get(c.id) ?? 0) + 1);
+  }
+  for (const [pid, count] of coreIdCounts) {
+    if (count > 1) {
       issues.push({
         severity: "error",
-        code: "CORE_CHINESE_BUDGET_EXCEEDED",
+        code: "CORE_DUPLICATE_PRINCIPLE_ID",
         file: "CORE.md",
-        message: `CORE.md Chinese character count ${chineseChars} exceeds limit ${maxChinese}`,
+        message: `Duplicate principle id "${pid}" appears ${count} times in CORE.md`,
       });
-    }
-    if (coreBytes > maxBytes) {
-      issues.push({
-        severity: "error",
-        code: "CORE_BYTE_BUDGET_EXCEEDED",
-        file: "CORE.md",
-        message: `CORE.md UTF-8 size ${coreBytes} exceeds limit ${maxBytes}`,
-      });
-    }
-
-    const coreCards = [...coreText.matchAll(PRINCIPLE_HEADING_RE)].map((m) => ({
-      id: m[1]!,
-      title: m[2]!.trim(),
-    }));
-    principleCount = coreCards.length;
-
-    if (principleCount === 0) {
-      issues.push({
-        severity: "error",
-        code: "CORE_NO_PRINCIPLES",
-        file: "CORE.md",
-        message: "CORE.md contains zero structured ### P-<DOMAIN>-<NN> principles",
-      });
-    }
-    if (principleCount > maxPrinciples) {
-      issues.push({
-        severity: "error",
-        code: "CORE_PRINCIPLE_COUNT_EXCEEDED",
-        file: "CORE.md",
-        message: `CORE.md principle count ${principleCount} exceeds limit ${maxPrinciples}`,
-      });
-    }
-
-    // Duplicate principle IDs inside CORE.md.
-    const coreIdCounts = new Map<string, number>();
-    for (const c of coreCards) {
-      coreIdCounts.set(c.id, (coreIdCounts.get(c.id) ?? 0) + 1);
-    }
-    for (const [pid, count] of coreIdCounts) {
-      if (count > 1) {
-        issues.push({
-          severity: "error",
-          code: "CORE_DUPLICATE_PRINCIPLE_ID",
-          file: "CORE.md",
-          message: `Duplicate principle id "${pid}" appears ${count} times in CORE.md`,
-        });
-      }
-    }
-
-    // Per-card micro-structure, non-empty fields (outside code fences), and
-    // per-principle Chinese-character hard budget (heading excluded).
-    const sections = coreText.split(/^### /m).slice(1);
-    for (const sec of sections) {
-      const nl = sec.indexOf("\n");
-      const firstLine = nl === -1 ? sec : sec.slice(0, nl);
-      const idMatch = /^(P-[A-Z]+-\d{2})\b/.exec(firstLine);
-      if (!idMatch) continue;
-      const pid = idMatch[1]!;
-      const body = nl === -1 ? "" : sec.slice(nl + 1);
-
-      const bodyChineseChars = countChineseChars(body);
-      if (bodyChineseChars > HARD_MAX_PRINCIPLE_CHINESE_CHARS) {
-        issues.push({
-          severity: "error",
-          code: "PRINCIPLE_CHINESE_BUDGET_EXCEEDED",
-          file: "CORE.md",
-          message: `Principle ${pid} body has ${bodyChineseChars} Chinese characters, exceeding per-principle hard limit ${HARD_MAX_PRINCIPLE_CHINESE_CHARS}`,
-        });
-      }
-
-      const visibleBody = stripCodeFences(body);
-      for (const field of REQUIRED_CARD_FIELDS) {
-        if (!visibleBody.includes(field)) {
-          issues.push({
-            severity: "error",
-            code: "CORE_MISSING_CARD_FIELD",
-            file: "CORE.md",
-            message: `Principle ${pid} is missing required micro-card field ${field} (outside code fences)`,
-          });
-          continue;
-        }
-        const m = cardFieldRegex(field).exec(visibleBody);
-        if (!m || !m[1] || m[1].trim().length === 0) {
-          issues.push({
-            severity: "error",
-            code: "CORE_EMPTY_CARD_FIELD",
-            file: "CORE.md",
-            message: `Principle ${pid} micro-card field ${field} has empty content after the colon`,
-          });
-        }
-      }
-    }
-
-    // 1-to-1 ID & title check against manifest.json
-    if (manifest && Array.isArray(manifest.principles)) {
-      const manifestPairs = manifest.principles
-        .filter((p) => p && typeof p.id === "string" && typeof p.title === "string")
-        .map((p) => ({ id: p.id, title: p.title.trim() }));
-      const coreSet = new Map(coreCards.map((c) => [c.id, c.title]));
-      const manifestSet = new Map(manifestPairs.map((m) => [m.id, m.title]));
-
-      for (const c of coreCards) {
-        if (!manifestSet.has(c.id)) {
-          issues.push({
-            severity: "error",
-            code: "PRINCIPLE_ID_MISMATCH",
-            file: "CORE.md",
-            message: `Principle ${c.id} in CORE.md is missing from manifest.json`,
-          });
-        } else if (manifestSet.get(c.id) !== c.title) {
-          issues.push({
-            severity: "error",
-            code: "PRINCIPLE_TITLE_MISMATCH",
-            file: "CORE.md",
-            message: `Title mismatch for ${c.id}: CORE.md="${c.title}" vs manifest.json="${manifestSet.get(c.id)}"`,
-          });
-        }
-      }
-      for (const m of manifestPairs) {
-        if (!coreSet.has(m.id)) {
-          issues.push({
-            severity: "error",
-            code: "PRINCIPLE_ID_MISMATCH",
-            file: "manifest.json",
-            message: `Principle ${m.id} in manifest.json is missing from CORE.md`,
-          });
-        }
-      }
     }
   }
 
+  // Per-card micro-structure, non-empty fields (outside code fences), and
+  // per-principle Chinese-character hard budget (heading excluded).
+  const sections = coreText.split(/^### /m).slice(1);
+  for (const sec of sections) {
+    const nl = sec.indexOf("\n");
+    const firstLine = nl === -1 ? sec : sec.slice(0, nl);
+    const idMatch = /^(P-[A-Z]+-\d{2})\b/.exec(firstLine);
+    if (!idMatch) continue;
+    const pid = idMatch[1]!;
+    const body = nl === -1 ? "" : sec.slice(nl + 1);
+
+    const bodyChineseChars = countChineseChars(body);
+    if (bodyChineseChars > HARD_MAX_PRINCIPLE_CHINESE_CHARS) {
+      issues.push({
+        severity: "error",
+        code: "PRINCIPLE_CHINESE_BUDGET_EXCEEDED",
+        file: "CORE.md",
+        message: `Principle ${pid} body has ${bodyChineseChars} Chinese characters, exceeding per-principle hard limit ${HARD_MAX_PRINCIPLE_CHINESE_CHARS}`,
+      });
+    }
+
+    validateMicroCardFields(body, pid, "CORE.md", "global", issues);
+  }
+
+  // 1-to-1 ID & title check against manifest.json
+  if (manifest && Array.isArray(manifest.principles)) {
+    const manifestPairs = manifest.principles
+      .filter((p) => p && typeof p.id === "string" && typeof p.title === "string")
+      .map((p) => ({ id: p.id, title: p.title.trim() }));
+    const coreSet = new Map(coreCards.map((c) => [c.id, c.title]));
+    const manifestSet = new Map(manifestPairs.map((m) => [m.id, m.title]));
+
+    for (const c of coreCards) {
+      if (!manifestSet.has(c.id)) {
+        issues.push({
+          severity: "error",
+          code: "PRINCIPLE_ID_MISMATCH",
+          file: "CORE.md",
+          message: `Principle ${c.id} in CORE.md is missing from manifest.json`,
+        });
+      } else if (manifestSet.get(c.id) !== c.title) {
+        issues.push({
+          severity: "error",
+          code: "PRINCIPLE_TITLE_MISMATCH",
+          file: "CORE.md",
+          message: `Title mismatch for ${c.id}: CORE.md="${c.title}" vs manifest.json="${manifestSet.get(c.id)}"`,
+        });
+      }
+    }
+    for (const m of manifestPairs) {
+      if (!coreSet.has(m.id)) {
+        issues.push({
+          severity: "error",
+          code: "PRINCIPLE_ID_MISMATCH",
+          file: "manifest.json",
+          message: `Principle ${m.id} in manifest.json is missing from CORE.md`,
+        });
+      }
+    }
+  }
+  return { chineseChars, coreBytes, principleCount };
+}
+
+function validateSkills(packDir: string, manifest: PackManifest | null, issues: LintIssue[]): number {
   // Skills validation (both manifest-listed and all files under skills/)
   const listedSkills = new Map<string, string>();
   if (manifest && Array.isArray(manifest.skills)) {
@@ -504,7 +438,7 @@ export function lintPack(packDir: string, opts?: LintOptions): LintResult {
     }
   };
   // On Windows, core.symlinks=false can materialize a Git symlink as text.
-  if (process.platform === "win32" && isGitRepo(packDir)) {
+  if (isWindows() && isGitRepo(packDir)) {
     for (const rel of gitLsTrackedSymlinks(packDir)) {
       if (rel !== "skills" && !rel.startsWith("skills/")) continue;
       if (fs.lstatSync(path.join(packDir, rel), { throwIfNoEntry: false })?.isFile()) {
@@ -554,121 +488,53 @@ export function lintPack(packDir: string, opts?: LintOptions): LintResult {
         });
       }
 
-      const parsed = parseSkillFrontmatter(fs.readFileSync(skillFile, "utf8"));
-      if (!parsed) {
-        issues.push({
-          severity: "error",
-          code: "MISSING_SKILL_FRONTMATTER",
-          file: relPath,
-          message: `SKILL.md is missing valid YAML frontmatter: ${relPath}`,
-        });
-        continue;
-      }
-
-      const sortedKeys = [...parsed.keys].sort();
-      if (
-        sortedKeys.length !== 2 ||
-        sortedKeys[0] !== "description" ||
-        sortedKeys[1] !== "name"
-      ) {
-        issues.push({
-          severity: "error",
-          code: "INVALID_SKILL_FRONTMATTER_KEYS",
-          file: relPath,
-          message: `SKILL.md frontmatter must contain strictly [name, description]; found [${parsed.keys.join(", ")}]`,
-        });
-      }
-      if (parsed.fields.name !== dirName) {
-        issues.push({
-          severity: "error",
-          code: "SKILL_NAME_MISMATCH",
-          file: relPath,
-          message: `SKILL.md frontmatter name "${parsed.fields.name ?? ""}" must match directory "${dirName}"`,
-        });
-      }
-      if (!parsed.fields.description || parsed.fields.description.trim().length < 10) {
-        issues.push({
-          severity: "error",
-          code: "SKILL_EMPTY_DESCRIPTION",
-          file: relPath,
-          message: `SKILL.md description is empty or too brief in ${relPath}`,
-        });
-      }
+      validateSkillFrontmatter(fs.readFileSync(skillFile, "utf8"), dirName, relPath, "global", issues);
     }
   }
+  return skillCount;
+}
 
-  // Zero-leakage scan across all non-.git files in packDir
-  const extraMatchers = (opts?.extraDenylist ?? [])
-    .filter(Boolean)
-    .map((term) => ({ term, re: compileDenylistPattern(term) }));
-
+function* packLeakageSources(packDir: string): Iterable<{ file: string; text: string }> {
   for (const absFile of listFilesRecursive(packDir)) {
-    const relFile = path.relative(packDir, absFile);
-    const content = fs.readFileSync(absFile, "utf8");
+    yield { file: path.relative(packDir, absFile), text: fs.readFileSync(absFile, "utf8") };
+  }
+}
 
-    for (const sp of SECRET_PATTERNS) {
-      if (sp.regex.test(content)) {
-        issues.push({
-          severity: "error",
-          code: sp.code,
-          file: relFile,
-          message: `Detected potential ${sp.label} in ${relFile}`,
-        });
-      }
-    }
+export function lintPack(packDir: string, opts?: LintOptions): LintResult {
+  const issues: LintIssue[] = [];
+  const corePath = path.join(packDir, "CORE.md");
+  const manifestPath = path.join(packDir, "manifest.json");
+  const changelogPath = path.join(packDir, "CHANGELOG.md");
 
-    const forbiddenWord = BUILTIN_FORBIDDEN_WORD_RE.exec(content);
-    if (forbiddenWord) {
+  for (const [label, filePath] of [
+    ["CORE.md", corePath],
+    ["manifest.json", manifestPath],
+    ["CHANGELOG.md", changelogPath],
+  ] as const) {
+    if (!fs.existsSync(filePath)) {
       issues.push({
         severity: "error",
-        code: "LEAK_FORBIDDEN_TERM",
-        file: relFile,
-        message: `Detected forbidden tool/stack-specific term "${forbiddenWord[0]}" in ${relFile}`,
+        code: "MISSING_REQUIRED_FILE",
+        file: label,
+        message: `Missing required methodology pack file: ${label}`,
       });
     }
-
-    for (const pp of PERSONAL_PATH_PATTERNS) {
-      if (pp.regex.test(content)) {
-        issues.push({
-          severity: "error",
-          code: "LEAK_PERSONAL_PATH",
-          file: relFile,
-          message: `Detected ${pp.label} in ${relFile}`,
-        });
-      }
-    }
-
-    for (const np of NETWORK_LEAK_PATTERNS) {
-      if (np.regex.test(content)) {
-        issues.push({
-          severity: "error",
-          code: np.code,
-          file: relFile,
-          message: `Detected ${np.label} in ${relFile}`,
-        });
-      }
-    }
-
-    for (const ex of extraMatchers) {
-      if (matchesDenylistPattern(content, ex.re)) {
-        issues.push({
-          severity: "error",
-          code: "LEAK_CUSTOM_DENYLIST",
-          file: relFile,
-          message: `Detected custom denylist term "${ex.term}" in ${relFile}`,
-        });
-      }
-    }
   }
+
+  const manifest = readLintManifest(manifestPath, issues);
+  validateManifest(manifest, issues);
+  const coreStats = validateCore(corePath, manifest, issues);
+  const skillCount = validateSkills(packDir, manifest, issues);
+  scanPackLeakage(packLeakageSources(packDir), issues, {
+    scope: "global",
+    extraDenylist: opts?.extraDenylist,
+    checkForbiddenTerms: true,
+    checkNetworkLeaks: true,
+  });
 
   return {
     ok: issues.every((i) => i.severity !== "error"),
     issues,
-    stats: {
-      chineseChars,
-      coreBytes,
-      principleCount,
-      skillCount,
-    },
+    stats: { ...coreStats, skillCount },
   };
 }

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { applyPosixModeIfSupported, isWindows } from "../utils/platform.js";
 import os from "node:os";
 import path from "node:path";
 import type { EvolverPaths } from "../paths.js";
@@ -182,7 +183,8 @@ export function syncStagingToRepo(stagingDir: string, repoDir: string): string[]
         fs.symlinkSync(fs.readlinkSync(from), to);
       } else if (entry.isFile()) {
         writeFileAtomic(to, fs.readFileSync(from));
-        if (process.platform !== "win32") fs.chmodSync(to, fs.statSync(from).mode & 0o777);
+        // Do not stat the source for POSIX mode bits on Windows.
+        if (!isWindows()) applyPosixModeIfSupported(to, fs.statSync(from).mode & 0o777);
       } else {
         throw new Error("Unsupported staged pack entry: " + from);
       }

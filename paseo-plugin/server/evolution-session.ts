@@ -3,7 +3,7 @@ import type { z } from "zod";
 import type { evolverEvolveRpc } from "../shared/contracts.ts";
 import { runEvolverEvolve } from "./control-plane.ts";
 import { resolveDataHome } from "./cli-process.ts";
-import type { EvolverBridgeOptions } from "./evolver-bridge.ts";
+import type { EvolverBridgeOptions } from "./types.ts";
 
 type Request = z.infer<typeof evolverEvolveRpc.input>;
 type Response = z.infer<typeof evolverEvolveRpc.output>;

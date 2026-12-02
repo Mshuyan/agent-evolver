@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { applyPosixModeIfSupported, isInvalidWindowsRelativePath, isWindows } from "./platform.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +14,7 @@ export interface GitRunOptions {
 
 export function runGit(args: string[], opts?: GitRunOptions): string {
   return execFileSync("git", args, {
+    windowsHide: true,
     cwd: opts?.cwd,
     env: opts?.env,
     encoding: "utf8",
@@ -265,13 +267,14 @@ export function gitExportRefToDir(
   repoDir: string, ref: string, destDir: string, opts?: { rejectSymlinksUnder?: string },
 ): void {
   const listing = execFileSync("git", ["ls-tree", "-r", "-z", ref], {
+    windowsHide: true,
     cwd: repoDir,
     encoding: "utf8",
     timeout: 15000,
     maxBuffer: GIT_EXPORT_MAX_BUFFER,
   });
   ensureDir(destDir);
-  const windowsLinksDisabled = process.platform === "win32" && gitConfigValue(repoDir, "core.symlinks") === "false";
+  const windowsLinksDisabled = isWindows() && gitConfigValue(repoDir, "core.symlinks") === "false";
   for (const entry of listing.split("\0")) {
     if (!entry) continue;
     const match = /^(100644|100755|120000) blob ([a-f0-9]+)\t([\s\S]+)$/.exec(entry);
@@ -280,10 +283,11 @@ export function gitExportRefToDir(
     const oid = match[2]!;
     const rel = match[3]!;
     if (path.isAbsolute(rel) || rel.split("/").some((part) => part === ".." || part.toLowerCase() === ".git") ||
-        (process.platform === "win32" && /[\\:]/.test(rel))) {
+        isInvalidWindowsRelativePath(rel)) {
       throw new Error("Refusing to export unsafe tracked path: " + rel);
     }
     const content = execFileSync("git", ["cat-file", "blob", oid], {
+      windowsHide: true,
       cwd: repoDir,
       encoding: "buffer",
       timeout: 15000,
@@ -304,7 +308,7 @@ export function gitExportRefToDir(
       fs.symlinkSync(target, file);
     } else {
       writeFileAtomic(file, content);
-      if (mode === "100755" && process.platform !== "win32") fs.chmodSync(file, 0o755);
+      if (mode === "100755") applyPosixModeIfSupported(file, 0o755);
     }
   }
 }
@@ -313,12 +317,14 @@ export function gitExportRefToDir(
 /** NUL-delimited paths are not trimmed, quoted, or split on newlines. */
 export function gitLsTrackedFiles(repoDir: string): string[] {
   return execFileSync("git", ["ls-files", "-z"], {
+    windowsHide: true,
     cwd: repoDir, encoding: "utf8", timeout: 15000, maxBuffer: GIT_EXPORT_MAX_BUFFER,
   }).split("\0").filter(Boolean);
 }
 
 function gitIndexEntries(repoDir: string): Buffer {
   return execFileSync("git", ["ls-files", "--stage", "-z"], {
+    windowsHide: true,
     cwd: repoDir, timeout: 15000, maxBuffer: GIT_EXPORT_MAX_BUFFER,
   });
 }
@@ -331,6 +337,7 @@ export function gitLsTrackedSymlinks(repoDir: string): string[] {
 
 export function gitHasUntrackedFiles(repoDir: string): boolean {
   return execFileSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
+    windowsHide: true,
     cwd: repoDir, timeout: 15000, maxBuffer: GIT_EXPORT_MAX_BUFFER,
   }).length > 0;
 }
@@ -355,6 +362,7 @@ export function gitIndexTreeOid(repoDir: string, workingTree = repoDir, ownedPat
     runGit([...args, "read-tree", ownedPaths !== undefined && gitHasCommits(repoDir) ? "HEAD" : "--empty"], opts);
     const tracked = ownedPaths === undefined ? gitIndexEntries(repoDir) : Buffer.alloc(0);
     if (tracked.length) execFileSync("git", [...args, "update-index", "-z", "--index-info"], {
+      windowsHide: true,
       ...opts, input: tracked, timeout: 15000, stdio: ["pipe", "pipe", "pipe"],
     });
     if (ownedPaths === undefined) runGit([...args, "add", "-A"], opts);
@@ -381,7 +389,7 @@ function writePackEntry(source: string, dest: string): void {
     copySymbolicLink(source, dest);
   } else if (st.isFile()) {
     writeFileAtomic(dest, fs.readFileSync(source));
-    if (process.platform !== "win32") fs.chmodSync(dest, st.mode & 0o777);
+    applyPosixModeIfSupported(dest, st.mode & 0o777);
   } else {
     throw new Error("Unsupported staged pack entry: " + source);
   }
@@ -403,7 +411,7 @@ export function copyTrackedWorkTree(repoDir: string, destination: string): void 
   }
 }
 
-const workTreePathKey = (rel: string) => process.platform === "win32" ? rel.toLowerCase() : rel;
+const workTreePathKey = (rel: string) => isWindows() ? rel.toLowerCase() : rel;
 
 function packEntries(stagingDir: string): Map<string, string> {
   const staged = new Map<string, string>();
