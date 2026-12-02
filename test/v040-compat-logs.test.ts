@@ -102,7 +102,7 @@ test("all five runner adapters preserve short arguments and use supported Window
   const js = write(path.join(bin, "node_modules", "cli-fixture", "cli.cjs"), [
     'const args = process.argv.slice(2);',
     'const useStdin = args.includes("-") || (args[0] === "-p" && args[1] === "--output-format") ||',
-    '  (args[0] === "run" && args.length === 3);',
+    '  (args[0] === "run" && args.length === 5);',
     'console.log(JSON.stringify({ args, input: useStdin ? require("node:fs").readFileSync(0, "utf8") : null }));',
   ].join("\n"));
   for (const cmd of ["claude", "agy", "opencode", "dsh", "codex"]) {
@@ -117,11 +117,11 @@ test("all five runner adapters preserve short arguments and use supported Window
   const short = 'fixture "prompt" & words';
   const long = "示例 \"text\" & data\r\n".repeat(750); // Longer than cmd.exe permits.
   const adapters = [
-    ["claude-cli", ["-p", short, "--output-format", "text", "--model", "fixture"], ["-p", "--output-format", "text", "--model", "fixture"]],
+    ["claude-cli", ["-p", short, "--output-format", "text", "--model", "fixture", "--effort", "high"], ["-p", "--output-format", "text", "--model", "fixture", "--effort", "high"]],
     ["antigravity-cli", ["-p", short, "--output-format", "text", "--model", "fixture", "--effort", "high"], null],
-    ["opencode-cli", ["run", "--model", "fixture", short], ["run", "--model", "fixture"]],
+    ["opencode-cli", ["run", "--model", "fixture", "--variant", "high", short], ["run", "--model", "fixture", "--variant", "high"]],
     ["dsh-cli", ["headless", short], null],
-    ["codex-cli", ["exec", "-m", "fixture", short], ["exec", "-m", "fixture", "-"]],
+    ["codex-cli", ["exec", "-m", "fixture", "-c", 'model_reasoning_effort="high"', short], ["exec", "-m", "fixture", "-c", 'model_reasoning_effort="high"', "-"]],
   ] as const;
   for (const [adapter, shortArgs, stdinArgs] of adapters) {
     const spec: RunnerSpec = { adapter, model: "fixture", timeoutSeconds: 10, effort: "high" };
@@ -247,7 +247,7 @@ test("config patch validates every section, preserves unmodified nested fields, 
     ['{"rollback":{"windowMinSessions":1.5}}', /rollback.windowMinSessions/],
     ['{"redaction":{"denylistPatterns":[42]}}', /redaction.denylistPatterns/],
     ['{"paseo":{"enabled":true}}', /paseo.enabled/],
-    ['{"projects":{"crossProjectPromoteMinProjects":1}}', /projects.crossProjectPromoteMinProjects/],
+    ['{"projects":{"crossProjectPromoteMinProjects":0}}', /projects.crossProjectPromoteMinProjects/],
     ['{"projects":{"registered":[]}}', /use the project commands/],
     ['{"projects":{"__proto__":{"registered":[]}}}', /projects.__proto__/],
   ] as const) assert.throws(() => applyConfigPatch(changed, invalid), error);
@@ -272,7 +272,7 @@ function checkRuntime(paths: ReturnType<typeof resolvePaths>) {
   const metadata = JSON.parse(fs.readFileSync(paths.runtimeFile, "utf8")) as RuntimeMetadata;
   assert.deepEqual({ ...metadata, updatedAt: null }, {
     schemaVersion: 1, cliEntryPath: CLI, nodeExecPath: process.execPath,
-    platform: process.platform, packageVersion: "0.4.0", updatedAt: null,
+    platform: process.platform, packageVersion: "0.5.0", updatedAt: null,
   });
   assert.ok(Number.isFinite(Date.parse(metadata.updatedAt)));
 }
@@ -280,7 +280,7 @@ function checkRuntime(paths: ReturnType<typeof resolvePaths>) {
 test("CLI keeps inspection and dry runs read-only, records runtime discovery on init/sync, and logs failures", (t) => {
   const { paths } = fixture(t);
   const run = (args: string[], env?: NodeJS.ProcessEnv) => runCli(paths, args, env);
-  assert.equal(run(["--version"]).stdout, "0.4.0\n");
+  assert.equal(run(["--version"]).stdout, "0.5.0\n");
   assert.deepEqual(json(run(["logs"])), { ok: true, logFile: paths.runsLogFile, total: 0, entries: [] });
   assert.equal(json<{ dryRun: boolean }>(run(["collect", "--dry-run"])).dryRun, true);
   assert.equal(json<{ scope: string }>(run(["evolve", "--scope", "project", "--dry-run"])).scope, "project");

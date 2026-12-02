@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import type { EvolverConfig, RunnerSpec } from "../types.js";
 import { execCliSync } from "../utils/proc.js";
+import { acceptLintRepair, buildLintRepairPrompt, parseEvolutionProposal, type LintRepairContext } from "./prompts.js";
 
 export interface RunnerExecutionOptions {
   mockHandler?: (prompt: string) => string;
+  execCli?: typeof execCliSync;
 }
 
 export async function invokeRunner(
@@ -11,8 +13,10 @@ export async function invokeRunner(
   prompt: string,
   opts?: RunnerExecutionOptions
 ): Promise<string> {
+  const configuredEffort = spec.effort?.trim();
+  const effort = configuredEffort && !/^(auto|default)$/i.test(configuredEffort) ? configuredEffort : undefined;
   const timeoutMs = Math.max(5, spec.timeoutSeconds || 600) * 1000;
-  const runCli = (cmd: string, args: string[], stdinArgs?: string[]) => execCliSync(cmd, args, {
+  const runCli = (cmd: string, args: string[], stdinArgs?: string[]) => (opts?.execCli ?? execCliSync)(cmd, args, {
     timeout: timeoutMs,
     maxBuffer: 16 * 1024 * 1024,
     windowsPrompt: { text: prompt, stdinArgs },
@@ -33,6 +37,7 @@ export async function invokeRunner(
     if (spec.model && spec.model !== "default") {
       args.push("--model", spec.model);
     }
+    if (effort) args.push("--effort", effort);
     return runCli("claude", ["-p", prompt, ...args], ["-p", ...args]);
   }
 
@@ -41,9 +46,7 @@ export async function invokeRunner(
     if (spec.model && spec.model !== "default") {
       args.push("--model", spec.model);
     }
-    if (spec.effort) {
-      args.push("--effort", spec.effort);
-    }
+    if (effort) args.push("--effort", effort);
     return runCli("agy", args);
   }
 
@@ -52,6 +55,7 @@ export async function invokeRunner(
     if (spec.model && spec.model !== "default") {
       args.push("--model", spec.model);
     }
+    if (effort) args.push("--variant", effort);
     return runCli("opencode", [...args, prompt], args);
   }
 
@@ -64,6 +68,7 @@ export async function invokeRunner(
     if (spec.model && spec.model !== "default") {
       args.push("-m", spec.model);
     }
+    if (effort) args.push("-c", "model_reasoning_effort=" + JSON.stringify(effort));
     return runCli("codex", [...args, prompt], [...args, "-"]);
   }
 
@@ -88,6 +93,7 @@ export async function invokeRunner(
         model: spec.model,
         messages: [{ role: "user", content: prompt }],
         temperature: 0.2,
+        ...(effort ? { reasoning_effort: effort } : {}),
       }),
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -182,4 +188,16 @@ export async function invokeReviewer(
   if (!spec) return null;
   const output = await invokeRunner(spec, prompt, opts);
   return { output, runnerUsed: runnerLabel(spec) };
+}
+
+/** One repair request, with the same parsing/fallback rules as the original run. */
+export async function runLintRepair(
+  runner: EvolverConfig["runner"],
+  context: LintRepairContext,
+  opts?: RunnerExecutionOptions
+) {
+  return runWithOptionalFallback(runner, buildLintRepairPrompt(context), {
+    ...opts,
+    parseAndValidate: (raw) => acceptLintRepair(context.originalProposal, parseEvolutionProposal(raw)),
+  });
 }

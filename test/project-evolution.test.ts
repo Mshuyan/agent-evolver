@@ -504,7 +504,10 @@ test("all-scope weekly collects once, runs projects first, then finds newly elev
       { mistakeClass: PUZZLE_CLASS, summary: "Same first project" },
       { mistakeClass: "VERIFY_EVIDENCE_BEFORE_CLAIM", summary: "Same project must not be counted twice" },
     ]);
-    assert.deepEqual(collectCrossProjectSignals(config, f.paths), []);
+    const singleProjectElevations = collectCrossProjectSignals(config, f.paths);
+    assert.equal(singleProjectElevations.length, 1);
+    assert.equal(singleProjectElevations[0]?.explicitElevation, true);
+    assert.deepEqual(singleProjectElevations[0]?.projectIds, [first.project.id]);
     const now = new Date().toISOString();
     const date = formatDateInTimezone(new Date(now), config.schedule.timezone);
     writeClaude(f, "first-incident", firstRoot, "Wrong, verify the response first", now);

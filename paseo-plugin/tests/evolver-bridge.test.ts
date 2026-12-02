@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AgentToolContext, PluginHandlerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.ts";
-import { evolverLookupResultSchema, evolverStatusRpc } from "../shared/contracts.ts";
+import {
+  evolverConfigGetRpc, evolverInspectRpc, evolverLookupResultSchema, evolverReviewApplyRpc, evolverStatusRpc,
+} from "../shared/contracts.ts";
 import {
   createEvolverTools,
   EVOLVER_TOOLS_HINT,
@@ -16,6 +18,8 @@ import {
   getEvolverStatus,
   getEvolverConfig,
   saveEvolverConfig,
+  inspectEvolverMethodology,
+  applyEvolverGlobalReview,
   subscribeEvolverPack,
   runEvolverEvolve,
   runEvolverRollback,
@@ -36,7 +40,7 @@ import {
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
-test("registers the four compatible RPCs and nine new RPCs on the server entry", () => {
+test("registers all 13 existing RPCs and both Wave 6B RPCs on the server entry", () => {
   const names: string[] = [];
   let disposed = false;
   const cleanup = contribute({
@@ -45,8 +49,8 @@ test("registers the four compatible RPCs and nine new RPCs on the server entry",
     handle: (contract: { name: string }) => names.push(contract.name),
   } as unknown as Parameters<typeof contribute>[0]);
   assert.deepEqual(names.sort(), [
-    "config-get", "config-save", "doctor", "evolve", "evolve-dry-run", "logs", "project",
-    "record-mistake", "rollback", "scheduler", "status", "subscribe", "sync",
+    "config-get", "config-save", "doctor", "evolve", "evolve-dry-run", "inspect", "logs", "project",
+    "record-mistake", "review-apply", "rollback", "scheduler", "status", "subscribe", "sync",
   ].map((name) => "evolver." + name));
   cleanup();
   assert.equal(disposed, true);
@@ -176,6 +180,243 @@ test("bridges nine Wave 5A RPCs and accepts structured nonzero JSON", async (t) 
   assert.ok(project.ok);
   assert.match(JSON.stringify(project.data), /--claude-rules=false/);
   assert.match(JSON.stringify(project.data), /--skills=true/);
+});
+
+async function makeCliFixture(t: TestContext, source: string) {
+  const evolverHome = await mkdtemp(path.join(os.tmpdir(), "evolver-wave6b-"));
+  t.after(() => rm(evolverHome, { recursive: true, force: true }));
+  const cliPath = path.join(evolverHome, "cli.mjs");
+  await writeFile(cliPath, source);
+  return { evolverHome, cliPath };
+}
+
+type TestProviderEntry = Awaited<ReturnType<PaseoApi["providers"]["snapshot"]>>["entries"][number];
+const provider = (id: string, data: Partial<TestProviderEntry> = {}): TestProviderEntry => ({
+  provider: id, status: "ready", enabled: true, ...data,
+});
+const providerModel = (provider: string, id: string, label = id) => ({ provider, id, label });
+const providersSnapshot = (...entries: TestProviderEntry[]) => ({
+  requestId: "fixture-request", generatedAt: "2026-01-01T00:00:00.000Z", entries,
+});
+
+test("discovers provider models and exact thinking options with populated adapter preference", async (t) => {
+  const opts = await makeCliFixture(t, "console.log('{}')");
+  const codex = {
+    ...providerModel("codex", "fixture-codex", "Fixture Codex"),
+    isDefault: true, thinkingOptions: [{ id: "minimal", label: "Minimal", description: "Fixture" }, { id: "xhigh", label: "Extra high" }],
+    defaultThinkingOptionId: "minimal",
+  };
+  const result = await getEvolverConfig(opts, { providers: {
+    snapshot: async () => providersSnapshot(
+      provider("claude", { models: [providerModel("claude", "fixture-claude")] }),
+      provider("antigravity", { models: [providerModel("antigravity", "fixture-standard")] }),
+      provider("antigravity-forms", { models: [providerModel("antigravity-forms", "fixture-forms")] }),
+      provider("codex", { models: [codex] }),
+      provider("opencode", { status: "unavailable" }),
+      provider("dsh", { models: [providerModel("dsh", "fixture-dsh")] }),
+      provider("dsh-managed", { models: [providerModel("dsh-managed", "fixture-managed")] }),
+      provider("unmapped", { models: [providerModel("unmapped", "fixture-unmapped")] }),
+    ),
+  } });
+  const catalog = evolverConfigGetRpc.output.parse(result).providerCatalog;
+  assert.equal(result.ok, true);
+  assert.deepEqual(catalog["codex-cli"], { available: true, providerId: "codex", models: [{
+    id: "fixture-codex", label: "Fixture Codex", isDefault: true,
+    thinkingOptions: [{ id: "minimal", label: "Minimal" }, { id: "xhigh", label: "Extra high" }],
+    defaultThinkingOptionId: "minimal",
+  }] });
+  assert.deepEqual(catalog["claude-cli"]?.models, [{ id: "fixture-claude", label: "fixture-claude", thinkingOptions: [] }]);
+  assert.equal(catalog["antigravity-cli"]?.providerId, "antigravity-forms");
+  assert.equal(catalog["dsh-cli"]?.providerId, "dsh-managed");
+  assert.deepEqual(catalog["opencode-cli"], { available: false, providerId: "opencode", models: [] });
+  assert.equal(catalog["openai-compatible"], undefined);
+  assert.equal(catalog.mock, undefined);
+});
+
+test("waits for relevant loading providers, lists missing models, and uses populated fallback aliases", async (t) => {
+  const opts = await makeCliFixture(t, "console.log('{}')");
+  const calls: string[] = [];
+  const result = await getEvolverConfig(opts, { providers: {
+    snapshot: async () => providersSnapshot(provider("codex", { status: "loading" })),
+    waitForReady: async (options) => {
+      assert.ok(options?.timeoutMs && options.timeoutMs <= 2_500);
+      calls.push("wait");
+      return providersSnapshot(
+        provider("codex"),
+        provider("antigravity-forms", { models: [] }),
+        provider("antigravity", { models: [providerModel("antigravity", "fixture-standard")] }),
+        provider("dsh-managed", { enabled: false, models: [providerModel("dsh-managed", "fixture-off")] }),
+        provider("dsh", { models: [providerModel("dsh", "fixture-dsh")] }),
+      );
+    },
+    listModels: async (id) => {
+      calls.push(id);
+      return { provider: id, models: [providerModel(id, "fixture-loaded")], requestId: "fixture-models", fetchedAt: "2026-01-01" };
+    },
+  } });
+  assert.deepEqual(calls, ["wait", "codex"]);
+  assert.equal(result.providerCatalog["codex-cli"]?.models[0]?.id, "fixture-loaded");
+  assert.equal(result.providerCatalog["antigravity-cli"]?.providerId, "antigravity");
+  assert.equal(result.providerCatalog["dsh-cli"]?.providerId, "dsh");
+});
+
+test("provider discovery degrades on absent or rejecting SDK and bounds stalled SDK calls", { timeout: 4_000 }, async (t) => {
+  const opts = { ...await makeCliFixture(t, "console.log('{}')"), providerTimeoutMs: 25 };
+  const never = () => new Promise<never>(() => {});
+  const [absent, rejecting, stalled, partial] = await Promise.all([
+    getEvolverConfig(opts),
+    getEvolverConfig(opts, { providers: { snapshot: async () => { throw new Error("fixture discovery failure"); } } }),
+    getEvolverConfig(opts, { providers: { snapshot: never } }),
+    getEvolverConfig(opts, { providers: {
+      snapshot: async () => providersSnapshot(
+        provider("claude", { models: [providerModel("claude", "fixture-partial")] }),
+        provider("codex", { status: "loading" }),
+      ),
+      waitForReady: never,
+    } }),
+  ]);
+  for (const result of [absent, rejecting, stalled, partial]) {
+    assert.equal(result.ok, true);
+    assert.equal(result.error, null);
+    assert.equal(result.config?.runner.primary.model, "default");
+  }
+  for (const result of [absent, rejecting, stalled]) assert.deepEqual(result.providerCatalog, {});
+  assert.equal(partial.providerCatalog["claude-cli"]?.models[0]?.id, "fixture-partial");
+  assert.equal(partial.providerCatalog["codex-cli"]?.available, false);
+});
+
+test("passes model-specific effort and explicit clearing through config --patch", async (t) => {
+  const opts = await makeCliFixture(t, [
+    'const [command, flag, body, ...extra] = process.argv.slice(2);',
+    'if (command !== "config" || flag !== "--patch" || extra.length) process.exit(1);',
+    'const patch = JSON.parse(body);',
+    'const runner = Object.fromEntries(Object.entries(patch.runner).map(([role, spec]) => {',
+    '  const merged = { adapter: "codex-cli", model: "fixture", timeoutSeconds: 60, effort: "high", ...spec };',
+    '  if (merged.effort === null || !merged.effort.trim()) delete merged.effort;',
+    '  return [role, merged];',
+    '}));',
+    'console.log(JSON.stringify({ runner, patch }));',
+  ].join("\n"));
+  for (const effort of ["minimal", "", null, undefined]) {
+    const runner = { primary: effort === undefined ? {} : { effort }, reviewer: { effort: "off" } };
+    const result = await saveEvolverConfig({ patch: { runner } }, opts);
+    assert.equal(result.ok, true, result.error ?? undefined);
+    assert.deepEqual(result.config?.patch, { runner });
+    assert.equal(result.config?.runner.primary.effort, effort === undefined ? "high" : effort || undefined);
+    assert.equal(result.config?.runner.reviewer?.effort, "off");
+  }
+});
+
+const fixtureDate = "2026-01-01";
+const fixtureVersion = "1.2.0";
+const fixtureReviewDate = "2026-01-02";
+const fixtureReviewPath = "review with spaces.json";
+const fixtureSkill = { name: "methodology-fixture", path: "skills/methodology-fixture/SKILL.md", description: "Fixture guide" };
+const fixturePrinciple = {
+  id: "P-TEST-01", title: "Check the contract", domain: "test", status: "probation",
+  introducedIn: fixtureVersion, lastTouchedIn: fixtureVersion, targetMistakeClass: "fixture-mistake", playbook: fixtureSkill.name,
+};
+const fixtureReview = {
+  schemaVersion: 1, date: fixtureReviewDate, createdAt: fixtureReviewDate + "T00:00:00.000Z", version: "1.3.0",
+  repoDir: "fixture-pack", reviewBranch: null, reviewArtifactPath: fixtureReviewPath, scorecard: null,
+  summary: "Consider a fixture rule", baseVersion: fixtureVersion,
+  proposal: {
+    analysisSummary: "Fixture review", l0ToL3Findings: [], selfCritiquePass: {
+      overfittingRisk: "low", sideEffectRisk: "low", leakageCheckPassed: true, notes: "",
+    }, bumpLevel: "minor",
+    principleChanges: [{ action: "update", id: fixturePrinciple.id, title: fixturePrinciple.title, domain: fixturePrinciple.domain,
+      targetMistakeClass: fixturePrinciple.targetMistakeClass, playbook: fixtureSkill.name,
+      trigger: "Fixture trigger", actionText: "Verify the result", antiPattern: "Guessing", selfCheck: "Was it verified?" }],
+    skillUpdates: [], changelogBullets: ["Update one rule"],
+  },
+};
+const fixtureInspection = {
+  ok: true, version: fixtureVersion, remoteUrl: null, branch: "main", packDir: "fixture-pack",
+  coreMarkdown: "# Core fixture\n\nA full rule.",
+  manifest: {
+    schemaVersion: 1, packVersion: fixtureVersion, updatedAt: fixtureDate,
+    coreBudget: { maxChineseChars: 500, maxPrinciples: 2, maxBytes: 2048 },
+    principles: [fixturePrinciple], skills: [fixtureSkill], changelogSummary: "Fixture",
+  },
+  skills: [{ ...fixtureSkill, content: "# Full fixture guide" }],
+  changelogMarkdown: "# Changelog\n\nOne release.", pendingReviews: [fixtureReview],
+  hardenSuggestions: [{ id: "fixture-rule", title: "Check the contract", targetMistakeClass: "fixture-mistake",
+    mechanism: "lint", description: "Check every fixture." }],
+  candidates: [{ mistakeClass: "fixture-mistake", severity: "normal", occurrences: 3, sessionIds: ["fixture-session"],
+    firstSeen: fixtureDate, lastSeen: fixtureReviewDate, status: "ready", proposedDomain: "test",
+    summary: "Fixture candidate", l3RootCause: "Contract was not checked." }],
+  recentRetros: [{ date: fixtureDate, summary: "Fixture summary" }, { date: fixtureReviewDate, summary: "Missing file" }],
+  rollbackTags: ["v1.1.0", "v1.2.0"],
+};
+
+test("validates inspect output and attaches full managed retros without dropping the CLI summary", async (t) => {
+  const opts = await makeCliFixture(t, [
+    'if (JSON.stringify(process.argv.slice(2)) !== JSON.stringify(["inspect"])) process.exit(1);',
+    "console.log(JSON.stringify(" + JSON.stringify(fixtureInspection) + "));",
+  ].join("\n"));
+  const retros = path.join(opts.evolverHome, "private", "retros");
+  await mkdir(retros, { recursive: true });
+  const markdown = "# Retro\n\n## Analysis Summary\nFixture summary\n\n## Evidence\nFull fixture evidence\n";
+  await writeFile(path.join(retros, fixtureDate + ".md"), markdown);
+  await writeFile(path.join(retros, "2025-12-31.md"), "# Not selected by the CLI");
+  const result = evolverInspectRpc.output.parse(await inspectEvolverMethodology(opts));
+  assert.deepEqual(result, {
+    ...fixtureInspection, error: null,
+    recentRetros: [{ ...fixtureInspection.recentRetros[0], markdown }, { ...fixtureInspection.recentRetros[1], markdown: null }],
+  });
+});
+
+test("rejects malformed inspect output and does not read date strings as arbitrary file paths", async (t) => {
+  const malformed = await makeCliFixture(t, "console.log(JSON.stringify({ ok: true, pendingReviews: 'invalid' }))");
+  assert.equal((await inspectEvolverMethodology(malformed)).ok, false);
+  const date = "../../fixture";
+  const cli = await makeCliFixture(t, "console.log(JSON.stringify(" +
+    JSON.stringify({ ...fixtureInspection, recentRetros: [{ date, summary: "Invalid date" }] }) + "));");
+  await mkdir(path.join(cli.evolverHome, "private", "retros"), { recursive: true });
+  await writeFile(path.join(cli.evolverHome, "fixture.md"), "Not a retrospective");
+  assert.deepEqual((await inspectEvolverMethodology(cli)).recentRetros, [{ date, summary: "Invalid date", markdown: null }]);
+});
+
+test("applies only the requested review or CLI default, and reports success only after sync", async (t) => {
+  const opts = await makeCliFixture(t, [
+    'const [cmd, sub, ...args] = process.argv.slice(2);',
+    'const review = ' + JSON.stringify(fixtureReviewPath) + ';',
+    'const base = { ok:true, appliedVersion:"1.3.0", reviewArtifactPath:review, reviewBranch:null, synced:true };',
+    'if (cmd !== "review" || sub !== "apply") process.exit(1);',
+    'if (args.length === 0 || (args.length === 2 && args[0] === "--review" && args[1] === review) ||',
+    '    (args.length === 1 && args[0] === "--review=-fixture.json")) console.log(JSON.stringify(base));',
+    'else if (args[1] === "unsynced.json") console.log(JSON.stringify({ ...base, synced: false }));',
+    'else { console.error("No matching pending global review"); process.exit(1); }',
+  ].join("\n"));
+  for (const input of [{}, { reviewPath: fixtureReviewPath }, { reviewPath: "-fixture.json" }]) {
+    const result = evolverReviewApplyRpc.output.parse(await applyEvolverGlobalReview(input, opts));
+    assert.equal(result.ok, true, result.error ?? undefined);
+    assert.equal(result.appliedVersion, "1.3.0");
+    assert.equal(result.reviewArtifactPath, fixtureReviewPath);
+    assert.match(result.summary, /1\.3\.0/);
+  }
+  for (const reviewPath of ["", "missing.json", "unsynced.json"]) {
+    const result = await applyEvolverGlobalReview({ reviewPath }, opts);
+    assert.equal(result.ok, false);
+    assert.equal(result.appliedVersion, undefined);
+    assert.ok(result.error);
+    if (reviewPath === "missing.json") assert.match(result.error, /No matching pending global review/);
+  }
+});
+
+test("lists global approval log entries using the Wave 6A review command filter", async (t) => {
+  const log = {
+    id: "fixture-review-log", startedAt: fixtureDate, finishedAt: fixtureDate, durationMs: 9,
+    command: "review", action: "apply", scope: "global", trigger: "paseo", status: "ok",
+    summary: "Applied and synced", versionAfter: "1.3.0",
+  };
+  const opts = await makeCliFixture(t, [
+    'if (process.argv.slice(2).join(" ") !== "logs --command review") process.exit(1);',
+    "console.log(JSON.stringify(" + JSON.stringify({ ok: true, logFile: "runs.jsonl", total: 1, entries: [log] }) + "));",
+  ].join("\n"));
+  const result = await getEvolverLogs({ command: "review" }, opts);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.entries, [log]);
 });
 
 test("hands off a long evolution to a daemon session and polls without starting it twice", async () => {

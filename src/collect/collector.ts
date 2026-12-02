@@ -148,6 +148,15 @@ function explicitProjectOverride(session: NormalizedSession, turnIndex: number):
   return pattern.exec(session.turns[index]!.text)?.[1] ?? pattern.exec(assistant?.text ?? "")?.[1];
 }
 
+function inferSignalClass(signal: FrictionSignal): string | undefined {
+  if (signal.type === "SESSION_REVIEW_SAMPLE") return undefined;
+  // The added context aids reflection, but does not redefine what the user corrected.
+  const evidence = signal.type === "USER_CORRECTION"
+    ? signal.evidenceExcerpt.split("\n").findLast((line) => line.startsWith("User: ")) ?? signal.evidenceExcerpt
+    : signal.evidenceExcerpt;
+  return inferMistakeClass(signal.type, evidence);
+}
+
 function persistIncidents(incidentsDir: string, candidates: RedactedIncident[]): RedactedIncident[] {
   const accepted: RedactedIncident[] = [];
   const existingIdsByDate = new Map<string, Set<string>>();
@@ -295,9 +304,14 @@ export async function collectSessionsAndIncidents(
     const dateStr = formatDateInTimezone(new Date(occurredAt), config.schedule.timezone);
 
     for (const sig of arc.frictionSignals) {
+      const isSample = sig.type === "SESSION_REVIEW_SAMPLE";
+      const owners = arc.sessions.filter((session) => session.frictionSignals.some((signal) =>
+        signal === sig || (!isSample && signal.type === sig.type && signal.evidenceExcerpt === sig.evidenceExcerpt)));
+      const sessionIds = [...new Set(owners.map((session) => session.sessionId))];
+      const sampleIdentity = isSample ? ":" + sessionIds.join(",") : "";
       const id = crypto
         .createHash("sha256")
-        .update(`${arc.arcId}:${sig.type}:${sig.turnIndex}:${sig.summary}`)
+        .update(`${arc.arcId}:${sig.type}:${sig.turnIndex}:${sig.summary}${sampleIdentity}`)
         .digest("hex")
         .slice(0, 16);
 
@@ -306,7 +320,7 @@ export async function collectSessionsAndIncidents(
         date: dateStr,
         arcId: arc.arcId,
         sources: arc.sources,
-        sessionIds: arc.sessionIds,
+        sessionIds,
         effectiveVersion: arc.effectiveVersion,
         signalType: sig.type,
         severity: sig.severity,
@@ -315,7 +329,7 @@ export async function collectSessionsAndIncidents(
         suspectedOverridePrincipleId: sig.suspectedOverridePrincipleId,
         createdAt: nowIso,
         occurredAt,
-        inferredMistakeClass: inferMistakeClass(sig.type, sig.evidenceExcerpt),
+        inferredMistakeClass: inferSignalClass(sig),
         scope: "global",
         projectId: project?.id ?? null,
         projectRoot: null,
@@ -395,7 +409,7 @@ export async function collectSessionsAndIncidents(
           suspectedOverridePrincipleId: overrideId,
           createdAt: nowIso,
           occurredAt: signalTime,
-          inferredMistakeClass: inferMistakeClass(sig.type, sig.evidenceExcerpt),
+          inferredMistakeClass: inferSignalClass(sig),
           scope: "project",
           projectId: project.id,
           projectRoot: project.rootPath,

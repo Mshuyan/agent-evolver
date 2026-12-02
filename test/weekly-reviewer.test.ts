@@ -31,9 +31,10 @@ import type {
   HardenSuggestion,
   PackManifest,
   PrincipleMeta,
+  RedactedIncident,
   VersionScorecard,
 } from "../dist/types.js";
-import { ensureDir, writeJsonAtomic } from "../dist/utils/fs.js";
+import { appendJsonl, ensureDir, writeJsonAtomic } from "../dist/utils/fs.js";
 import {
   gitCommitAll,
   gitInit,
@@ -261,6 +262,19 @@ const ADD_CHANGE = {
   antiPattern: "拖延或跳过回归核对。",
   selfCheck: "是否存在变更后的回归记录？",
 };
+
+function seedAddEvidence(paths: EvolverPaths): void {
+  const now = new Date();
+  const date = formatDateInTimezone(now, TZ);
+  const evidence: RedactedIncident = {
+    id: "fixture-incident", date, arcId: "fixture-arc", sessionIds: ["fixture-session"],
+    sources: ["claude"], effectiveVersion: "1.0.0", signalType: "UNVERIFIED_COMPLETION",
+    inferredMistakeClass: ADD_CHANGE.targetMistakeClass, severity: "high",
+    summary: "Missing verification before completion", contextExcerpt: "The final check did not run",
+    createdAt: now.toISOString(), occurredAt: now.toISOString(),
+  };
+  appendJsonl(path.join(paths.incidentsDir, date + ".jsonl"), evidence);
+}
 
 const ADD_PROPOSAL = baseProposal({
   analysisSummary: "新增回归核对原则",
@@ -666,6 +680,7 @@ test("reviewer rejection blocks publish and leaves the live pack byte-unchanged"
   const sb = createSandbox();
   try {
     const { paths, config } = sb;
+    seedAddEvidence(paths);
     config.runner.reviewer = { adapter: "mock", model: "mock-reviewer", timeoutSeconds: 30 };
     const corePath = path.join(paths.defaultPackRepo, "CORE.md");
     const coreBefore = fs.readFileSync(corePath, "utf8");
@@ -705,6 +720,7 @@ test("reviewer approval publishes v1.1.0 with the new probation principle", asyn
   const sb = createSandbox();
   try {
     const { paths, config } = sb;
+    seedAddEvidence(paths);
     config.runner.reviewer = { adapter: "mock", model: "mock-reviewer", timeoutSeconds: 30 };
 
     const res = await runEvolve(config, paths, {
@@ -738,6 +754,7 @@ test("publish.mode review stages a review branch and artifacts without touching 
   const sb = createSandbox();
   try {
     const { paths, config } = sb;
+    seedAddEvidence(paths);
     config.publish.mode = "review";
     const repo = paths.defaultPackRepo;
     const corePath = path.join(repo, "CORE.md");
@@ -796,6 +813,7 @@ test("post-publish sync failure auto-rolls back to the previous stable tag", asy
   const sb = createSandbox();
   try {
     const { paths, config } = sb;
+    seedAddEvidence(paths);
     fs.rmSync(paths.syncStateFile, { force: true });
     fs.mkdirSync(paths.syncStateFile);
 

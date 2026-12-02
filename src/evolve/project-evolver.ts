@@ -54,6 +54,9 @@ import { compareSemverStrings } from "../utils/git.js";
 import { withFileLock, withFileLockSync } from "../utils/lock.js";
 import { addDaysToDateString, formatDateInTimezone, isValidDateString } from "../utils/time.js";
 import {
+  incidentMatchesClass,
+  linkFindingIncidents,
+  mistakeClassKey as classKey,
   loadCandidates,
   markCandidatesPromoted,
   returnPrinciplesToIncubator,
@@ -61,8 +64,8 @@ import {
   updateCandidatesFromRun,
 } from "./candidates.js";
 import { loadRecentIncidents, loadRecentRetros, loadRecentScorecards } from "./eval.js";
-import { parseEvolutionProposal, parseReviewerFeedback } from "./prompts.js";
-import { invokeReviewer, runWithOptionalFallback } from "./runners.js";
+import { GLOBAL_ELEVATION_CRITERIA, parseEvolutionProposal, parseReviewerFeedback } from "./prompts.js";
+import { invokeReviewer, runLintRepair, runWithOptionalFallback } from "./runners.js";
 
 const DAY_MS = 24 * 3600 * 1000;
 const OVER_CONSERVATIVE_RE =
@@ -136,7 +139,7 @@ function evaluateProject(opts: ProjectEvalOptions, transientIncidents: RedactedI
     ...transientIncidents,
   ]).filter((inc) => inc.date >= startDate && inc.date <= date &&
     (!inc.projectId || inc.projectId === project.id) && inc.scope !== "global" &&
-    Date.parse(inc.occurredAt ?? inc.createdAt) <= refNowMs);
+    Date.parse(inc.occurredAt ?? inc.createdAt) <= refNowMs).filter((incident) => incident.signalType !== "SESSION_REVIEW_SAMPLE");
   const dayIncidents = incidents.filter((inc) => inc.date === date);
 
   // Scope both arc and session counts, including handoff arcs with mixed
@@ -375,6 +378,7 @@ function budgetText(manifest: ProjectPackManifest, core: string): string {
 
 function incidentEvidence(incidents: RedactedIncident[]) {
   return incidents.slice(0, 30).map((incident) => ({
+    id: incident.id,
     sessionIds: incident.sessionIds,
     severity: incident.severity,
     signalType: incident.signalType,
@@ -417,7 +421,9 @@ export function buildProjectEvolutionPrompt(ctx: ProjectPromptContext): string {
     );
   }
   sections.push(
-    "仅输出 JSON。跨代码库通用的发现可设置可选字段 elevateToGlobal: true，并让 mistakeClass 和根因脱离项目专名与路径。",
+    "仅输出 JSON。每条发现用 evidenceIncidentIds 引用真实事件 id。SESSION_REVIEW_SAMPLE 仅在确认具体失误时才是证据。",
+    "满足下列定性标准的发现可标记 elevateToGlobal: true，项目数量不是资格：" + GLOBAL_ELEVATION_CRITERIA,
+    "参考孵化池中 ready 候选的独立会话证据，并让升格的 mistakeClass 和根因脱离项目专名与路径。",
     JSON.stringify({
       analysisSummary: "复盘摘要",
       l0ToL3Findings: [{
@@ -425,7 +431,7 @@ export function buildProjectEvolutionPrompt(ctx: ProjectPromptContext): string {
         l2ProcessGap: "流程缺口", l3CognitiveRootCause: "认知根因",
         severity: "normal | high",
         recommendedAction: "incubate | promote_principle | update_skill | tune_existing | no_change",
-        elevateToGlobal: false,
+        elevateToGlobal: false, evidenceIncidentIds: ["真实事件 id"],
       }],
       selfCritiquePass: { overfittingRisk: "low | medium | high", sideEffectRisk: "low | medium | high", leakageCheckPassed: true, notes: "依据" },
       bumpLevel: "none | patch | minor",
@@ -436,7 +442,7 @@ export function buildProjectEvolutionPrompt(ctx: ProjectPromptContext): string {
         trigger: "触发条件", actionText: "行动", antiPattern: "反例", selfCheck: "自检",
         replacesIds: [], demoteToSkill: "project-example", demotedGuidance: "仅在 demote 时填写",
       }],
-      skillUpdates: [{ name: "project-example", description: "Skill 描述", appendSectionMarkdown: "追加指导" }],
+      skillUpdates: [{ name: "project-example", description: "Skill 描述", appendSectionMarkdown: "追加或替换的小节（可选）", replaceSectionHeading: "二级标题（可选）", replaceBodyMarkdown: "完整正文，不含 YAML（可选）" }],
       hardenSuggestions: [{ title: "标题", targetMistakeClass: "stable-mistake-class", mechanism: "hook | lint | script | ci", description: "确定性检查", relatedPrincipleId: "PP-DOMAIN-01" }],
     }, null, 2)
   );
@@ -508,21 +514,26 @@ interface ElevateCandidate {
   summary: string;
   severity: "normal" | "high";
   recordedAt: string;
-}
-
-function classKey(value: string): string {
-  return value.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  sessionIds?: string[];
+  elevateToGlobal?: boolean;
 }
 
 function elevateFile(privatePaths: ProjectPrivatePaths): string {
-  return path.join(privatePaths.rootDir, "elevate-candidates.json");
+  return path.join(privatePaths.rootDir, "elevates", "findings.json");
 }
 
 function loadElevates(privatePaths: ProjectPrivatePaths): ElevateCandidate[] {
-  const list = readJson<ElevateCandidate[]>(elevateFile(privatePaths), []);
-  return Array.isArray(list)
-    ? list.filter((item) => typeof item?.mistakeClass === "string" && Boolean(classKey(item.mistakeClass)))
-    : [];
+  const byClass = new Map<string, ElevateCandidate>();
+  for (const file of [path.join(privatePaths.rootDir, "elevate-candidates.json"), elevateFile(privatePaths)]) {
+    const items = readJson<ElevateCandidate[]>(file, []);
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      if (typeof item?.mistakeClass !== "string") continue;
+      const key = classKey(item.mistakeClass);
+      if (key) byClass.set(key, item);
+    }
+  }
+  return [...byClass.values()];
 }
 
 function persistProjectFindings(
@@ -531,19 +542,26 @@ function persistProjectFindings(
   proposal: EvolutionProposal
 ): void {
   withFileLockSync(privatePaths.lockFile, () => {
-    updateCandidatesFromRun(privatePaths.candidatesFile, incidents, proposal.l0ToL3Findings);
+    const candidates = updateCandidatesFromRun(privatePaths.candidatesFile, incidents, proposal.l0ToL3Findings);
     const findings = proposal.l0ToL3Findings.filter((finding) => finding.elevateToGlobal === true);
     if (!findings.length) return;
     const items = new Map(loadElevates(privatePaths).map((item) => [classKey(item.mistakeClass), item]));
     for (const finding of findings) {
       const key = classKey(finding.mistakeClass);
-      if (!key || items.has(key)) continue;
+      if (!key) continue;
+      const previous = items.get(key);
+      const candidate = candidates.find((item) => classKey(item.mistakeClass) === key);
+      const evidence = linkFindingIncidents(incidents, finding);
+      const sessionIds = [...new Set([...(previous?.sessionIds ?? []), ...(candidate?.sessionIds ?? []),
+        ...evidence.flatMap((incident) => incident.sessionIds)])];
       items.set(key, {
         mistakeClass: key,
         l3RootCause: finding.l3CognitiveRootCause,
         summary: finding.l0Symptom,
-        severity: finding.severity,
+        severity: candidate?.severity === "high" || (previous?.severity === "high" && previous.sessionIds?.length) ? "high" : "normal",
         recordedAt: new Date().toISOString(),
+        sessionIds,
+        elevateToGlobal: true,
       });
     }
     writeJsonAtomic(elevateFile(privatePaths), Array.from(items.values()));
@@ -678,8 +696,8 @@ async function runProjectEvolveInner(
   const run = await runWithOptionalFallback(config.runner, prompt, {
     mockHandler: opts.mockHandler, parseAndValidate: parseEvolutionProposal,
   });
-  const proposal = run.parsed ?? parseEvolutionProposal(run.output);
-  const details = { proposal, runnerUsed: run.runnerUsed, usedFallback: run.usedFallback };
+  let proposal = run.parsed ?? parseEvolutionProposal(run.output);
+  let details = { proposal, runnerUsed: run.runnerUsed, usedFallback: run.usedFallback };
   if (!opts.dryRun) {
     persistProjectFindings(privatePaths, incidents, proposal);
     persistHardenSuggestions(privatePaths, scorecard, proposal);
@@ -689,11 +707,12 @@ async function runProjectEvolveInner(
   }
 
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-project-stage-"));
-  const stagingPack = path.join(stagingRoot, "pack");
-  try {
+  const stage = (attempt: "initial" | "repair", proposal: EvolutionProposal) => {
+    const attemptRoot = path.join(stagingRoot, attempt);
+    const stagingPack = path.join(attemptRoot, "pack");
     // stageCurrentProjectPack seeds a missing live manifest. A preview or
     // pending review is not authorization to create one.
-    const stagedCurrent = manifest ? stageCurrentProjectPack(project, stagingPack) : currentManifest;
+    const stagedCurrent = manifest ? stageCurrentProjectPack(project, stagingPack) : structuredClone(currentManifest);
     if (!manifest) writeFileAtomic(path.join(stagingPack, "CORE.md"), core);
     stagedCurrent.skills = stagedCurrent.skills.map((skill) => ({
       ...skill,
@@ -702,9 +721,9 @@ async function runProjectEvolveInner(
     writeProjectManifest(path.join(stagingPack, "manifest.json"), stagedCurrent);
     const snapshots = listProjectSnapshots(privatePaths);
     const baseline = !opts.dryRun && project.publishMode === "auto" && snapshots.length === 0
-      ? path.join(stagingRoot, "baseline") : undefined;
+      ? path.join(attemptRoot, "baseline") : undefined;
     if (baseline) copyDirAtomic(stagingPack, baseline);
-    let nextVersion = bumpSemver(stagedCurrent.packVersion, proposal.bumpLevel);
+    let nextVersion = bumpSemver(stagedCurrent.packVersion, proposal.bumpLevel === "minor" ? "minor" : "patch");
     while (snapshots.includes("v" + nextVersion)) nextVersion = bumpSemver(nextVersion, "patch");
 
     // Validate operations that disappear from the final staged manifest (e.g.
@@ -716,6 +735,7 @@ async function runProjectEvolveInner(
       (change.action === "promote" && !scorecard.verdicts.some((v) => v.principleId === change.id && v.verdict === "promote")));
     const blockedSkills = !project.syncSkills &&
       (proposal.skillUpdates.length > 0 || proposal.principleChanges.some((change) => change.action === "demote"));
+    const summary = proposal.changelogBullets[0] ?? proposal.analysisSummary;
     if (invalidChanges.length || blockedSkills) {
       const lint = lintProjectPack(stagingPack, lintOptions);
       lint.issues.push(...invalidChanges.map((change) => ({
@@ -727,14 +747,35 @@ async function runProjectEvolveInner(
         message: "Publishing these changes would require project Skill syncing",
       });
       lint.ok = false;
-      return finish("lint_rejected", { ...details, lint }, "Deterministic project proposal validation failed");
+      return { stagingPack, stagedCurrent, stagedManifest: stagedCurrent, nextVersion, baseline, lint, summary };
     }
-    const summary = proposal.changelogBullets[0] ?? proposal.analysisSummary;
     const stagedManifest = applyProjectChangesToStaging(
       stagingPack, proposal.principleChanges, proposal.skillUpdates, nextVersion, { changelogSummary: summary }
     );
     const lint = lintProjectPack(stagingPack, lintOptions);
-    if (!lint.ok) return finish("lint_rejected", { ...details, lint }, "Project staging failed lint");
+    return { stagingPack, stagedCurrent, stagedManifest, nextVersion, baseline, lint, summary };
+  };
+  try {
+    let staged = stage("initial", proposal);
+    let lintRepairNote = "";
+    if (!staged.lint.ok) {
+      const firstIssues = staged.lint.issues.filter((issue) => issue.severity === "error").map((issue) => issue.code).join(", ");
+      try {
+        const repair = await runLintRepair(config.runner, {
+          mode: opts.mode, date, originalProposal: proposal, lintIssues: staged.lint.issues,
+          coreMarkdown: core, manifest: currentManifest,
+        }, { mockHandler: opts.mockHandler });
+        const repaired = repair.parsed!;
+        staged = stage("repair", repaired);
+        proposal = repaired;
+        details = { proposal, runnerUsed: repair.runnerUsed, usedFallback: run.usedFallback || repair.usedFallback };
+        lintRepairNote = "Lint repair " + (staged.lint.ok ? "passed" : "failed") + " after: " + firstIssues;
+      } catch {
+        lintRepairNote = "Lint repair could not produce a valid staged proposal after: " + firstIssues;
+      }
+    }
+    const { stagingPack, stagedCurrent, stagedManifest, nextVersion, baseline, lint, summary } = staged;
+    if (!lint.ok) return finish("lint_rejected", { ...details, lint }, "Project staging failed lint. " + lintRepairNote);
 
     let reviewerOutcome: ReviewerFeedback | null = null;
     if (config.runner.reviewer) {
@@ -764,26 +805,33 @@ async function runProjectEvolveInner(
         summary, proposal, scorecard,
       });
       return finish("review_pending", { ...verified, reviewArtifactPath: reviewArtifact.reviewArtifactPath },
-        "Staged project pack awaits explicit approval");
+        "Staged project pack awaits explicit approval. " + lintRepairNote);
     }
     if (baseline) saveProjectSnapshot(privatePaths, stagedCurrent.packVersion, baseline);
     const synced = syncProjectArtifacts(project, privatePaths, stagingPack, nextVersion);
     const promoted = proposal.principleChanges.filter((change) => change.action === "add" || change.action === "promote")
       .map((change) => change.targetMistakeClass);
     withFileLockSync(privatePaths.lockFile, () => markCandidatesPromoted(privatePaths.candidatesFile, promoted));
-    return finish("published", { ...verified, updatedFiles: synced.updatedFiles }, "Published project pack via private snapshot");
+    return finish("published", { ...verified, updatedFiles: synced.updatedFiles }, "Published project pack via private snapshot. " + lintRepairNote);
   } finally {
     fs.rmSync(stagingRoot, { recursive: true, force: true });
   }
 }
 
-export function collectCrossProjectSignals(config: EvolverConfig, paths: EvolverPaths): CrossProjectSignal[] {
+export function collectCrossProjectSignals(
+  config: EvolverConfig,
+  paths: EvolverPaths,
+  date = formatDateInTimezone(new Date(), config.schedule.timezone),
+): CrossProjectSignal[] {
   const projects = (config.projects?.registered ?? []).filter((project) => project.enabled);
   const signals = new Map<string, {
     projects: Map<string, string>;
     domains: Map<string, Set<string>>;
     titles: Set<string>;
     summaries: Set<string>;
+    sessionIds: Set<string>;
+    explicitElevation: boolean;
+    high: boolean;
   }>();
   for (const project of projects) {
     const opts = {
@@ -794,14 +842,31 @@ export function collectCrossProjectSignals(config: EvolverConfig, paths: Evolver
     };
     const clean = (value: unknown) => typeof value === "string"
       ? redactProjectText(value, project.rootPath, opts).replace(/\s+/g, " ").trim() : "";
-    const add = (mistakeClass: string, domain: string, title: string, summary: string) => {
+    const privatePaths = resolveProjectPrivatePaths(paths, project.id);
+    const candidates = loadCandidates(privatePaths.candidatesFile);
+    const projectIncidents = loadRecentIncidents(privatePaths.incidentsDir, 7, date, config.schedule.timezone)
+      .filter((inc) => inc.signalType !== "SESSION_REVIEW_SAMPLE");
+    const add = (mistakeClass: string, domain: string, title: string, summary: string, elevate?: ElevateCandidate) => {
       const target = classKey(clean(mistakeClass));
       if (!target) return;
       const signal = signals.get(target) ?? {
         projects: new Map<string, string>(), domains: new Map<string, Set<string>>(),
         titles: new Set<string>(), summaries: new Set<string>(),
+        sessionIds: new Set<string>(), explicitElevation: false, high: false,
       };
       signal.projects.set(project.id, project.name);
+      signal.explicitElevation ||= elevate !== undefined;
+      const key = classKey(mistakeClass);
+      const evidence = [
+        ...candidates.filter((candidate) => classKey(candidate.mistakeClass) === key),
+        ...projectIncidents.filter((incident) => incidentMatchesClass(incident, key)),
+        ...(elevate ? [elevate] : []),
+      ];
+      for (const item of evidence) {
+        const ids = (item.sessionIds ?? []).filter((id) => typeof id === "string" && id.trim());
+        for (const id of ids) signal.sessionIds.add(id);
+        if (ids.length && item.severity === "high") signal.high = true;
+      }
       if (domain) addSessions(signal.domains, domain, [project.id]);
       if (title) signal.titles.add(title);
       if (summary) signal.summaries.add(summary);
@@ -814,16 +879,17 @@ export function collectCrossProjectSignals(config: EvolverConfig, paths: Evolver
       // A broken or absent manifest must not suppress private evidence.
     }
     for (const principle of manifest?.principles ?? []) {
-      if (principle.status === "active" || principle.status === "probation") {
+      if (PROJECT_PRINCIPLE_ID_RE.test(principle.id) && (principle.status === "active" || principle.status === "probation")) {
         add(principle.targetMistakeClass, clean(principle.domain), clean(principle.title), "");
       }
     }
-    for (const item of loadElevates(resolveProjectPrivatePaths(paths, project.id))) {
-      add(item.mistakeClass, "", "", [clean(item.summary), clean(item.l3RootCause)].filter(Boolean).join(" — "));
+    for (const item of loadElevates(privatePaths)) {
+      if (item.elevateToGlobal === false) continue;
+      add(item.mistakeClass, "", "", [clean(item.summary), clean(item.l3RootCause)].filter(Boolean).join(" — "), item);
     }
   }
   const threshold = config.projects?.crossProjectPromoteMinProjects ?? 2;
-  return [...signals].filter(([, signal]) => signal.projects.size >= threshold)
+  return [...signals].filter(([, signal]) => signal.explicitElevation || signal.projects.size >= threshold)
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([targetMistakeClass, signal]) => {
       const entries = [...signal.projects].sort(([a], [b]) => a.localeCompare(b));
@@ -832,6 +898,9 @@ export function collectCrossProjectSignals(config: EvolverConfig, paths: Evolver
         targetMistakeClass, domain,
         projectIds: entries.map(([id]) => id),
         projectNames: entries.map(([, name]) => name),
+        ...(signal.explicitElevation ? { explicitElevation: true } : {}),
+        sessionIds: [...signal.sessionIds].sort(),
+        severity: signal.high ? "high" : "normal",
         principleTitles: [...signal.titles].sort(),
         summary: [...signal.summaries].sort().join(" / ") || "Repeated mistake class across " + entries.length + " projects",
       };

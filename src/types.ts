@@ -28,7 +28,7 @@ export interface RunnerSpec {
   adapter: RunnerAdapterName;
   model: string;
   timeoutSeconds: number;
-  effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  effort?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | (string & {});
   baseUrl?: string;
   apiKeyEnv?: string;
   mockResponsePath?: string;
@@ -38,7 +38,7 @@ export type EvolutionScope = "global" | "project" | "all";
 
 export type RunTrigger = "cli" | "scheduler" | "paseo" | "hook";
 export type RunLogStatus = "ok" | "warn" | "error" | "skipped";
-export type RunLogCommand = "sync" | "collect" | "eval" | "evolve" | "rollback" | "subscribe" | "scheduler" | "project";
+export type RunLogCommand = "sync" | "collect" | "eval" | "evolve" | "rollback" | "subscribe" | "scheduler" | "project" | "review";
 
 export interface RuntimeMetadata {
   schemaVersion: 1;
@@ -223,6 +223,7 @@ export type FrictionSignalType =
   | "UNVERIFIED_COMPLETION"
   | "EDIT_REVERT_THRASHING"
   | "TOOL_OR_PERMISSION_LOOP"
+  | "SESSION_REVIEW_SAMPLE"
   | "MANUAL_RECORD";
 
 export interface FrictionSignal {
@@ -292,8 +293,11 @@ export interface ProjectPackManifest {
 export interface CrossProjectSignal {
   targetMistakeClass: string;
   domain: string;
-  projectIds: string[];
-  projectNames: string[];
+  projectIds?: string[];
+  projectNames?: string[];
+  explicitElevation?: boolean;
+  sessionIds?: string[];
+  severity?: "normal" | "high";
   principleTitles: string[];
   summary: string;
 }
@@ -458,11 +462,16 @@ export interface ProposedPrincipleChange {
   demotedGuidance?: string;
 }
 
-export interface ProposedSkillUpdate {
+export interface SkillUpdate {
   name: string;
   description?: string;
-  appendSectionMarkdown: string;
+  appendSectionMarkdown?: string;
+  sectionMarkdown?: string;
+  replaceSectionHeading?: string;
+  replaceBodyMarkdown?: string;
 }
+
+export type ProposedSkillUpdate = SkillUpdate;
 
 export interface EvolutionProposal {
   analysisSummary: string;
@@ -476,6 +485,7 @@ export interface EvolutionProposal {
     recommendedAction: "incubate" | "promote_principle" | "update_skill" | "tune_existing" | "no_change";
     /** Optional marker emitted by project-level evolution when a lesson looks universal. */
     elevateToGlobal?: boolean;
+    evidenceIncidentIds?: string[];
   }>;
   selfCritiquePass: {
     overfittingRisk: "low" | "medium" | "high";
@@ -538,4 +548,5 @@ export interface EvolveResult {
   reviewArtifactPath?: string | null;
   /** Review branch name, when changes were staged on a dedicated branch. */
   reviewBranch?: string | null;
+  gatedDowngrades?: Array<{ id: string; action: string; targetMistakeClass: string; reason: string }>;
 }

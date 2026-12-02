@@ -213,7 +213,8 @@ export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
   // to the local manifest version only when this host never deployed.
   const activeVersion = latestHostDeploy?.version ?? manifest?.packVersion ?? null;
 
-  const recentIncidents = loadRecentIncidents(opts.paths.incidentsDir, 7, dateStr);
+  const recentIncidents = loadRecentIncidents(opts.paths.incidentsDir, 7, dateStr)
+    .filter((incident) => incident.signalType !== "SESSION_REVIEW_SAMPLE");
   const dayIncidents = recentIncidents.filter((inc) => inc.date === dateStr);
 
   // Build unique session inventory from arcs if supplied, otherwise from incidents

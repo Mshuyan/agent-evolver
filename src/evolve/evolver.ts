@@ -6,12 +6,13 @@ import { findRegisteredProject } from "../commands/project.js";
 import { countChineseChars, lintPack } from "../pack/lint.js";
 import {
   applyCoreAndManifestChanges,
+  applySkillUpdate,
   bumpSemver,
   prependChangelogEntry,
   readManifest,
   writeManifest,
 } from "../pack/manifest.js";
-import { publishPackChanges, publishReviewArtifact, rollbackPack } from "../pack/publish.js";
+import { fingerprintPackTree, listGlobalReviews, publishPackChanges, publishReviewArtifact, rollbackPack } from "../pack/publish.js";
 import type { EvolverPaths } from "../paths.js";
 import { expandTilde } from "../paths.js";
 import { syncNow } from "../sync/syncer.js";
@@ -24,13 +25,16 @@ import type {
   HardenSuggestion,
   LintResult,
   ReviewerFeedback,
+  RunTrigger,
   VersionScorecard,
 } from "../types.js";
 import { copyDirAtomic, ensureDir, readJson, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
-import { gitResolveRepoRoot, gitTagExists } from "../utils/git.js";
+import { gitExportRefToDir, gitListSemverTags, gitResolveRepoRoot, gitTagExists, isGitRepo, runGit } from "../utils/git.js";
 import { withFileLock } from "../utils/lock.js";
-import { formatDateInTimezone } from "../utils/time.js";
+import { appendRunLog, resolveRunTrigger } from "../utils/run-log.js";
+import { formatDateInTimezone, isValidDateString } from "../utils/time.js";
 import {
+  gateNewPrinciples,
   loadCandidates,
   markCandidatesPromoted,
   returnPrinciplesToIncubator,
@@ -49,7 +53,7 @@ import {
   parseEvolutionProposal,
   parseReviewerFeedback,
 } from "./prompts.js";
-import { invokeReviewer, runWithOptionalFallback } from "./runners.js";
+import { invokeReviewer, runLintRepair, runWithOptionalFallback } from "./runners.js";
 import { collectCrossProjectSignals, runProjectEvolve, type ProjectEvolveResult } from "./project-evolver.js";
 
 export interface EvolveOptions {
@@ -161,10 +165,11 @@ export async function runEvolve(
   // same lock file). runEvolve therefore guards itself with a DEDICATED
   // <private>/evolve.lock, which still serializes scheduled vs manual evolve
   // runs while leaving paths.lockFile free for the sync/collect machinery.
-  const evolveLockFile = path.join(paths.privateDir, "evolve.lock");
-  return withFileLock(evolveLockFile, () => runEvolveInner(config, paths, opts), {
-    // An evolve run can legitimately hold the lock for many minutes (primary +
-    // fallback + reviewer runner timeouts); never reclaim a live holder early.
+  return withGlobalEvolutionLock(paths, () => runEvolveInner(config, paths, opts));
+}
+
+function withGlobalEvolutionLock<T>(paths: EvolverPaths, action: () => T | Promise<T>): Promise<T> {
+  return withFileLock(path.join(paths.privateDir, "evolve.lock"), action, {
     staleMs: 60 * 60 * 1000,
     timeoutMs: 120_000,
   });
@@ -177,6 +182,7 @@ async function runEvolveInner(
 ): Promise<EvolveResult> {
   const dateStr =
     opts.date ?? formatDateInTimezone(new Date(), config.schedule.timezone);
+  if (!isValidDateString(dateStr)) throw new Error("Invalid evolution date: " + dateStr);
   const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
   if (!fs.existsSync(packDir)) {
     throw new Error(`Methodology pack repo not found at ${packDir}`);
@@ -272,7 +278,7 @@ async function runEvolveInner(
   const recentRetros =
     opts.mode === "weekly" ? loadRecentRetros(paths.retrosDir, dateStr, 7) : [];
   const crossProjectSignals = opts.mode === "weekly"
-    ? opts.crossProjectSignals ?? collectCrossProjectSignals(config, paths)
+    ? opts.crossProjectSignals ?? collectCrossProjectSignals(config, paths, dateStr)
     : [];
   const hasPendingVerdicts = scorecard.verdicts.some(
     (v) => v.verdict === "promote" || v.verdict === "demote" || v.verdict === "harden"
@@ -344,14 +350,18 @@ async function runEvolveInner(
     mockHandler: opts.mockHandler,
     parseAndValidate: (raw) => parseEvolutionProposal(raw),
   });
-  const proposal = run.parsed ?? parseEvolutionProposal(run.output);
-  const usedFallback = run.usedFallback;
-  const runnerUsed = run.runnerUsed;
+  const originalProposal = run.parsed ?? parseEvolutionProposal(run.output);
+  const pool = updateCandidatesFromRun(paths.candidatesFile, incidents, originalProposal.l0ToL3Findings, { persist: false });
+  const gated = gateNewPrinciples(originalProposal, incidents, pool, crossProjectSignals, dateStr);
+  let proposal = gated.proposal;
+  const gateDetails = gated.gatedDowngrades.length ? { gatedDowngrades: gated.gatedDowngrades } : {};
+  let usedFallback = run.usedFallback;
+  let runnerUsed = run.runnerUsed;
 
   if (!opts.dryRun) {
     // Only sets observing/ready (deterministic session gate); "promoted" is
     // exclusively marked after lint + publish + sync all succeed below.
-    updateCandidatesFromRun(paths.candidatesFile, incidents, proposal.l0ToL3Findings);
+    saveCandidates(paths.candidatesFile, gated.candidates);
     persistHardenSuggestions(paths, scorecard, proposal);
   }
 
@@ -380,6 +390,7 @@ async function runEvolveInner(
       scorecard,
       retroPath,
       proposal,
+      ...gateDetails,
       usedFallback,
       runnerUsed,
     };
@@ -387,50 +398,31 @@ async function runEvolveInner(
 
   // Stage pack edits in an isolated temp directory before running lint hard gate
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-stage-"));
-  const stagingPack = path.join(stagingRoot, "pack");
   try {
-    copyDirExcludingGit(packDir, stagingPack);
-    const nextVersion = bumpSemver(
-      manifest.packVersion,
-      proposal.bumpLevel === "minor" ? "minor" : "patch"
-    );
-
-    if (proposal.principleChanges.length > 0) {
-      applyCoreAndManifestChanges(stagingPack, proposal.principleChanges, nextVersion);
-    } else {
-      const m = readManifest(stagingPack);
-      m.packVersion = nextVersion;
-      m.updatedAt = new Date().toISOString();
-      writeManifest(stagingPack, m);
-    }
-
-    for (const sk of proposal.skillUpdates) {
-      const skFile = path.join(stagingPack, "skills", sk.name, "SKILL.md");
-      if (fs.existsSync(skFile)) {
-        const current = fs.readFileSync(skFile, "utf8").trimEnd();
-        writeFileAtomic(skFile, `${current}\n\n${sk.appendSectionMarkdown.trim()}\n`);
+    let stagingPack = path.join(stagingRoot, "pack-initial");
+    const nextVersion = stageGlobalProposal(packDir, stagingPack, dateStr, proposal);
+    const lintOpts = { extraDenylist: config.redaction.denylistPatterns };
+    let lint = lintPack(stagingPack, lintOpts);
+    let lintRepairNote = "";
+    if (!lint.ok) {
+      const firstIssues = lint.issues.filter((issue) => issue.severity === "error").map((issue) => issue.code).join(", ");
+      try {
+        const repair = await runLintRepair(config.runner, {
+          mode: opts.mode, date: dateStr, originalProposal: proposal, lintIssues: lint.issues, coreMarkdown, manifest,
+        }, { mockHandler: opts.mockHandler });
+        const repaired = repair.parsed!;
+        const fresh = path.join(stagingRoot, "pack-repaired");
+        stageGlobalProposal(packDir, fresh, dateStr, repaired);
+        lint = lintPack(fresh, lintOpts);
+        stagingPack = fresh;
+        proposal = repaired;
+        usedFallback ||= repair.usedFallback;
+        runnerUsed = repair.runnerUsed;
+        lintRepairNote = "Lint repair " + (lint.ok ? "passed" : "failed") + " after: " + firstIssues;
+      } catch {
+        lintRepairNote = "Lint repair could not produce a valid staged proposal after: " + firstIssues;
       }
     }
-
-    const bullets =
-      proposal.changelogBullets.length > 0
-        ? proposal.changelogBullets
-        : [proposal.analysisSummary];
-    prependChangelogEntry(
-      path.join(stagingPack, "CHANGELOG.md"),
-      nextVersion,
-      dateStr,
-      bullets,
-      "Changed"
-    );
-
-    const updatedManifest = readManifest(stagingPack);
-    updatedManifest.changelogSummary = bullets[0] ?? proposal.analysisSummary;
-    writeManifest(stagingPack, updatedManifest);
-
-    const lint = lintPack(stagingPack, {
-      extraDenylist: config.redaction.denylistPatterns,
-    });
 
     if (!lint.ok) {
       if (!opts.dryRun) {
@@ -441,7 +433,7 @@ async function runEvolveInner(
           scorecard,
           proposal,
           lint,
-          note: "Proposed pack changes failed deterministic lint hard gate and were safely discarded.",
+          note: "Proposed pack changes failed deterministic lint hard gate and were safely discarded. " + lintRepairNote,
           runnerUsed,
           usedFallback,
           hardenSuggestions: mergeHardenSuggestions(scorecard, proposal),
@@ -455,6 +447,7 @@ async function runEvolveInner(
         lint,
         retroPath,
         proposal,
+        ...gateDetails,
         usedFallback,
         runnerUsed,
       };
@@ -511,6 +504,7 @@ async function runEvolveInner(
             lint,
             retroPath,
             proposal,
+            ...gateDetails,
             usedFallback,
             runnerUsed,
             reviewerOutcome,
@@ -534,6 +528,7 @@ async function runEvolveInner(
           summary: proposal.analysisSummary,
           proposal,
           scorecard,
+          baseVersion: manifest.packVersion,
         });
         reviewArtifactPath = artifact.reviewArtifactPath;
         reviewBranch = artifact.reviewBranch;
@@ -544,7 +539,7 @@ async function runEvolveInner(
           scorecard,
           proposal,
           lint,
-          note: `Staged v${nextVersion} passed lint${reviewerOutcome ? " and independent review" : ""}; publish.mode="review" paused auto-publish. Review branch: ${reviewBranch ?? "(none — repo has no commits)"}; artifact: ${reviewArtifactPath}.`,
+          note: `Staged v${nextVersion} passed lint${reviewerOutcome ? " and independent review" : ""}; publish.mode="review" paused auto-publish. Review branch: ${reviewBranch ?? "(none — repo has no commits)"}; artifact: ${reviewArtifactPath}. ${lintRepairNote}`,
           runnerUsed,
           usedFallback,
           reviewerOutcome,
@@ -562,6 +557,7 @@ async function runEvolveInner(
         lint,
         retroPath,
         proposal,
+        ...gateDetails,
         usedFallback,
         runnerUsed,
         reviewerOutcome,
@@ -636,6 +632,7 @@ async function runEvolveInner(
         lint: pub.lint,
         retroPath,
         proposal,
+        ...gateDetails,
         usedFallback,
         runnerUsed,
         reviewerOutcome,
@@ -644,16 +641,7 @@ async function runEvolveInner(
 
     // Only after publishPackChanges + syncNow BOTH succeeded: mark the
     // corresponding candidates promoted (content-adding actions only).
-    const promotedClasses = proposal.principleChanges
-      .filter(
-        (p) =>
-          p.action === "add" ||
-          p.action === "update" ||
-          p.action === "merge" ||
-          p.action === "promote"
-      )
-      .map((p) => p.targetMistakeClass);
-    markCandidatesPromoted(paths.candidatesFile, promotedClasses);
+    markCandidatesPromoted(paths.candidatesFile, promotedMistakeClasses(proposal));
 
     writeRetroReport(retroPath, {
       date: dateStr,
@@ -662,7 +650,7 @@ async function runEvolveInner(
       scorecard,
       proposal,
       lint: pub.lint,
-      note: `Published ${pub.tag} and synced across enabled targets.`,
+      note: `Published ${pub.tag} and synced across enabled targets. ${lintRepairNote}`,
       runnerUsed,
       usedFallback,
       reviewerOutcome,
@@ -678,6 +666,7 @@ async function runEvolveInner(
       lint: pub.lint,
       retroPath,
       proposal,
+      ...gateDetails,
       usedFallback,
       runnerUsed,
       reviewerOutcome,
@@ -685,6 +674,169 @@ async function runEvolveInner(
   } finally {
     fs.rmSync(stagingRoot, { recursive: true, force: true });
   }
+}
+
+export async function applyGlobalReview(
+  config: EvolverConfig,
+  paths: EvolverPaths,
+  opts?: { reviewPath?: string; trigger?: RunTrigger },
+): Promise<{ ok: true; appliedVersion: string; reviewArtifactPath: string; reviewBranch: string | null; synced: true }> {
+  return withGlobalEvolutionLock(paths, () => {
+    const pending = listGlobalReviews(paths);
+    const selected = opts?.reviewPath;
+    const review = selected === undefined ? pending[0] : pending.find((item) =>
+      path.relative(item.reviewArtifactPath, path.resolve(selected)) === "" ||
+      path.relative(item.reviewArtifactPath, path.resolve(paths.reviewsDir, selected)) === "");
+    if (!review) throw new Error("No matching pending global review");
+    const { reviewArtifactPath, ...record } = review;
+    const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
+    if (!fs.existsSync(packDir) || !fs.existsSync(record.repoDir) ||
+        path.relative(fs.realpathSync(packDir), fs.realpathSync(record.repoDir)) !== "") {
+      throw new Error("Global review belongs to a different or unavailable pack");
+    }
+    assertSeparateGlobalPack(config, packDir);
+    const before = readManifest(packDir).packVersion;
+    const startedAt = new Date();
+    const lintOpts = { extraDenylist: config.redaction.denylistPatterns };
+    const checkLint = (candidate: string) => {
+      const lint = lintPack(candidate, lintOpts);
+      if (!lint.ok) throw new Error("Global review failed lint: " +
+        lint.issues.filter((issue) => issue.severity === "error").map((issue) => "[" + issue.code + "] " + issue.message).join("; "));
+    };
+    if (record.publishedFingerprint) {
+      // A review remains pending if sync failed after a successful publish.
+      // Retry sync only against the exact already-published tree.
+      if (before !== record.version || fingerprintPackTree(packDir) !== record.publishedFingerprint) {
+        throw new Error("Published review no longer matches the live pack");
+      }
+      checkLint(packDir);
+    } else {
+      if (!isValidDateString(record.date) || (record.baseVersion !== undefined && record.baseVersion !== before) ||
+          (record.baseFingerprint && fingerprintPackTree(packDir) !== record.baseFingerprint) ||
+          (record.proposal.bumpLevel !== "minor" && record.proposal.bumpLevel !== "patch") ||
+          bumpSemver(before, record.proposal.bumpLevel) !== record.version) {
+        throw new Error("Global review is stale or has an invalid version. Generate a new review against the current pack.");
+      }
+      if (config.publish.autoGitCommitTag && isGitRepo(packDir) && gitTagExists(packDir, "v" + record.version)) {
+        throw new Error("Global review version already has a release tag");
+      }
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-review-apply-"));
+      const stage = path.join(root, "pack");
+      try {
+        if (record.reviewBranch) {
+          const expectedBranch = "evolve/review-" + record.date + "-v" + record.version;
+          if (record.reviewBranch !== expectedBranch) throw new Error("Invalid global review branch");
+          const commit = runGit(["rev-parse", "--verify", "refs/heads/" + record.reviewBranch], { cwd: packDir });
+          if (record.reviewCommit && commit !== record.reviewCommit) throw new Error("Global review branch changed since staging");
+          gitExportRefToDir(packDir, commit, stage);
+        } else {
+          stageGlobalProposal(packDir, stage, record.date, record.proposal);
+        }
+        if (readManifest(stage).packVersion !== record.version) throw new Error("Global review tree has an unexpected version");
+        checkLint(stage);
+        applyStagedFilesToRepo(stage, packDir);
+        publishPackChanges(packDir, {
+          autoGitCommitTag: config.publish.autoGitCommitTag,
+          autoGitPush: config.publish.autoGitPush,
+          branch: config.pack.branch,
+          ...lintOpts,
+          commitMessage: "chore(pack): apply reviewed v" + record.version,
+        });
+        record.publishedFingerprint = fingerprintPackTree(packDir);
+        writeJsonAtomic(reviewArtifactPath, record);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
+    syncNow(config, paths, { noPull: true });
+    markCandidatesPromoted(paths.candidatesFile, promotedMistakeClasses(record.proposal));
+    const finishedAt = new Date();
+    writeJsonAtomic(reviewArtifactPath, { ...record, appliedAt: finishedAt.toISOString(), appliedVersion: record.version });
+    appendRunLog(paths, config, {
+      command: "review", action: "apply", scope: "global", trigger: opts?.trigger ?? resolveRunTrigger(), status: "ok",
+      startedAt: startedAt.toISOString(), finishedAt: finishedAt.toISOString(),
+      durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()), versionBefore: before, versionAfter: record.version,
+      summary: "Applied and synced global review v" + record.version,
+    });
+    return { ok: true, appliedVersion: record.version, reviewArtifactPath, reviewBranch: record.reviewBranch ?? null, synced: true };
+  });
+}
+
+export function inspectGlobalPack(config: EvolverConfig, paths: EvolverPaths) {
+  const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
+  const visibleText = (file: string): string | null => fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+  const manifest = fs.existsSync(path.join(packDir, "manifest.json")) ? readManifest(packDir) : null;
+  return {
+    ok: true as const,
+    version: manifest?.packVersion ?? null,
+    remoteUrl: config.pack.remoteUrl,
+    branch: config.pack.branch,
+    packDir,
+    coreMarkdown: visibleText(path.join(packDir, "CORE.md")),
+    manifest,
+    skills: (manifest?.skills ?? []).map((skill) => {
+      const file = path.resolve(packDir, skill.path);
+      const content = isPathWithinProject(file, packDir) && fs.existsSync(file) &&
+        isPathWithinProject(fs.realpathSync(file), fs.realpathSync(packDir)) ? visibleText(file) : null;
+      return { name: skill.name, path: skill.path, description: skill.description, content };
+    }),
+    changelogMarkdown: visibleText(path.join(packDir, "CHANGELOG.md")),
+    pendingReviews: listGlobalReviews(paths),
+    hardenSuggestions: readJson<HardenSuggestion[]>(paths.hardenSuggestionsFile, []),
+    candidates: loadCandidates(paths.candidatesFile),
+    recentRetros: loadRecentRetros(paths.retrosDir, formatDateInTimezone(new Date(), config.schedule.timezone), 7),
+    rollbackTags: isGitRepo(packDir) ? gitListSemverTags(packDir) : [],
+  };
+}
+
+function promotedMistakeClasses(proposal: EvolutionProposal): string[] {
+  return proposal.principleChanges
+    .filter((change) => ["add", "update", "merge", "promote"].includes(change.action))
+    .map((change) => change.targetMistakeClass);
+}
+
+function stageGlobalProposal(packDir: string, stagingPack: string, date: string, proposal: EvolutionProposal): string {
+  if (proposal.bumpLevel === "none" || (!proposal.principleChanges.length && !proposal.skillUpdates.length)) {
+    throw new Error("Cannot stage a proposal without pack changes");
+  }
+  const manifest = readManifest(packDir);
+  copyDirExcludingGit(packDir, stagingPack);
+  const nextVersion = bumpSemver(
+    manifest.packVersion,
+    proposal.bumpLevel
+  );
+
+  if (proposal.principleChanges.length > 0) {
+    applyCoreAndManifestChanges(stagingPack, proposal.principleChanges, nextVersion);
+  } else {
+    const m = readManifest(stagingPack);
+    m.packVersion = nextVersion;
+    m.updatedAt = new Date().toISOString();
+    writeManifest(stagingPack, m);
+  }
+
+  for (const sk of proposal.skillUpdates) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(sk.name)) throw new Error("Invalid global Skill name");
+    const skFile = path.join(stagingPack, "skills", sk.name, "SKILL.md");
+    if (fs.existsSync(skFile)) applySkillUpdate(skFile, sk);
+  }
+
+  const bullets =
+    proposal.changelogBullets.length > 0
+      ? proposal.changelogBullets
+      : [proposal.analysisSummary];
+  prependChangelogEntry(
+    path.join(stagingPack, "CHANGELOG.md"),
+    nextVersion,
+    date,
+    bullets,
+    "Changed"
+  );
+
+  const updatedManifest = readManifest(stagingPack);
+  updatedManifest.changelogSummary = bullets[0] ?? proposal.analysisSummary;
+  writeManifest(stagingPack, updatedManifest);
+  return nextVersion;
 }
 
 function hardenKey(s: HardenSuggestion): string {
@@ -868,3 +1020,5 @@ function writeRetroReport(retroPath: string, info: RetroInfo): void {
 
   writeFileAtomic(retroPath, `${lines.join("\n")}\n`);
 }
+
+export { listGlobalReviews } from "../pack/publish.js";

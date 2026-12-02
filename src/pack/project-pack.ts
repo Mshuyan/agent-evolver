@@ -32,6 +32,7 @@ import { compareSemverStrings, parseSemverTuple } from "../utils/git.js";
 import { parseSkillFrontmatter } from "../utils/yaml.js";
 import { countChineseChars } from "./lint.js";
 import {
+  applySkillUpdate,
   bumpSemver,
   formatPrincipleCardBody,
   type ParsedCoreCard,
@@ -889,16 +890,13 @@ export function applyProjectChangesToStaging(
     const skillName = toProjectSkillName(su.name);
     const skillPath = path.join(stagingDir, "skills", skillName, "SKILL.md");
     const relPath = `skills/${skillName}/SKILL.md`;
-    let content: string;
-    if (fs.existsSync(skillPath)) {
-      content = `${fs.readFileSync(skillPath, "utf8").trimEnd()}\n\n${su.appendSectionMarkdown.trim()}\n`;
-    } else {
+    if (!fs.existsSync(skillPath)) {
       const desc =
         su.description?.trim() ||
         `Project-specific playbook ${skillName} for ${manifest.projectName}.`;
-      content = `---\nname: ${skillName}\ndescription: ${desc}\n---\n\n# ${skillName}\n\n${su.appendSectionMarkdown.trim()}\n`;
+      writeFileAtomic(skillPath, `---\nname: ${skillName}\ndescription: ${desc}\n---\n\n# ${skillName}\n`);
     }
-    writeFileAtomic(skillPath, content);
+    applySkillUpdate(skillPath, su);
     if (!manifest.skills.some((s) => s.name === skillName)) {
       manifest.skills.push({
         name: skillName,

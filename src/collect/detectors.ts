@@ -8,7 +8,11 @@ import type {
 } from "../types.js";
 
 const CORRECTION_RE =
-  /(不对|搞错了|不是让你|别这么做|别改|不要问|直接做|不要每次都问|撤回|回滚|重来|错了|违背了|stop asking|don't ask|wrong|you misunderstood|revert|undo|actually no|do not touch)/i;
+  /(不对|搞错了|不是让你|别这么做|别改|不要问|直接做|不要每次都问|重来|错了|违背了|stop asking|don't ask|wrong|you misunderstood|actually no|do not touch)/i;
+
+// A rollback noun in a design question is not a rejection of prior work.
+const REVERT_REQUEST_RE =
+  /(?:^|[。！？！.!?\n])\s*(?:(?:请|先|马上|立刻|给我|把.{0,35}?)\s*)*(?:撤回|回滚)(?=\s*$|[。！!，,]|到|至|[你刚上这那本所全掉])|(?:^|[.!?\n])\s*(?:please\s+)?(?:revert|undo)(?:\s+(?:it|that|this|the last|your|what you)|\s*[.!]?\s*$)/i;
 
 const COMPLETION_CLAIM_RE =
   /(已完成|全部通过|验证通过|测试全部通过|已修复并验证|all tests pass|verified and passing|completed successfully|everything passes)/i;
@@ -52,7 +56,7 @@ export function detectFrictionSignals(
   for (let i = 1; i < turns.length; i++) {
     const turn = turns[i]!;
     if (turn.role !== "user") continue;
-    if (!CORRECTION_RE.test(turn.text)) continue;
+    if (!CORRECTION_RE.test(turn.text) && !REVERT_REQUEST_RE.test(turn.text)) continue;
 
     const prevAssistant = findPrevAssistant(turns, i);
     const idMatch =
@@ -72,7 +76,7 @@ export function detectFrictionSignals(
       severity: /回滚|删掉|违背了|revert|destructive/i.test(turn.text) ? "high" : "normal",
       turnIndex: turn.index,
       summary: "User corrected or rejected the assistant's prior action/output",
-      evidenceExcerpt: buildExcerpt(prevAssistant?.text ?? "", turn.text),
+      evidenceExcerpt: buildExcerpt(turns, i, prevAssistant),
       suspectedOverridePrincipleId,
     });
   }
@@ -181,6 +185,22 @@ export function detectFrictionSignals(
     }
   }
 
+  const userTurns = turns.filter((turn) => turn.role === "user" && turn.text.trim());
+  if (!signals.length && turns.length >= 6 && userTurns.length >= 3 &&
+      turns.some((turn) => turn.toolCalls.some((call) => EDIT_TOOL_RE.test(call.name) || EXEC_TOOL_RE.test(call.name)))) {
+    const excerpt = [
+      "Initial goal: " + snippet(userTurns[0]!.text, 220),
+      ...describeTools(turns, true),
+      ...userTurns.slice(1).slice(-3).map((turn) => "Later user: " + snippet(turn.text, 145)),
+    ].join("\n");
+    signals.push({
+      type: "SESSION_REVIEW_SAMPLE",
+      severity: "normal",
+      turnIndex: turns.at(-1)!.index,
+      summary: "Substantive session sampled for qualitative review (no detected friction)",
+      evidenceExcerpt: excerpt,
+    });
+  }
   return signals;
 }
 
@@ -301,10 +321,31 @@ function findPrevAssistant(turns: NormalizedSession["turns"], idx: number) {
   return undefined;
 }
 
-function buildExcerpt(assistantText: string, userText: string): string {
-  const a = assistantText.trim().slice(0, 300);
-  const u = userText.trim().slice(0, 400);
-  return a ? `Assistant: ${a}\nUser: ${u}` : `User: ${u}`;
+function snippet(value: string, limit: number): string {
+  const compact = value.trim().replace(/\s+/g, " ");
+  return compact.length > limit ? compact.slice(0, limit - 1).trimEnd() + "…" : compact;
+}
+
+function describeTools(turns: NormalizedTurn[], keyOnly: boolean): string[] {
+  const calls = turns.flatMap((turn) => turn.toolCalls).filter((call) =>
+    !keyOnly || call.isError || EDIT_TOOL_RE.test(call.name) || EXEC_TOOL_RE.test(call.name));
+  const failure = calls.findLast((call) => call.isError);
+  const recent = calls.slice(-3);
+  if (failure && !recent.includes(failure)) recent[0] = failure;
+  return recent.map((call) => "Tool: " + snippet(call.name + " " +
+    (call.command ?? call.filePaths?.join(", ") ?? ""), 95) +
+    (call.isError ? " [failed] " + snippet(call.outputPreview ?? "", 45) : ""));
+}
+
+function buildExcerpt(turns: NormalizedTurn[], index: number, assistant?: NormalizedTurn): string {
+  const prior = turns.slice(0, index);
+  const goal = prior.find((turn) => turn.role === "user" && turn.text.trim());
+  return [
+    ...(goal ? ["Initial goal: " + snippet(goal.text, 150)] : []),
+    ...describeTools(prior.slice(-8), false),
+    ...(assistant?.text.trim() ? ["Assistant: " + snippet(assistant.text, 160)] : []),
+    "User: " + snippet(turns[index]!.text, 320),
+  ].join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +489,7 @@ const SIGNAL_DEFAULT_CLASS: Record<FrictionSignalType, string> = {
   EDIT_REVERT_THRASHING: "premature-patching-without-evidence",
   TOOL_OR_PERMISSION_LOOP: "blind-retry-loops-without-convergence",
   MANUAL_RECORD: "unclassified-manual-record",
+  SESSION_REVIEW_SAMPLE: "session-review-sample",
 };
 
 /**
@@ -459,6 +501,7 @@ export function inferMistakeClass(
   signalType: FrictionSignalType,
   evidenceText?: string
 ): string {
+  if (signalType === "SESSION_REVIEW_SAMPLE") return SIGNAL_DEFAULT_CLASS[signalType];
   const evidence = evidenceText ?? "";
   if (evidence) {
     // Permission-flavored tool loops are safety/scope issues, not blind retries.
@@ -552,6 +595,7 @@ const SIGNAL_CLASS_FALLBACK: Record<FrictionSignalType, string[]> = {
     "blind-retry-loops-without-convergence",
   ],
   MANUAL_RECORD: [],
+  SESSION_REVIEW_SAMPLE: [],
 };
 
 function normalizeClass(value: string): string {
@@ -611,6 +655,7 @@ export function matchesTargetMistakeClass(
   inferredClass: string | undefined,
   targetMistakeClass: string
 ): boolean {
+  if (signalType === "SESSION_REVIEW_SAMPLE") return false;
   const target = normalizeClass(targetMistakeClass ?? "");
   if (!target) return false;
 

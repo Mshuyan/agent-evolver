@@ -1,3 +1,4 @@
+import type { SkillUpdate } from "../types.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { PackManifest, PrincipleMeta, ProposedPrincipleChange } from "../types.js";
@@ -68,6 +69,53 @@ export function readManifest(packDir: string): PackManifest {
 
 export function writeManifest(packDir: string, manifest: PackManifest): void {
   writeJsonAtomic(path.join(packDir, "manifest.json"), manifest);
+}
+
+/** Edit Markdown body only; keep the original frontmatter bytes and delimiter. */
+export function applySkillUpdate(skFile: string, update: SkillUpdate): void {
+  const markdown = fs.readFileSync(skFile, "utf8");
+  const frontmatter = /^(?:\uFEFF)?---[ \t]*\r?\n[\s\S]*?^---[ \t]*(?:\r?\n|$)/m.exec(markdown);
+  const prefix = frontmatter?.index === 0 ? frontmatter[0] : "";
+  const body = markdown.slice(prefix.length);
+  if (update.replaceBodyMarkdown !== undefined) {
+    writeFileAtomic(skFile, prefix + (prefix && !prefix.endsWith("\n") ? "\n" : "") +
+      update.replaceBodyMarkdown.trim() + "\n");
+    return;
+  }
+  const content = (update.sectionMarkdown ?? update.appendSectionMarkdown)?.trim();
+  if (!content) return;
+  const heading = /^##[ \t]+(.+?)[ \t]*\r?$/m;
+  const leading = heading.exec(content);
+  const target = update.replaceSectionHeading?.trim().replace(/^##[ \t]+/, "") ||
+    (leading?.index === 0 ? leading[1] : undefined);
+  const section = target && leading?.index !== 0 ? "## " + target + "\n\n" + content : content;
+  if (target) {
+    // Ignore heading-like text inside Markdown fences.
+    const headings: Array<{ title: string; index: number }> = [];
+    let index = 0;
+    let fence: string | undefined;
+    for (const line of body.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+      const marker = /^[ \t]{0,3}(\x60{3,}|~{3,})(.*)$/.exec(line.replace(/\r?\n$/, ""));
+      if (marker?.[1]) {
+        if (!fence) fence = marker[1];
+        else if (fence[0] === marker[1][0] && marker[1].length >= fence.length && !marker[2]?.trim()) fence = undefined;
+      } else if (!fence) {
+        const match = heading.exec(line.replace(/\n$/, ""));
+        if (match?.[1]) headings.push({ title: match[1], index });
+      }
+      index += line.length;
+    }
+    const match = headings.findIndex((item) => item.title === target);
+    if (match !== -1) {
+      const start = headings[match]!.index;
+      const end = headings[match + 1]?.index ?? body.length;
+      writeFileAtomic(skFile, prefix + body.slice(0, start) + section + (end < body.length ? "\n\n" : "\n") + body.slice(end));
+      return;
+    }
+  }
+  const trimmed = body.trimEnd();
+  const separator = trimmed ? "\n\n" : prefix && !prefix.endsWith("\n") ? "\n\n" : prefix ? "\n" : "";
+  writeFileAtomic(skFile, prefix + trimmed + separator + section + "\n");
 }
 
 export function bumpSemver(

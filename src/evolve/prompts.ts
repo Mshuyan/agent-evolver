@@ -1,5 +1,7 @@
 import type {
   CandidateItem,
+  LintResult,
+  ProjectPackManifest,
   CrossProjectSignal,
   EvolutionProposal,
   PackManifest,
@@ -46,6 +48,12 @@ function normalizeClassKey(value: string): string {
  * repeat/override/verdict trends, retro summaries, pending promote/demote/harden
  * lists and the current CORE.md budget utilization.
  */
+export const GLOBAL_ELEVATION_CRITERIA = [
+  "换成完全不同的技术栈、语言和业务领域，这条结论是否仍成立？",
+  "是否是可迁移的思考方法或工程纪律，而非某个仓库的工具、路径或实现规则？",
+  "是否与现有全局 CORE.md 原则正交，并且留在核心预算内？",
+].join(" ");
+
 function renderWeeklyContext(ctx: PromptContext): string {
   const sections: string[] = [];
   const cards = ctx.recentScorecards ?? [];
@@ -160,10 +168,11 @@ function renderWeeklyContext(ctx: PromptContext): string {
     sections.push([
       "## 跨项目共性升格候选（Project → Global）",
       ...ctx.crossProjectSignals.map((signal) =>
-        "- " + signal.targetMistakeClass + "（" + signal.domain + "，" + signal.projectIds.length +
-        " 个项目）｜已知原则：" + (signal.principleTitles.join("、") || "（无）") + "｜" + signal.summary
+        "- " + signal.targetMistakeClass + "（" + signal.domain + "，" + (signal.projectIds?.length ?? 0) +
+        " 个项目" + (signal.explicitElevation ? "，项目主动升格" : "") + "）｜独立会话：" + (signal.sessionIds?.length ?? 0) + "｜已知原则：" + (signal.principleTitles.join("、") || "（无）") + "｜" + signal.summary
       ),
-      "仅将跨项目成立的根因抽象为通用 P-<DOMAIN>-<NN> 原则或 Skill 更新。不要保留项目名称、业务术语、仓库路径或专有实现。先与已有全局规则排重。",
+      "项目数量只是背景，不是升格资格。按以下三个定性标准判断：" + GLOBAL_ELEVATION_CRITERIA,
+      "不要保留项目名称、业务术语、仓库路径或专有实现。新增 CORE 原则仍须满足独立会话门槛，可复用同类 ready 候选的证据。",
     ].join("\n"));
   }
   return sections.join("\n\n");
@@ -189,6 +198,7 @@ ${modeGuidance}
 ${weeklyContext}
 ## Pass 1：L0→L3 深度归因与方法论重构草案
 请阅读以下脱敏输入后完成：
+- 每条发现用 evidenceIncidentIds 引用下方证据的真实 id。SESSION_REVIEW_SAMPLE 是定性抽样，只有确认具体失误时才用作发现的证据。
 - L0（表层报错/现象）→ L1（操作失误）→ L2（流程/契约缺口）→ L3（深层认知/思维根因）；
 - 判断是已有原则触发不清（tune）、需要下沉至 Skill（demote/update_skill）、还是确需新增/合并 CORE 原则。
 
@@ -235,6 +245,7 @@ ${JSON.stringify(truncatedIncidents, null, 2)}
       "l2ProcessGap": "...",
       "l3CognitiveRootCause": "...",
       "severity": "normal | high",
+      "evidenceIncidentIds": ["真实事件 id"],
       "recommendedAction": "incubate | promote_principle | update_skill | tune_existing | no_change"
     }
   ],
@@ -266,7 +277,9 @@ ${JSON.stringify(truncatedIncidents, null, 2)}
   "skillUpdates": [
     {
       "name": "methodology-diagnosis",
-      "appendSectionMarkdown": "## 新增操作检查项\\n- ..."
+      "appendSectionMarkdown": "## 新增操作检查项\\n- ...（可选）",
+      "replaceSectionHeading": "要替换的二级标题（可选，与小节内容配合）",
+      "replaceBodyMarkdown": "合并精简后的完整正文（可选，不含 YAML 头）"
     }
   ],
   "hardenSuggestions": [
@@ -339,6 +352,48 @@ export function parseEvolutionProposal(rawOutput: string): EvolutionProposal {
     ...(Array.isArray(parsed.hardenSuggestions)
       ? { hardenSuggestions: parsed.hardenSuggestions }
       : {}),
+  };
+}
+
+export interface LintRepairContext {
+  mode: "daily" | "weekly";
+  date: string;
+  originalProposal: EvolutionProposal;
+  lintIssues: LintResult["issues"];
+  coreMarkdown: string;
+  manifest: PackManifest | ProjectPackManifest;
+}
+
+export function buildLintRepairPrompt(ctx: LintRepairContext): string {
+  return [
+    "# Lint repair — " + ctx.mode + " / " + ctx.date,
+    "仅修正下列 lint 问题。压缩超预算卡片、移除泄露词、替换冗长小节、补齐 触发/动作/反模式/自检。保留变更对象、操作、证据与版本意图，不添加无关变更。仅返回完整合法 JSON 提案。",
+    "## Lint issues\n" + JSON.stringify(ctx.lintIssues),
+    "## Original proposal\n" + JSON.stringify(ctx.originalProposal),
+    "## Current CORE.md\n" + ctx.coreMarkdown,
+    "## Current manifest\n" + JSON.stringify(ctx.manifest),
+  ].join("\n\n");
+}
+
+/** A lint repair cannot add operations or rewrite the evidence used by the promotion gate. */
+export function acceptLintRepair(original: EvolutionProposal, repaired: EvolutionProposal): EvolutionProposal {
+  const sameOperations = <T>(before: T[], after: T[], key: (item: T) => string): boolean => {
+    const a = before.map(key).sort();
+    const b = after.map(key).sort();
+    return a.length === b.length && a.every((value, index) => value === b[index]);
+  };
+  if (original.bumpLevel !== repaired.bumpLevel ||
+      !sameOperations(original.principleChanges, repaired.principleChanges, (item) =>
+        JSON.stringify([item.id, item.action, item.targetMistakeClass, item.replacesIds ?? []])) ||
+      !sameOperations(original.skillUpdates, repaired.skillUpdates, (item) => item.name)) {
+    throw new Error("Lint repair changed the proposal's operation scope");
+  }
+  return {
+    ...original,
+    analysisSummary: repaired.analysisSummary,
+    changelogBullets: repaired.changelogBullets,
+    principleChanges: repaired.principleChanges,
+    skillUpdates: repaired.skillUpdates,
   };
 }
 

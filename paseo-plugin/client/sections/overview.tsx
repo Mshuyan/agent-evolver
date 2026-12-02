@@ -4,17 +4,22 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import {
-  evolverDoctorRpc, evolverEvolveDryRunRpc, evolverEvolveRpc, evolverRollbackRpc, evolverSyncRpc,
-  type EvolverStatusResult,
+  evolverDoctorRpc, evolverEvolveDryRunRpc, evolverEvolveRpc, evolverInspectRpc, evolverReviewApplyRpc,
+  evolverRollbackRpc, evolverSyncRpc, type EvolverStatusResult, type PendingGlobalReview,
 } from "../../shared/contracts.ts";
 import { choice, Confirm, formatTime, JsonText, message, queryRoot, Result, useAction, type Theme } from "./common.tsx";
+import { MethodologyModal } from "./methodology-modal.tsx";
 
 const scopes = [
   { value: "global", label: "全局" }, { value: "project", label: "单个项目" }, { value: "all", label: "全局与项目" },
 ] as const;
 
-export function Overview({ host, status, theme, loading, error, refresh, openPlugin }: {
-  host: string; status?: EvolverStatusResult; theme: Theme; loading: boolean; error?: string;
+const reviewActions = {
+  add: "新增", update: "更新", merge: "合并", demote: "下沉", deprecate: "弃用", promote: "转正",
+};
+
+export function Overview({ host, active, status, theme, loading, error, refresh, openPlugin }: {
+  host: string; active: boolean; status?: EvolverStatusResult; theme: Theme; loading: boolean; error?: string;
   refresh(): void; openPlugin(): void;
 }) {
   const [mode, setMode] = useState<"daily" | "weekly">("daily");
@@ -27,6 +32,8 @@ export function Overview({ host, status, theme, loading, error, refresh, openPlu
   const [reason, setReason] = useState("");
   const [confirm, setConfirm] = useState(false);
   const [inspectEvolution, setInspectEvolution] = useState(false);
+  const [showMethodology, setShowMethodology] = useState(false);
+  const [selectedReview, selectReview] = useState<PendingGlobalReview | null>(null);
 
   const sync = useAction(useRpc(evolverSyncRpc), { host });
   const preview = useAction(useRpc(evolverEvolveDryRunRpc));
@@ -34,6 +41,16 @@ export function Overview({ host, status, theme, loading, error, refresh, openPlu
   const evolveRpc = useRpc(evolverEvolveRpc);
   const cache = useQueryClient();
   const cliReady = Boolean(status?.cliPath);
+  const inspectRpc = useRpc(evolverInspectRpc);
+  const inspect = useQuery({
+    queryKey: [...queryRoot(host), "inspect"],
+    queryFn: () => inspectRpc({}),
+    enabled: cliReady && active,
+  });
+  const approve = useAction(useRpc(evolverReviewApplyRpc), {
+    success: (result) => result.summary,
+    after: (result) => { if (result.ok) selectReview(null); },
+  });
   const evolveKey = [...queryRoot(host), "evolution"];
   const evolution = useQuery({
     queryKey: evolveKey,
@@ -51,14 +68,14 @@ export function Overview({ host, status, theme, loading, error, refresh, openPlu
   const completedRunId = activeRun?.pending === false ? activeRun.runId : undefined;
   useEffect(() => {
     if (!completedRunId) return;
-    for (const section of ["status", "projects", "logs"]) {
+    for (const section of ["status", "inspect", "projects", "logs"]) {
       void cache.invalidateQueries({ queryKey: [...queryRoot(host), section] });
     }
   }, [cache, completedRunId, host]);
   const rollback = useAction(useRpc(evolverRollbackRpc), { host, after: (data) => { if (data.ok) setConfirm(false); } });
 
   const evolving = evolve.isPending || activeRun?.pending === true;
-  const busy = sync.isPending || preview.isPending || doctor.isPending || evolving || rollback.isPending;
+  const busy = sync.isPending || preview.isPending || doctor.isPending || evolving || rollback.isPending || approve.isPending;
   const disabled = busy || !cliReady;
   const projects = (status?.projects ?? []).filter((item) => item.enabled);
   const selectedProject = projects.some((item) => item.rootPath === projectDir) ? projectDir : "";
@@ -66,6 +83,8 @@ export function Overview({ host, status, theme, loading, error, refresh, openPlu
   const selectedTag = tags.includes(tag) ? tag : "";
   const manualTag = tags.length ? selectedTag : tag.trim();
   const score = status?.latestScorecard;
+  const pendingReviews = inspect.data?.ok ? inspect.data.pendingReviews : [];
+  const refreshInspection = () => { void inspect.refetch(); };
 
   return <>
     <SettingsSection title="核心状态">
@@ -75,7 +94,8 @@ export function Overview({ host, status, theme, loading, error, refresh, openPlu
           error={error ?? status?.error} />
         {!cliReady && <SettingsAction label="更改查找路径" actionLabel="打开插件设置" onPress={openPlugin} />}
         {cliReady && !status?.installed && <SettingsRow label="尚未初始化" hint="可在核心配置里订阅方法论包，保存本机核心配置。" />}
-        <SettingsAction label="重新读取本机状态" actionLabel="刷新" onPress={refresh} disabled={loading} />
+        <SettingsAction label="重新读取本机状态" actionLabel="刷新"
+          onPress={() => { refresh(); if (cliReady) refreshInspection(); }} disabled={loading || inspect.isFetching} />
         <SettingsRow label="方法论版本" hint={status?.packVersion ?? "尚未同步"} />
         <SettingsRow label="订阅来源" hint={status?.remoteUrl ?? "尚未订阅"} />
         <SettingsRow label="默认进化范围" hint={scopes.find((item) => item.value === status?.defaultScope)?.label ?? "全局"} />
@@ -90,6 +110,8 @@ export function Overview({ host, status, theme, loading, error, refresh, openPlu
 
     <SettingsSection title="快捷操作">
       <SettingsCard>
+        <SettingsAction label="查看规则、技能手册、候选和复盘" actionLabel="查看方法论与演进内容" disabled={!cliReady}
+          onPress={() => { setShowMethodology(true); if (!inspect.isFetching) refreshInspection(); }} />
         <SettingsAction label="同步方法论到启用的目标" actionLabel={sync.isPending ? "同步中…" : "立即同步"} disabled={disabled} onPress={() => sync.mutate({})} />
         <SettingsAction label="绕过去重并重新部署" actionLabel="强制同步" disabled={disabled} onPress={() => sync.mutate({ force: true })} />
         <SettingsAction label="只预览会话和失误数，不写入数据" actionLabel={preview.isPending ? "正在预览…" : "预览采集"} disabled={disabled} onPress={() => preview.mutate({})} />
@@ -109,6 +131,23 @@ export function Overview({ host, status, theme, loading, error, refresh, openPlu
         </View>}
       </SettingsCard>
     </SettingsSection>
+
+    {(pendingReviews.length > 0 || approve.data || approve.error) && <SettingsSection title="待审批的全局版本">
+      {pendingReviews.map((review) => <SettingsCard key={review.reviewArtifactPath}>
+        <SettingsRow label={"全局版本 " + review.version} hint={review.date} />
+        <SettingsRow label="变更摘要" hint={review.summary} />
+        {review.proposal.principleChanges.map((change, index) => <SettingsRow key={change.id + ":" + index}
+          label={reviewActions[change.action] + " · " + change.id + (change.title ? " · " + change.title : "")}
+          hint={change.actionText || undefined} />)}
+        {!review.proposal.principleChanges.length && <SettingsRow label="此版本未直接修改原则" />}
+        <SettingsAction label="确认后发布此评审并同步" actionLabel="审批发布全局版本 (Apply)"
+          disabled={disabled || inspect.isFetching || Boolean(inspect.error)}
+          onPress={() => { approve.reset(); selectReview(review); }} />
+      </SettingsCard>)}
+      {(approve.data || approve.error) && <SettingsCard>
+        <Result label="全局审批结果" hint={approve.data?.summary} error={approve.data?.error ?? (approve.error ? message(approve.error) : null)} />
+      </SettingsCard>}
+    </SettingsSection>}
 
     <SettingsSection title="手动进化">
       <SettingsCard>
@@ -143,5 +182,23 @@ export function Overview({ host, status, theme, loading, error, refresh, openPlu
     {inspectEvolution && <Modal title="进化结果详情" open onOpenChange={setInspectEvolution}>
       <Modal.Content><JsonText value={activeRun?.raw} theme={theme} /></Modal.Content>
     </Modal>}
+    {showMethodology && <MethodologyModal data={inspect.data} loading={inspect.isFetching}
+      error={inspect.error ? message(inspect.error) : undefined} theme={theme}
+      onClose={() => setShowMethodology(false)} refresh={refreshInspection} />}
+    {selectedReview && <Confirm title="确认审批发布全局版本"
+      note={"将发布 " + selectedReview.version + "（" + selectedReview.date + "）并同步到已启用目标。是否提交、打标签或推送，取决于核心发布配置。"}
+      busy={approve.isPending} onClose={() => selectReview(null)}
+      disabled={disabled || inspect.isFetching || Boolean(inspect.error) ||
+        !pendingReviews.some((review) => review.reviewArtifactPath === selectedReview.reviewArtifactPath)}
+      onConfirm={() => approve.mutate({ reviewPath: selectedReview.reviewArtifactPath }, {
+        onSettled: () => {
+          for (const section of ["status", "inspect", "logs"]) {
+            void cache.invalidateQueries({ queryKey: [...queryRoot(host), section] });
+          }
+        },
+      })}>
+      {(approve.data?.error || approve.error) && <Result label="审批未确认完成"
+        error={approve.data?.error ?? message(approve.error)} />}
+    </Confirm>}
   </>;
 }

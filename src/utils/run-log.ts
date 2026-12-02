@@ -9,7 +9,7 @@ import { withFileLockSync } from "./lock.js";
 
 const TRIGGERS = ["cli", "scheduler", "paseo", "hook"] as const satisfies readonly RunTrigger[];
 const STATUSES = ["ok", "warn", "error", "skipped"] as const satisfies readonly RunLogStatus[];
-const COMMANDS = ["sync", "collect", "eval", "evolve", "rollback", "subscribe", "scheduler", "project"] as const satisfies readonly RunLogCommand[];
+const COMMANDS = ["sync", "collect", "eval", "evolve", "rollback", "subscribe", "scheduler", "project", "review"] as const satisfies readonly RunLogCommand[];
 
 export function resolveRunTrigger(flagValue?: unknown): RunTrigger {
   const trigger = TRIGGERS.find((item) => item === flagValue);

@@ -50,13 +50,14 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
       })}
     </View>
     <View style={{ display: tab === "overview" ? "flex" : "none", gap }} accessibilityElementsHidden={tab !== "overview"}>
-      <Overview host={host.id} theme={theme} status={status.data} loading={status.isFetching}
+      <Overview host={host.id} active={tab === "overview"} theme={theme} status={status.data} loading={status.isFetching}
         error={status.error ? message(status.error) : undefined}
         refresh={() => { void status.refetch(); }} openPlugin={() => setTab("plugin")} />
     </View>
     {tab === "projects" && <Projects host={host.id} theme={theme} cliReady={cliReady} workspaces={config.data?.workspaces ?? []} />}
     {tab === "schedule" && <ScheduleLogs host={host.id} theme={theme} cliReady={cliReady} />}
     {tab === "config" && <CoreSettings host={host.id} data={config.data?.config ?? null}
+      providerCatalog={config.data?.providerCatalog}
       error={config.data?.error ?? (config.error ? message(config.error) : null)}
       loading={config.isFetching} refresh={() => { void config.refetch(); }} />}
     {tab === "plugin" && <PluginSettings host={host.id} status={status.data} />}

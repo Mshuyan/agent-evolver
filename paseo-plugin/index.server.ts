@@ -18,6 +18,8 @@ import {
   manageEvolverScheduler,
   getEvolverLogs,
   manageEvolverProject,
+  inspectEvolverMethodology,
+  applyEvolverGlobalReview,
 } from "./server/evolver-bridge.ts";
 import {
   evolverEvolveDryRunRpc,
@@ -33,6 +35,8 @@ import {
   evolverSchedulerRpc,
   evolverLogsRpc,
   evolverProjectRpc,
+  evolverInspectRpc,
+  evolverReviewApplyRpc,
 } from "./shared/contracts.ts";
 import { DEFAULT_EVOLVER_SETTINGS, evolverSettings, type EvolverSettingsValues } from "./shared/settings.ts";
 
@@ -105,6 +109,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(evolverSchedulerRpc, async (input) => manageEvolverScheduler(input, await readValues()));
   server.handle(evolverLogsRpc, async (input) => getEvolverLogs(input, await readValues()));
   server.handle(evolverProjectRpc, async (input) => manageEvolverProject(input, await readValues()));
+  server.handle(evolverInspectRpc, async () => inspectEvolverMethodology(await readValues()));
+  server.handle(evolverReviewApplyRpc, async (input) => applyEvolverGlobalReview(input, await readValues()));
 
   return () => {
     disposed = true;

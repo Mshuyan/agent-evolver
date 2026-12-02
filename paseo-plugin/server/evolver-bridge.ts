@@ -24,6 +24,7 @@ export { createEvolutionSession } from "./evolution-session.ts";
 export {
   getEvolverConfig, saveEvolverConfig, subscribeEvolverPack, runEvolverEvolve,
   runEvolverRollback, runEvolverDoctor, manageEvolverScheduler, getEvolverLogs, manageEvolverProject,
+  inspectEvolverMethodology, applyEvolverGlobalReview,
 } from "./control-plane.ts";
 
 /** The Paseo SDK surface a plugin handler receives (verified against @getpaseo/plugin 0.18.2). */

@@ -3,9 +3,10 @@ import path from "node:path";
 import type { z } from "zod";
 import {
   doctorCheckSchema, evolverConfigSchema, evolverConfigGetRpc, evolverConfigSaveRpc,
-  evolverDoctorRpc, evolverEvolveInputSchema, evolverEvolveRpc, evolverLogsRpc, evolverProjectRpc, evolverRollbackRpc,
+  evolverDoctorRpc, evolverEvolveInputSchema, evolverEvolveRpc, evolverInspectRpc, evolverLogsRpc, evolverProjectRpc,
+  evolverReviewApplyRpc, evolverRollbackRpc, inspectCliResultSchema, reviewApplyCliResultSchema, runnerAdapterSchema,
   evolverSchedulerRpc, evolverSubscribeRpc, projectDetailsSchema, scheduleSchema, schedulerHealthSchema,
-  subscribeResultSchema, workspaceSchema,
+  subscribeResultSchema, workspaceSchema, type EvolverInspectResult, type ProviderCatalog,
 } from "../shared/contracts.ts";
 import { resolveDataHome, runCliJson } from "./cli-process.ts";
 import type { EvolverBridgeOptions, PaseoApi } from "./evolver-bridge.ts";
@@ -45,9 +46,26 @@ function optionalFlag(args: string[], flag: string, value?: string | number | bo
   else args.push(flag, String(value));
 }
 
-async function listWorkspaces(paseo?: PaseoApi): Promise<ConfigGet["workspaces"]> {
+type ConfigSdk = {
+  workspaces?: Pick<PaseoApi["workspaces"], "list">;
+  providers?: Partial<Pick<PaseoApi["providers"], "snapshot" | "waitForReady" | "listModels">>;
+};
+type Snapshot = Awaited<ReturnType<PaseoApi["providers"]["snapshot"]>>;
+type ProviderEntry = Snapshot["entries"][number];
+type RunnerAdapter = z.infer<typeof runnerAdapterSchema>;
+const providersByAdapter: Partial<Record<RunnerAdapter, readonly string[]>> = {
+  "claude-cli": ["claude"],
+  "antigravity-cli": ["antigravity-forms", "antigravity"],
+  "codex-cli": ["codex"],
+  "opencode-cli": ["opencode"],
+  "dsh-cli": ["dsh-managed", "dsh"],
+};
+const mappedProviders = new Set(Object.values(providersByAdapter).flat());
+const providerDiscoveryTimeoutMs = 2_500;
+
+async function listWorkspaces(paseo?: ConfigSdk | null): Promise<ConfigGet["workspaces"]> {
   try {
-    const page = await paseo?.workspaces.list();
+    const page = await paseo?.workspaces?.list();
     if (!page) return [];
     return page.entries.flatMap((item) => {
       const workspace = record(item);
@@ -65,15 +83,90 @@ async function listWorkspaces(paseo?: PaseoApi): Promise<ConfigGet["workspaces"]
   }
 }
 
-export async function getEvolverConfig(opts: EvolverBridgeOptions = {}, paseo?: PaseoApi): Promise<ConfigGet> {
-  const [config, workspaces] = await Promise.allSettled([runCliJson(["config"], opts), listWorkspaces(paseo)]);
-  const choices = workspaces.status === "fulfilled" ? workspaces.value : [];
+/** SDK methods without a timeout share the same deadline as discovery. */
+async function beforeDeadline<T>(deadline: number, run: () => Promise<T>): Promise<T | undefined> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(run),
+      new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), remaining); }),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function discoverProviderCatalog(paseo: ConfigSdk | null | undefined, timeoutMs: number): Promise<ProviderCatalog> {
+  try {
+    const providers = paseo?.providers;
+    if (!providers) return {};
+    const deadline = Date.now() + timeoutMs;
+    const entries = new Map<string, ProviderEntry>();
+    const collect = (snapshot?: Snapshot) => {
+      for (const entry of snapshot?.entries ?? []) {
+        if (mappedProviders.has(entry.provider)) entries.set(entry.provider, entry);
+      }
+    };
+    const initial = await beforeDeadline(deadline, async () => providers.snapshot?.());
+    collect(initial);
+    if (providers.waitForReady && (!initial || [...entries.values()].some((entry) => entry.enabled !== false && entry.status === "loading"))) {
+      collect(await beforeDeadline(deadline, () => providers.waitForReady!({ timeoutMs: Math.max(1, deadline - Date.now()) })));
+    }
+
+    const available = (entry: ProviderEntry) => entry.enabled !== false && entry.status === "ready";
+    const hydrated = await Promise.all([...entries.values()].map(async (entry) => {
+      if (!available(entry) || entry.models !== undefined || !providers.listModels) return entry;
+      const result = await beforeDeadline(deadline, () => providers.listModels!(entry.provider));
+      return result && !result.error ? { ...entry, models: result.models } : entry;
+    }));
+    const byId = new Map(hydrated.map((entry) => [entry.provider, entry]));
+    const catalog: ProviderCatalog = {};
+    for (const adapter of runnerAdapterSchema.options) {
+      const choices = (providersByAdapter[adapter] ?? []).flatMap((id) => {
+        const entry = byId.get(id);
+        return entry ? [entry] : [];
+      });
+      const selected = choices.find((entry) => available(entry) && entry.models?.length)
+        ?? choices.find(available) ?? choices[0];
+      if (!selected) continue;
+      const ready = available(selected);
+      catalog[adapter] = {
+        available: ready, providerId: selected.provider,
+        models: (ready ? selected.models ?? [] : []).map((model) => ({
+          id: model.id, label: model.label,
+          ...(model.isDefault === undefined ? {} : { isDefault: model.isDefault }),
+          thinkingOptions: (model.thinkingOptions ?? []).map(({ id, label }) => ({ id, label })),
+          ...(model.defaultThinkingOptionId === undefined ? {} : { defaultThinkingOptionId: model.defaultThinkingOptionId }),
+        })),
+      };
+    }
+    return catalog;
+  } catch {
+    return {};
+  }
+}
+
+export async function getEvolverConfig(
+  opts: EvolverBridgeOptions & { providerTimeoutMs?: number } = {}, paseo?: ConfigSdk | null,
+): Promise<ConfigGet> {
+  const [config, workspaces, providerCatalog] = await Promise.allSettled([
+    runCliJson(["config"], opts), listWorkspaces(paseo),
+    discoverProviderCatalog(paseo, Math.min(opts.providerTimeoutMs ?? providerDiscoveryTimeoutMs, providerDiscoveryTimeoutMs)),
+  ]);
+  const extras = {
+    workspaces: workspaces.status === "fulfilled" ? workspaces.value : [],
+    providerCatalog: providerCatalog.status === "fulfilled" ? providerCatalog.value : {},
+  };
   try {
     if (config.status === "rejected") throw config.reason;
     if (!record(config.value)) throw new Error("核心未返回配置对象");
-    return { ok: true, config: evolverConfigSchema.parse(config.value), workspaces: choices, error: null };
+    return { ok: true, config: evolverConfigSchema.parse(config.value), ...extras, error: null };
   } catch (error) {
-    return { ok: false, config: null, workspaces: choices, error: msg(error) };
+    return { ok: false, config: null, ...extras, error: msg(error) };
   }
 }
 
@@ -85,6 +178,51 @@ export async function saveEvolverConfig(input: z.infer<typeof evolverConfigSaveR
     return { ok: true, config, error: null };
   } catch (error) {
     return { ok: false, config: null, error: msg(error) };
+  }
+}
+
+export async function inspectEvolverMethodology(opts: EvolverBridgeOptions = {}): Promise<EvolverInspectResult> {
+  try {
+    const result = inspectCliResultSchema.parse(await runCliJson(["inspect"], opts));
+    // Wave 6A returns summaries only. Read full reports for exactly those dates.
+    const retrosDir = result.recentRetros.length ? await resolveRetrosDirectory(opts) : null;
+    const recentRetros = result.recentRetros.map((retro) => ({
+      ...retro,
+      markdown: retrosDir && /^\d{4}-\d{2}-\d{2}$/.test(retro.date)
+        ? boundedText(path.join(retrosDir, retro.date + ".md")) : null,
+    }));
+    return { ...result, recentRetros, error: null };
+  } catch (error) {
+    return {
+      ok: false, version: null, remoteUrl: null, branch: null, packDir: null,
+      coreMarkdown: null, manifest: null, skills: [], changelogMarkdown: null,
+      pendingReviews: [], hardenSuggestions: [], candidates: [], recentRetros: [], rollbackTags: [], error: msg(error),
+    };
+  }
+}
+
+async function resolveRetrosDirectory(opts: EvolverBridgeOptions): Promise<string | null> {
+  try {
+    const home = await fs.promises.realpath(resolveDataHome(opts.evolverHome));
+    const expected = path.join(home, "private", "retros");
+    const directory = await fs.promises.realpath(expected);
+    return path.relative(expected, directory) === "" ? directory : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function applyEvolverGlobalReview(
+  input: z.infer<typeof evolverReviewApplyRpc.input>, opts: EvolverBridgeOptions = {},
+): Promise<z.infer<typeof evolverReviewApplyRpc.output>> {
+  try {
+    if (input.reviewPath !== undefined && !input.reviewPath.trim()) throw new Error("全局评审路径不能为空");
+    const args = ["review", "apply"];
+    optionalFlag(args, "--review", input.reviewPath);
+    const { appliedVersion, reviewArtifactPath } = reviewApplyCliResultSchema.parse(await runCliJson(args, opts));
+    return { ok: true, appliedVersion, reviewArtifactPath, summary: "已批准并同步全局版本 " + appliedVersion, error: null };
+  } catch (error) {
+    return { ok: false, summary: "未确认全局版本已发布并同步，请先刷新状态", error: msg(error) };
   }
 }
 

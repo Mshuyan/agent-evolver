@@ -90,6 +90,10 @@ function dedupeSignals(signals: FrictionSignal[]): FrictionSignal[] {
   const seen = new Set<string>();
   const out: FrictionSignal[] = [];
   for (const sig of signals) {
+    if (sig.type === "SESSION_REVIEW_SAMPLE") {
+      out.push(sig);
+      continue;
+    }
     const key = `${sig.type}\u0000${sig.evidenceExcerpt}`;
     if (seen.has(key)) continue;
     seen.add(key);

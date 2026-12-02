@@ -27,7 +27,7 @@ import {
   VALID_TARGET_NAMES,
 } from "./config.js";
 import { evaluateVersionEfficacy } from "./evolve/eval.js";
-import { runEvolve, runScopedEvolve } from "./evolve/evolver.js";
+import { applyGlobalReview, inspectGlobalPack, listGlobalReviews, runEvolve, runScopedEvolve } from "./evolve/evolver.js";
 import { lintPack } from "./pack/lint.js";
 import { rollbackPack } from "./pack/publish.js";
 import { expandTilde, resolvePaths, resolveProjectRepoPaths } from "./paths.js";
@@ -55,7 +55,7 @@ function parseArgs(argv: string[]): ParsedFlags {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
   const projectBooleans = new Set(["claude-rules", "skills", "keep-config", "remove-private"]);
-  const textOptions = new Set(["backend", "command", "limit", "patch", "status", "trigger"]);
+  const textOptions = new Set(["backend", "command", "limit", "patch", "review", "status", "trigger"]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -122,6 +122,9 @@ Commands:
        [--project <dir>] [--quiet] [--force] [--dry-run]
   scheduler <status|install|uninstall> [--backend auto|systemd|cron|launchd|windows-task]
   logs [--limit <n>] [--command <cmd>] [--status <status>] [--trigger <trigger>]
+  review list                        List pending global pack reviews
+  review apply [--review <path>]      Approve, publish, and sync a global pack review
+  inspect                             Show global pack contents, reviews, candidates, and rollback tags
   doctor                              Inspect environment, pack lint, sync health, scheduler, and dedup
   uninstall [--keep-config]           Remove managed rules, skills, hooks, and scheduler timers
   collect [--since <ISO-date>]        Collect incremental redacted incidents and stitch Task Arcs
@@ -489,6 +492,25 @@ async function main(): Promise<void> {
         trigger: flags.trigger === undefined ? undefined : trigger,
       });
       process.stdout.write(JSON.stringify({ ok: true, logFile: paths.runsLogFile, ...result }, null, 2) + "\n");
+      return;
+    }
+
+    case "review": {
+      const sub = positional[1];
+      if (sub === "list") {
+        process.stdout.write(JSON.stringify({ ok: true, pendingReviews: listGlobalReviews(paths) }, null, 2) + "\n");
+      } else if (sub === "apply") {
+        if (flags["dry-run"]) throw new Error("review apply does not support --dry-run");
+        const result = await applyGlobalReview(config, paths, { reviewPath: textFlag(flags, "review"), trigger });
+        process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+      } else {
+        throw new Error("Usage: agent-evolver review <list|apply> [--review <path>]");
+      }
+      return;
+    }
+
+    case "inspect": {
+      process.stdout.write(JSON.stringify(inspectGlobalPack(config, paths), null, 2) + "\n");
       return;
     }
 

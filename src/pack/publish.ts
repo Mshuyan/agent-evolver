@@ -1,8 +1,10 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { EvolverPaths } from "../paths.js";
 import type { EvolutionProposal, LintResult, VersionScorecard } from "../types.js";
-import { ensureDir, listFilesRecursive, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
+import { ensureDir, listFilesRecursive, readJson, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
 import {
   compareSemverStrings,
   gitCommitAll,
@@ -16,6 +18,7 @@ import {
   gitTag,
   gitTagExists,
   isGitRepo,
+  runGit,
 } from "../utils/git.js";
 import { HARD_MAX_BYTES, HARD_MAX_CHINESE_CHARS, HARD_MAX_PRINCIPLE_CHINESE_CHARS, HARD_MAX_PRINCIPLES, lintPack } from "./lint.js";
 import {
@@ -298,6 +301,60 @@ export function rollbackPack(
   }
 }
 
+export interface GlobalReviewArtifact {
+  schemaVersion: 1;
+  date: string;
+  version: string;
+  summary: string;
+  repoDir: string;
+  reviewBranch: string | null;
+  proposal: EvolutionProposal;
+  scorecard: VersionScorecard | null;
+  createdAt: string;
+  baseVersion?: string;
+  baseFingerprint?: string;
+  reviewCommit?: string;
+  publishedFingerprint?: string;
+  appliedAt?: string;
+  appliedVersion?: string;
+}
+
+export function fingerprintPackTree(repoDir: string): string {
+  const hash = crypto.createHash("sha256");
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.name === ".git") continue;
+      const file = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(file);
+      else if (entry.isFile() || entry.isSymbolicLink()) {
+        const digest = crypto.createHash("sha256")
+          .update(entry.isSymbolicLink() ? fs.readlinkSync(file) : fs.readFileSync(file)).digest("hex");
+        hash.update(JSON.stringify([path.relative(repoDir, file), entry.isSymbolicLink(), digest]));
+      }
+    }
+  };
+  walk(repoDir);
+  return hash.digest("hex");
+}
+
+export type PendingGlobalReview = GlobalReviewArtifact & { reviewArtifactPath: string };
+
+export function listGlobalReviews(paths: EvolverPaths): PendingGlobalReview[] {
+  if (!fs.existsSync(paths.reviewsDir)) return [];
+  return fs.readdirSync(paths.reviewsDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+    .flatMap((entry) => {
+      const reviewArtifactPath = path.join(paths.reviewsDir, entry.name);
+      const record = readJson<GlobalReviewArtifact | null>(reviewArtifactPath, null);
+      if (!record || record.schemaVersion !== 1 || record.appliedAt ||
+          !/^\d+\.\d+\.\d+$/.test(record.version) || typeof record.repoDir !== "string" ||
+          typeof record.createdAt !== "string" || typeof record.date !== "string" || !record.proposal) return [];
+      return [{ ...record, reviewArtifactPath }];
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || compareSemverStrings(b.version, a.version) ||
+      b.reviewArtifactPath.localeCompare(a.reviewArtifactPath));
+}
+
 export interface PublishReviewArtifactOptions {
   repoDir: string;
   stagedDir: string;
@@ -307,6 +364,7 @@ export interface PublishReviewArtifactOptions {
   summary: string;
   proposal: EvolutionProposal;
   scorecard?: VersionScorecard;
+  baseVersion?: string;
 }
 
 export interface PublishReviewArtifactResult {
@@ -330,20 +388,19 @@ export function publishReviewArtifact(
   const reviewMarkdownPath = path.join(opts.reviewsDir, `${base}.md`);
   const reviewBranchName = `evolve/review-${opts.dateStr}-v${opts.newVersion}`;
 
-  const artifact = {
+  const artifact: GlobalReviewArtifact = {
     schemaVersion: 1,
     date: opts.dateStr,
     version: opts.newVersion,
     summary: opts.summary,
     repoDir: opts.repoDir,
-    stagedDir: opts.stagedDir,
-    reviewBranch: null as string | null,
+    reviewBranch: null,
     proposal: opts.proposal,
     scorecard: opts.scorecard ?? null,
     createdAt: new Date().toISOString(),
+    baseVersion: opts.baseVersion ?? readManifest(opts.repoDir).packVersion,
+    baseFingerprint: fingerprintPackTree(opts.repoDir),
   };
-  writeJsonAtomic(reviewArtifactPath, artifact);
-  writeFileAtomic(reviewMarkdownPath, renderReviewMarkdown(opts, reviewBranchName));
 
   let reviewBranch: string | null = null;
   if (isGitRepo(opts.repoDir) && gitHasCommits(opts.repoDir)) {
@@ -355,9 +412,11 @@ export function publishReviewArtifact(
     );
     reviewBranch = reviewBranchName;
     artifact.reviewBranch = reviewBranch;
-    writeJsonAtomic(reviewArtifactPath, artifact);
+    artifact.reviewCommit = runGit(["rev-parse", "--verify", "refs/heads/" + reviewBranch], { cwd: opts.repoDir });
   }
 
+  writeJsonAtomic(reviewArtifactPath, artifact);
+  writeFileAtomic(reviewMarkdownPath, renderReviewMarkdown(opts, reviewBranchName));
   return {
     reviewArtifactPath,
     reviewMarkdownPath,
@@ -403,7 +462,7 @@ function renderReviewMarkdown(
     lines.push("（无）");
   } else {
     for (const sk of proposal.skillUpdates) {
-      const preview = sk.appendSectionMarkdown.trim().split("\n")[0] ?? "";
+      const preview = (sk.replaceBodyMarkdown ?? sk.sectionMarkdown ?? sk.appendSectionMarkdown ?? "").trim().split("\n")[0] ?? "";
       lines.push(`- \`${sk.name}\`：${preview}`);
     }
   }

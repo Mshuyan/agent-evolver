@@ -73,11 +73,25 @@ export const schedulerHealthSchema = z.object({
   schedule: scheduleSchema,
 });
 
-const runner = z.looseObject({
+export const runnerSchema = z.looseObject({
   adapter: runnerAdapterSchema,
   model: z.string(),
   timeoutSeconds: z.number().positive(),
+  effort: z.string().optional(),
 });
+const providerModelSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  isDefault: z.boolean().optional(),
+  thinkingOptions: z.array(z.object({ id: z.string(), label: z.string() })),
+  defaultThinkingOptionId: z.string().nullable().optional(),
+});
+export const providerCatalogSchema = z.partialRecord(runnerAdapterSchema, z.object({
+  available: z.boolean(),
+  providerId: z.string().optional(),
+  models: z.array(providerModelSchema),
+}));
+export type ProviderCatalog = z.infer<typeof providerCatalogSchema>;
 const primaryDefault = { adapter: "claude-cli", model: "default", timeoutSeconds: 600 } as const;
 const scheduleDefaults = { timezone: "Asia/Shanghai", syncCron: "0 */6 * * *", dailyEvolveCron: "0 3 * * *", weeklyEvolveCron: "0 4 * * 0" };
 export const projectEntrySchema = z.looseObject({
@@ -93,9 +107,9 @@ export const projectEntrySchema = z.looseObject({
 export const evolverConfigSchema = z.looseObject({
   pack: z.looseObject({ remoteUrl: z.string().nullable().default(null) }).prefault({}),
   runner: z.looseObject({
-    primary: runner.default(primaryDefault),
-    fallback: runner.nullable().default(null),
-    reviewer: runner.nullable().default(null),
+    primary: runnerSchema.default(primaryDefault),
+    fallback: runnerSchema.nullable().default(null),
+    reviewer: runnerSchema.nullable().default(null),
   }).prefault({}),
   schedule: scheduleSchema.partial().transform((value) => ({ ...scheduleDefaults, ...value })).prefault({}),
   sources: z.looseObject({ enabled: z.array(z.enum(sourceNames)).default([]) }).prefault({}),
@@ -123,7 +137,7 @@ export const subscribeResultSchema = z.looseObject({
   syncedTargets: z.array(z.string()), scheduler: z.union([z.string(), record]), warnings: z.array(z.string()).optional(),
 });
 export const doctorCheckSchema = z.object({ name: z.string(), status: z.enum(["ok", "warn", "fail", "info"]), detail: z.string() });
-export const runCommands = ["sync", "collect", "eval", "evolve", "rollback", "subscribe", "scheduler", "project"] as const;
+export const runCommands = ["sync", "collect", "eval", "evolve", "rollback", "subscribe", "scheduler", "project", "review"] as const;
 export const runStatuses = ["ok", "warn", "error", "skipped"] as const;
 export const runTriggers = ["scheduler", "paseo", "cli", "hook"] as const;
 export const runLogEntrySchema = z.object({
@@ -156,12 +170,79 @@ export const projectDetailsSchema = z.looseObject({
 
 export const evolverConfigGetRpc = defineRpc({
   name: "evolver.config-get", input: emptyInput,
-  output: z.object({ ok: z.boolean(), config: evolverConfigSchema.nullable(), workspaces: z.array(workspaceSchema), error }),
+  output: z.object({
+    ok: z.boolean(), config: evolverConfigSchema.nullable(), workspaces: z.array(workspaceSchema),
+    providerCatalog: providerCatalogSchema.default({}), error,
+  }),
 });
 export const evolverConfigSaveRpc = defineRpc({
   name: "evolver.config-save", input: z.object({ patch: record, reloadScheduler: z.boolean().optional() }),
   output: z.object({ ok: z.boolean(), config: evolverConfigSchema.nullable(), error }),
 });
+const principleSchema = z.object({
+  id: z.string(), title: z.string(), domain: z.string(),
+  status: z.enum(["active", "probation", "deprecated"]),
+  introducedIn: z.string(), lastTouchedIn: z.string(), targetMistakeClass: z.string(), playbook: z.string(),
+});
+const skillSchema = z.object({ name: z.string(), path: z.string(), description: z.string() });
+const manifestSchema = z.object({
+  schemaVersion: z.number(), packVersion: z.string(), updatedAt: z.string(),
+  coreBudget: z.object({ maxChineseChars: z.number(), maxPrinciples: z.number(), maxBytes: z.number() }),
+  principles: z.array(principleSchema), skills: z.array(skillSchema), changelogSummary: z.string(),
+});
+const principleChangeSchema = z.object({
+  action: z.enum(["add", "update", "merge", "demote", "deprecate", "promote"]),
+  id: z.string(), title: z.string(), domain: z.string(), targetMistakeClass: z.string(), playbook: z.string(),
+  trigger: z.string(), actionText: z.string(), antiPattern: z.string(), selfCheck: z.string(),
+  replacesIds: z.array(z.string()).optional(), demoteToSkill: z.string().optional(), demotedGuidance: z.string().optional(),
+});
+const hardenMechanismSchema = z.object({
+  title: z.string(), targetMistakeClass: z.string(), mechanism: z.enum(["hook", "lint", "script", "ci"]),
+  description: z.string(), relatedPrincipleId: z.string().optional(),
+});
+const pendingGlobalReviewSchema = z.object({
+  schemaVersion: z.literal(1), date: z.string(), createdAt: z.string(), version: z.string(),
+  summary: z.string(), repoDir: z.string(), reviewBranch: z.string().nullable(), reviewArtifactPath: text,
+  proposal: z.looseObject({
+    principleChanges: z.array(principleChangeSchema), changelogBullets: z.array(z.string()),
+  }),
+  scorecard: record.nullable(),
+  baseVersion: z.string().optional(), baseFingerprint: z.string().optional(), reviewCommit: z.string().optional(),
+  publishedFingerprint: z.string().optional(), appliedAt: z.string().optional(), appliedVersion: z.string().optional(),
+});
+const candidateSchema = z.object({
+  mistakeClass: z.string(), severity: z.enum(["normal", "high"]), occurrences: z.number(),
+  sessionIds: z.array(z.string()), firstSeen: z.string(), lastSeen: z.string(),
+  status: z.enum(["observing", "ready", "promoted", "rejected"]),
+  proposedDomain: z.string(), summary: z.string(), l3RootCause: z.string().optional(),
+});
+export const inspectCliResultSchema = z.object({
+  ok: z.literal(true), version: z.string().nullable(), remoteUrl: z.string().nullable(), branch: z.string(),
+  packDir: z.string(), coreMarkdown: z.string().nullable(), manifest: manifestSchema.nullable(),
+  skills: z.array(skillSchema.extend({ content: z.string().nullable() })),
+  changelogMarkdown: z.string().nullable(), pendingReviews: z.array(pendingGlobalReviewSchema),
+  hardenSuggestions: z.array(hardenMechanismSchema.extend({ id: z.string(), createdAt: z.string().optional() })),
+  candidates: z.array(candidateSchema),
+  recentRetros: z.array(z.object({ date: z.string(), summary: z.string() })),
+  rollbackTags: z.array(z.string()),
+});
+export const evolverInspectRpc = defineRpc({
+  name: "evolver.inspect", input: emptyInput,
+  output: inspectCliResultSchema.extend({
+    ok: z.boolean(), branch: z.string().nullable(), packDir: z.string().nullable(), error,
+    recentRetros: z.array(inspectCliResultSchema.shape.recentRetros.element.extend({ markdown: z.string().nullable() })),
+  }),
+});
+export const reviewApplyCliResultSchema = z.object({
+  ok: z.literal(true), appliedVersion: text, reviewArtifactPath: text,
+  reviewBranch: z.string().nullable(), synced: z.literal(true),
+});
+export const evolverReviewApplyRpc = defineRpc({
+  name: "evolver.review-apply", input: z.object({ reviewPath: z.string().optional() }).default({}),
+  output: z.object({ ok: z.boolean(), appliedVersion: z.string().optional(), reviewArtifactPath: z.string().optional(), summary: z.string(), error }),
+});
+export type EvolverInspectResult = z.infer<typeof evolverInspectRpc.output>;
+export type PendingGlobalReview = z.infer<typeof pendingGlobalReviewSchema>;
 export const evolverSubscribeRpc = defineRpc({
   name: "evolver.subscribe", input: z.object({ remoteUrl: text, installScheduler: z.boolean().optional() }),
   output: z.object({ ok: z.boolean(), result: subscribeResultSchema.nullable(), error }),

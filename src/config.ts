@@ -305,7 +305,7 @@ const runnerFields = {
   adapter: oneOf(VALID_ADAPTERS),
   model: stringField,
   timeoutSeconds: field("a positive number", (v) => typeof v === "number" && Number.isFinite(v) && v > 0),
-  effort: oneOf(["low", "medium", "high", "xhigh", "max"]),
+  effort: nullable(stringField),
   baseUrl: stringField,
   apiKeyEnv: stringField,
   mockResponsePath: stringField,
@@ -316,6 +316,7 @@ const runnerField: PatchField = (value, current, key) => {
   for (const required of ["adapter", "model", "timeoutSeconds"] as const) {
     runnerFields[required](merged[required], undefined, key + "." + required);
   }
+  if (merged.effort === null || (typeof merged.effort === "string" && !merged.effort.trim())) delete merged.effort;
   return merged;
 };
 
@@ -339,7 +340,7 @@ const mergeConfigPatch = object({
   paseo: object({ enabled: oneOf(["auto", "always", "off"]), hostUrl: stringField, pushOnlineHosts: booleanField }),
   projects: object({
     defaultScope: oneOf(VALID_SCOPES),
-    crossProjectPromoteMinProjects: field("an integer >= 2", (v) => typeof v === "number" && Number.isInteger(v) && v >= 2),
+    crossProjectPromoteMinProjects: field("an integer >= 1", (v) => typeof v === "number" && Number.isInteger(v) && v >= 1),
   }),
 });
 
@@ -408,10 +409,10 @@ export function setConfigByDotPath(
     if (
       typeof parsed !== "number" ||
       !Number.isInteger(parsed) ||
-      parsed < 2
+      parsed < 1
     ) {
       throw new Error(
-        `Invalid projects.crossProjectPromoteMinProjects "${String(parsed)}". Must be an integer >= 2`
+        `Invalid projects.crossProjectPromoteMinProjects "${String(parsed)}". Must be an integer >= 1`
       );
     }
   }

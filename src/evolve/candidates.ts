@@ -2,9 +2,12 @@ import fs from "node:fs";
 import type {
   CandidateItem,
   EvolutionProposal,
+  EvolveResult,
   PrincipleMeta,
+  CrossProjectSignal,
   RedactedIncident,
 } from "../types.js";
+import { matchesTargetMistakeClass } from "../collect/detectors.js";
 import { writeFileAtomic } from "../utils/fs.js";
 import { parseCandidatesYaml, stringifyCandidatesYaml } from "../utils/yaml.js";
 
@@ -40,39 +43,112 @@ export function isCandidateEligibleForPromotion(item: CandidateItem): boolean {
   return item.occurrences >= 2 && meetsPromotionSessionThreshold("normal", independentSessions);
 }
 
+type Finding = EvolutionProposal["l0ToL3Findings"][number];
+type GatedDowngrades = NonNullable<EvolveResult["gatedDowngrades"]>;
+
+export function mistakeClassKey(value: string): string {
+  return value.trim().toLowerCase().replace(/[\\s_]+/g, "-");
+}
+
+export function incidentMatchesClass(incident: RedactedIncident, mistakeClass: string): boolean {
+  const key = mistakeClassKey(mistakeClass);
+  return Boolean(key) && (mistakeClassKey(incident.signalType) === key ||
+    mistakeClassKey(incident.inferredMistakeClass ?? "") === key ||
+    mistakeClassKey(incident.summary).includes(key) ||
+    matchesTargetMistakeClass(incident.signalType, incident.inferredMistakeClass, mistakeClass));
+}
+
+export function linkFindingIncidents(incidents: RedactedIncident[], finding: Finding): RedactedIncident[] {
+  const ids = finding.evidenceIncidentIds;
+  const explicit = ids !== undefined;
+  const selected = explicit ? new Set(Array.isArray(ids) ? ids : []) : null;
+  return incidents.filter((incident) =>
+    (selected ? selected.has(incident.id) : incidentMatchesClass(incident, finding.mistakeClass)) &&
+    (incident.signalType !== "SESSION_REVIEW_SAMPLE" ||
+      (explicit && Boolean(finding.recommendedAction) && finding.recommendedAction !== "no_change")));
+}
+
+function independentIds(ids: string[]): string[] {
+  return [...new Set(ids.filter((id) => typeof id === "string" && id.trim()).map((id) => id.trim()))];
+}
+
+export function gateNewPrinciples(
+  proposal: EvolutionProposal,
+  incidents: RedactedIncident[],
+  candidates: CandidateItem[],
+  crossProjectSignals: CrossProjectSignal[],
+  now: string
+): { proposal: EvolutionProposal; candidates: CandidateItem[]; gatedDowngrades: GatedDowngrades } {
+  const pool = new Map(candidates.map((candidate) => [mistakeClassKey(candidate.mistakeClass), candidate]));
+  const gatedDowngrades: GatedDowngrades = [];
+  const principleChanges = proposal.principleChanges.filter((change) => {
+    if (change.action !== "add") return true;
+    const key = mistakeClassKey(change.targetMistakeClass);
+    const previous = pool.get(key);
+    const findings = proposal.l0ToL3Findings.filter((finding) => mistakeClassKey(finding.mistakeClass) === key);
+    const linked = findings.map((finding) => ({ finding, incidents: linkFindingIncidents(incidents, finding) }));
+    const direct = incidents.filter((inc) => inc.signalType !== "SESSION_REVIEW_SAMPLE" && incidentMatchesClass(inc, key));
+    const cross = crossProjectSignals.filter((signal) => mistakeClassKey(signal.targetMistakeClass) === key);
+    const evidence = [...direct, ...linked.flatMap((entry) => entry.incidents)];
+    const sessionIds = independentIds([
+      ...(previous?.sessionIds ?? []), ...evidence.flatMap((inc) => inc.sessionIds),
+      ...cross.flatMap((signal) => signal.sessionIds ?? []),
+    ]);
+    const hasSessions = (ids: string[]) => independentIds(ids).length > 0;
+    const severity = (previous?.severity === "high" && hasSessions(previous.sessionIds)) ||
+      evidence.some((inc) => inc.severity === "high" && hasSessions(inc.sessionIds)) ||
+      linked.some((entry) => entry.finding.severity === "high" && entry.incidents.some((inc) => hasSessions(inc.sessionIds))) ||
+      cross.some((signal) => signal.severity === "high" && hasSessions(signal.sessionIds ?? []))
+      ? "high" : "normal";
+    if (meetsPromotionSessionThreshold(severity, sessionIds.length)) return true;
+    const reason = `${severity} evidence has ${sessionIds.length} independent session(s), requires ${severity === "high" ? 1 : 2}`;
+    gatedDowngrades.push({ id: change.id, action: change.action, targetMistakeClass: change.targetMistakeClass, reason });
+    pool.set(key, {
+      mistakeClass: previous?.mistakeClass ?? change.targetMistakeClass,
+      severity, sessionIds, occurrences: sessionIds.length,
+      firstSeen: previous?.firstSeen ?? now, lastSeen: now,
+      status: "observing", proposedDomain: previous?.proposedDomain ?? change.domain,
+      summary: previous?.summary ?? change.title, l3RootCause: previous?.l3RootCause,
+    });
+    return false;
+  });
+  if (!gatedDowngrades.length) return { proposal, candidates, gatedDowngrades };
+  const notes = gatedDowngrades.map((item) => `${item.id} (${item.targetMistakeClass}): ${item.reason}`).join("\n");
+  return {
+    proposal: {
+      ...proposal, principleChanges,
+      bumpLevel: principleChanges.length || proposal.skillUpdates.length ? proposal.bumpLevel : "none",
+      selfCritiquePass: { ...proposal.selfCritiquePass, notes: [proposal.selfCritiquePass.notes, "Promotion gate kept these additions observing:", notes].filter(Boolean).join("\n") },
+    },
+    candidates: [...pool.values()].sort((a, b) => a.mistakeClass.localeCompare(b.mistakeClass)),
+    gatedDowngrades,
+  };
+}
+
 export function updateCandidatesFromRun(
   candidatesFile: string,
   incidents: RedactedIncident[],
-  findings?: EvolutionProposal["l0ToL3Findings"]
+  findings?: EvolutionProposal["l0ToL3Findings"],
+  opts?: { persist?: boolean }
 ): CandidateItem[] {
   const existing = loadCandidates(candidatesFile);
   const byClass = new Map<string, CandidateItem>(
-    existing.map((item) => [item.mistakeClass, item])
+    existing.map((item) => [mistakeClassKey(item.mistakeClass), item])
   );
 
   if (findings && findings.length > 0) {
     const now = new Date().toISOString();
     for (const f of findings) {
-      // Evidence must reproduce THIS mistake class: matching on severity alone
-      // (or falling back to all incidents) would let unrelated sessions inflate
-      // the independent-session count and bypass the normal >= 2 recurrence gate.
-      const classKey = f.mistakeClass.toLowerCase();
-      const matchingIncidents = incidents.filter(
-        (inc) =>
-          inc.signalType.toLowerCase() === classKey ||
-          (inc.inferredMistakeClass ?? "").toLowerCase() === classKey ||
-          inc.summary.toLowerCase().includes(classKey)
-      );
-      const sessionIds = [
-        ...new Set([
-          ...(byClass.get(f.mistakeClass)?.sessionIds ?? []),
-          ...matchingIncidents.flatMap((i) => i.sessionIds),
-        ]),
-      ];
-
-      const prev = byClass.get(f.mistakeClass);
-      const severity =
-        f.severity === "high" || prev?.severity === "high" ? "high" : "normal";
+      const classKey = mistakeClassKey(f.mistakeClass);
+      if (!classKey) continue;
+      const matchingIncidents = linkFindingIncidents(incidents, f);
+      const prev = byClass.get(classKey);
+      if (!matchingIncidents.length && incidents.length > 0 &&
+          incidents.every((inc) => inc.signalType === "SESSION_REVIEW_SAMPLE")) continue;
+      const sessionIds = independentIds([...(prev?.sessionIds ?? []), ...matchingIncidents.flatMap((i) => i.sessionIds)]);
+      const severity = (f.severity === "high" && matchingIncidents.some((inc) => independentIds(inc.sessionIds).length)) ||
+        prev?.severity === "high" || matchingIncidents.some((inc) => inc.severity === "high" && independentIds(inc.sessionIds).length)
+        ? "high" : "normal";
       const occurrences = Math.max(prev?.occurrences ?? 0, sessionIds.length || 1);
 
       // Deterministic gate: an LLM `promote_principle` recommendation NEVER
@@ -91,7 +167,7 @@ export function updateCandidatesFromRun(
             ? "ready"
             : "observing";
 
-      byClass.set(f.mistakeClass, {
+      byClass.set(classKey, {
         mistakeClass: f.mistakeClass,
         severity,
         occurrences,
@@ -106,8 +182,9 @@ export function updateCandidatesFromRun(
     }
   } else {
     for (const inc of incidents) {
+      if (inc.signalType === "SESSION_REVIEW_SAMPLE") continue;
       const key = inc.signalType.toLowerCase();
-      const prev = byClass.get(key);
+      const prev = byClass.get(mistakeClassKey(key));
       const sessionIds = [
         ...new Set([...(prev?.sessionIds ?? []), ...inc.sessionIds]),
       ];
@@ -125,7 +202,7 @@ export function updateCandidatesFromRun(
             ? "ready"
             : "observing";
 
-      byClass.set(key, {
+      byClass.set(mistakeClassKey(key), {
         mistakeClass: key,
         severity,
         occurrences,
@@ -143,7 +220,7 @@ export function updateCandidatesFromRun(
   const updated = [...byClass.values()].sort((a, b) =>
     a.mistakeClass.localeCompare(b.mistakeClass)
   );
-  saveCandidates(candidatesFile, updated);
+  if (opts?.persist !== false) saveCandidates(candidatesFile, updated);
   return updated;
 }
 
