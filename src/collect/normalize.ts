@@ -1,5 +1,5 @@
 import type { NormalizedSession, NormalizedTurn, ToolEvent, ToolKind, TurnOrigin } from "../types.js";
-import { collectTouchedFiles, unquoteJsonString } from "./adapters/shared.js";
+import { collectTouchedFiles, normalizeFilePath, unquoteJsonString } from "./adapters/shared.js";
 
 export const INTERNAL_EVOLVER_MARKER = "<!-- AGENT-EVOLVER-INTERNAL-RUN -->";
 
@@ -119,7 +119,7 @@ export function canonicalizeSession(
       ...tc,
       command: tc.command === undefined ? undefined : unquoteJsonString(tc.command),
       filePaths: classifyToolCall(tc, () => false) === "bookkeeping" ? [] :
-        [...new Set(tc.filePaths?.map(unquoteJsonString).filter(Boolean) ?? [])],
+        [...new Set(tc.filePaths?.map(normalizeFilePath).filter(Boolean) ?? [])],
     })),
   }));
   return {

@@ -194,12 +194,13 @@ function parseCodexRollout(
       const pType = typeof payload.type === "string" ? payload.type : "";
       if (pType === "function_call" || pType === "custom_tool_call") {
         const callId = typeof payload.call_id === "string" ? payload.call_id : undefined;
+        const name = typeof payload.name === "string" ? payload.name : "tool";
         const args = decodeToolInput(payload.input ?? payload.arguments ?? payload.patch);
         const te: ToolEvent = {
           callId,
-          name: typeof payload.name === "string" ? payload.name : "tool",
-          command: extractCommandFromArgs(args),
-          filePaths: extractFilePathsFromArgs(args),
+          name,
+          command: extractCommandFromArgs(args, { toolName: name }),
+          filePaths: extractFilePathsFromArgs(args, { toolName: name }),
           isError: false,
           timestamp: ts || undefined,
         };

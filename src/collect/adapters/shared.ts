@@ -30,6 +30,22 @@ export function unquoteJsonString(raw: string): string {
   return value;
 }
 
+export function normalizeFilePath(raw: string): string {
+  let value = unquoteJsonString(raw);
+  if (value.length >= 2) {
+    const first = value[0];
+    const last = value[value.length - 1];
+    if (
+      (first === '"' || first === "'") &&
+      last === first &&
+      value.indexOf(first, 1) === value.length - 1
+    ) {
+      value = value.slice(1, -1).trim();
+    }
+  }
+  return value;
+}
+
 export function extractText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -55,22 +71,25 @@ export function extractText(content: unknown): string {
   return "";
 }
 
-/** Paths declared inside apply_patch-style patch text. */
-const PATCH_FILE_RE = /\*\*\* (?:Update|Add|Delete) File: (.+)/g;
+/** Headers declared at line start inside apply_patch-style patch text. */
+const PATCH_BEGIN_RE = /^\*\*\* Begin Patch[ \t]*\r?$/m;
+const PATCH_FILE_RE = /^\*\*\* (?:(?:Update|Add|Delete) File|Move to): ([^\r\n]+)\r?$/gm;
 
-function extractPatchPaths(text: string): string[] {
+function extractPatchPaths(text: string, opts?: { requireBegin?: boolean }): string[] {
+  if (opts?.requireBegin && !PATCH_BEGIN_RE.test(text)) return [];
   const out: string[] = [];
   for (const m of text.matchAll(PATCH_FILE_RE)) {
-    const p = m[1] && unquoteJsonString(m[1]);
+    const p = m[1] ? normalizeFilePath(m[1]) : "";
     if (p) out.push(p);
   }
   return out;
 }
 
-export function extractFilePathsFromArgs(args: unknown): string[] {
+export function extractFilePathsFromArgs(args: unknown, opts?: { toolName?: string }): string[] {
+  const isPatchTool = Boolean(opts?.toolName && /patch/i.test(opts.toolName));
   // apply_patch arguments may be the raw patch text itself.
   if (typeof args === "string") {
-    return [...new Set(extractPatchPaths(unquoteJsonString(args)))];
+    return [...new Set(extractPatchPaths(unquoteJsonString(args), { requireBegin: !isPatchTool }))];
   }
   if (!args || typeof args !== "object") return [];
   const obj = args as Record<string, unknown>;
@@ -86,13 +105,13 @@ export function extractFilePathsFromArgs(args: unknown): string[] {
     "dir_path",
   ]) {
     const v = obj[key];
-    if (typeof v === "string" && v.trim()) out.push(unquoteJsonString(v));
+    if (typeof v === "string" && v.trim()) out.push(normalizeFilePath(v));
   }
   for (const arrKey of ["paths", "files", "filePaths"]) {
     const arr = obj[arrKey];
     if (Array.isArray(arr)) {
       for (const item of arr) {
-        if (typeof item === "string" && item.trim()) out.push(unquoteJsonString(item));
+        if (typeof item === "string" && item.trim()) out.push(normalizeFilePath(item));
       }
     }
   }
@@ -100,13 +119,27 @@ export function extractFilePathsFromArgs(args: unknown): string[] {
   for (const key of ["patch", "input", "command"]) {
     const v = obj[key];
     if (typeof v === "string" && v.includes("*** ")) {
-      out.push(...extractPatchPaths(unquoteJsonString(v)));
+      out.push(
+        ...extractPatchPaths(unquoteJsonString(v), {
+          requireBegin: key === "command" || (!isPatchTool && key !== "patch"),
+        })
+      );
     }
   }
   return [...new Set(out.filter(Boolean))];
 }
 
-export function extractCommandFromArgs(args: unknown): string | undefined {
+export function extractCommandFromArgs(args: unknown, opts?: { toolName?: string }): string | undefined {
+  if (typeof args === "string") {
+    if (
+      opts?.toolName &&
+      /(?:exec|shell|bash|command|terminal|powershell|cmd)/i.test(opts.toolName) &&
+      !/patch/i.test(opts.toolName)
+    ) {
+      return unquoteJsonString(args) || undefined;
+    }
+    return undefined;
+  }
   if (!args || typeof args !== "object") return undefined;
   const obj = args as Record<string, unknown>;
   for (const key of ["command", "CommandLine", "cmd"]) {

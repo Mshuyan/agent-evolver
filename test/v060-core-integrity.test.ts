@@ -10,6 +10,9 @@ import zlib from "node:zlib";
 import { collectClaudeSessions } from "../dist/collect/adapters/claude.js";
 import { collectCodexSessions } from "../dist/collect/adapters/codex.js";
 import { collectOpenCodeSessions } from "../dist/collect/adapters/opencode.js";
+import {
+  extractCommandFromArgs, extractFilePathsFromArgs, normalizeFilePath, unquoteJsonString,
+} from "../dist/collect/adapters/shared.js";
 import { collectSessionsAndIncidents } from "../dist/collect/collector.js";
 import { isVerificationCommand } from "../dist/collect/detectors.js";
 import { redactText } from "../dist/collect/redactor.js";
@@ -302,6 +305,43 @@ test("Codex retains unmatched messages and pairs both function and custom tool o
   ]);
   assert.match(turns[1]!.toolCalls[0]!.outputPreview!, /patch failed/);
   assert.equal(turns[1]!.toolCalls[2]!.outputPreview, "write failed");
+});
+
+test("patch extraction anchors at line starts and Codex exec custom_tool_call normalizes cleanly", (t) => {
+  const root = tempDir(t);
+  assert.equal(normalizeFilePath('"C:\\dir\\file.ts"'), "C:\\dir\\file.ts");
+  assert.equal(unquoteJsonString('"program" "arg"'), '"program" "arg"');
+  assert.equal(extractCommandFromArgs('echo "hello"', { toolName: "exec" }), 'echo "hello"');
+  assert.equal(extractCommandFromArgs("*** Begin Patch", { toolName: "apply_patch" }), undefined);
+
+  const scriptText = 'node -e "console.log(\\"*** Add File: \\"+target+\\"\\n\\");"';
+  const patchCrlf = [
+    "*** Begin Patch",
+    "*** Update File: src/real.ts",
+    '+  write("*** Add File: " + fake.ts);',
+    "*** Move to: \"src/moved.ts\"",
+    "*** End Patch",
+  ].join("\r\n");
+  assert.deepEqual(extractFilePathsFromArgs(patchCrlf, { toolName: "apply_patch" }), ["src/real.ts", "src/moved.ts"]);
+
+  writeCodex(path.join(root, "exec-custom.jsonl"), [
+    event("session_meta", { id: "codex-exec-custom", cwd: root }),
+    event("event_msg", { type: "user_message", message: "Inspect inline script" }),
+    event("event_msg", { type: "agent_message", message: "Running check script" }),
+    event("response_item", {
+      type: "custom_tool_call", call_id: "exec-inline", name: "exec", input: scriptText,
+    }),
+    event("response_item", {
+      type: "custom_tool_call", call_id: "patch-crlf", name: "apply_patch", input: patchCrlf,
+    }),
+  ]);
+  const sessions = collectCodexSessions(root, emptyWatermarks());
+  assert.equal(sessions.length, 1);
+  const tools = sessions[0]!.turns[1]!.toolCalls;
+  assert.equal(tools[0]!.command, scriptText);
+  assert.deepEqual(tools[0]!.filePaths, []);
+  assert.equal(tools[1]!.command, undefined);
+  assert.deepEqual(tools[1]!.filePaths, ["src/real.ts", "src/moved.ts"]);
 });
 
 test("OpenCode selects optional path and model only on databases that contain them", async (t) => {
