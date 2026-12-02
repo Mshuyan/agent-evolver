@@ -6,7 +6,7 @@ import { z } from "zod";
  * an empty string means "resolve through the built-in candidates".
  */
 export const evolverSettingsSchema = z.object({
-  /** Optional explicit agent-evolver CLI path; empty resolves bundled dist/cli.js or PATH. */
+  /** Optional explicit CLI path; empty uses daemon-local core auto-discovery. */
   cliPath: z.string().default(""),
   /** Optional override of ~/.agent-evolver; empty uses the default (or AGENT_EVOLVER_HOME). */
   evolverHome: z.string().default(""),

@@ -49,9 +49,183 @@ export const evolverProjectOverviewSchema = z.object({
   pendingReviewsCount: z.number(),
 });
 
+
+export const evolutionScopeSchema = z.enum(["global", "project", "all"]);
+export const publishModeSchema = z.enum(["auto", "review"]);
+export const runnerAdapterSchema = z.enum(["claude-cli", "antigravity-cli", "opencode-cli", "dsh-cli", "codex-cli", "openai-compatible", "mock"]);
+export const sourceNames = ["claude", "antigravity", "dsh", "opencode", "codex"] as const;
+export const targetNames = [...sourceNames, "shared-agents"] as const;
+export const emptyInput = z.object({}).default({});
+const record = z.record(z.string(), z.unknown());
+const error = z.string().nullable();
+const text = z.string().trim().min(1);
+const schedulerBackendSchema = z.enum(["systemd", "cron", "launchd", "windows-task", "none"]);
+export const scheduleSchema = z.object({
+  timezone: z.string(),
+  syncCron: z.string(),
+  dailyEvolveCron: z.string(),
+  weeklyEvolveCron: z.string(),
+});
+export const schedulerHealthSchema = z.object({
+  ok: z.boolean(),
+  backend: schedulerBackendSchema,
+  details: z.array(z.string()),
+  schedule: scheduleSchema,
+});
+
+const runner = z.looseObject({
+  adapter: runnerAdapterSchema,
+  model: z.string(),
+  timeoutSeconds: z.number().positive(),
+});
+const primaryDefault = { adapter: "claude-cli", model: "default", timeoutSeconds: 600 } as const;
+const scheduleDefaults = { timezone: "Asia/Shanghai", syncCron: "0 */6 * * *", dailyEvolveCron: "0 3 * * *", weeklyEvolveCron: "0 4 * * 0" };
+export const projectEntrySchema = z.looseObject({
+  id: text,
+  name: text,
+  rootPath: text,
+  enabled: z.boolean(),
+  publishMode: publishModeSchema,
+  syncClaudeProjectRules: z.boolean(),
+  syncSkills: z.boolean(),
+});
+
+export const evolverConfigSchema = z.looseObject({
+  pack: z.looseObject({ remoteUrl: z.string().nullable().default(null) }).prefault({}),
+  runner: z.looseObject({
+    primary: runner.default(primaryDefault),
+    fallback: runner.nullable().default(null),
+    reviewer: runner.nullable().default(null),
+  }).prefault({}),
+  schedule: scheduleSchema.partial().transform((value) => ({ ...scheduleDefaults, ...value })).prefault({}),
+  sources: z.looseObject({ enabled: z.array(z.enum(sourceNames)).default([]) }).prefault({}),
+  targets: z.looseObject({
+    enabled: z.array(z.enum(targetNames)).default([]),
+    claudeMode: z.enum(["rules", "claude-md"]).default("rules"),
+    syncHooks: z.boolean().default(true),
+  }).prefault({}),
+  publish: z.looseObject({
+    mode: publishModeSchema.default("auto"),
+    autoGitCommitTag: z.boolean().default(true),
+    autoGitPush: z.boolean().default(false),
+  }).prefault({}),
+  projects: z.looseObject({
+    defaultScope: evolutionScopeSchema.default("global"),
+    crossProjectPromoteMinProjects: z.number().int().min(2).default(2),
+    registered: z.array(projectEntrySchema).default([]),
+  }).prefault({}),
+  redaction: z.looseObject({ denylistPatterns: z.array(z.string()).default([]) }).prefault({}),
+});
+
+export const workspaceSchema = z.object({ workspaceId: text, title: z.string(), cwd: text });
+export const subscribeResultSchema = z.looseObject({
+  skipped: z.boolean(), reason: z.string().optional(), pulled: z.boolean(), version: z.string().nullable(),
+  syncedTargets: z.array(z.string()), scheduler: z.union([z.string(), record]), warnings: z.array(z.string()).optional(),
+});
+export const doctorCheckSchema = z.object({ name: z.string(), status: z.enum(["ok", "warn", "fail", "info"]), detail: z.string() });
+export const runCommands = ["sync", "collect", "eval", "evolve", "rollback", "subscribe", "scheduler", "project"] as const;
+export const runStatuses = ["ok", "warn", "error", "skipped"] as const;
+export const runTriggers = ["scheduler", "paseo", "cli", "hook"] as const;
+export const runLogEntrySchema = z.object({
+  id: z.string(), startedAt: z.string(), finishedAt: z.string(), durationMs: z.number(),
+  command: z.enum(runCommands), action: z.string().optional(), scope: evolutionScopeSchema.optional(),
+  trigger: z.enum(runTriggers), status: z.enum(runStatuses),
+  versionBefore: z.string().nullable().optional(), versionAfter: z.string().nullable().optional(),
+  summary: z.string(), error: z.string().nullable().optional(), details: record.optional(),
+});
+export const projectListEntrySchema = projectEntrySchema.extend({
+  packVersion: z.string().nullable(),
+  principleCount: z.number(),
+  pendingReviewsCount: z.number(),
+  snapshotCount: z.number(),
+});
+export const projectDetailsSchema = z.looseObject({
+  project: projectEntrySchema,
+  manifest: record.nullable(),
+  packVersion: z.string().nullable(),
+  snapshots: z.array(z.string()),
+  pendingReviews: z.array(z.string()),
+  pendingReviewsCount: z.number(),
+  latestScorecard: record.nullable(),
+  charter: z.string().nullable().optional(),
+  reviewSummaries: z.array(z.object({
+    path: z.string(), summary: z.string().nullable(), version: z.string().nullable(),
+    principles: z.array(z.object({ id: z.string(), action: z.string(), title: z.string() })),
+  })).optional(),
+});
+
+export const evolverConfigGetRpc = defineRpc({
+  name: "evolver.config-get", input: emptyInput,
+  output: z.object({ ok: z.boolean(), config: evolverConfigSchema.nullable(), workspaces: z.array(workspaceSchema), error }),
+});
+export const evolverConfigSaveRpc = defineRpc({
+  name: "evolver.config-save", input: z.object({ patch: record, reloadScheduler: z.boolean().optional() }),
+  output: z.object({ ok: z.boolean(), config: evolverConfigSchema.nullable(), error }),
+});
+export const evolverSubscribeRpc = defineRpc({
+  name: "evolver.subscribe", input: z.object({ remoteUrl: text, installScheduler: z.boolean().optional() }),
+  output: z.object({ ok: z.boolean(), result: subscribeResultSchema.nullable(), error }),
+});
+export const evolverEvolveInputSchema = z.object({
+  mode: z.enum(["daily", "weekly"]), scope: evolutionScopeSchema,
+  projectDir: text.optional(), dryRun: z.boolean().optional(), force: z.boolean().optional(),
+});
+export const evolverEvolveRpc = defineRpc({
+  name: "evolver.evolve",
+  input: z.union([
+    evolverEvolveInputSchema.extend({ background: z.boolean().optional() }),
+    z.object({ operation: z.literal("status") }),
+  ]),
+  output: z.object({
+    ok: z.boolean(), action: z.string().optional(), version: z.string().optional(), summary: z.string(),
+    raw: record.nullable(), error, runId: z.string().optional(), pending: z.boolean().optional(),
+  }),
+});
+export const evolverRollbackRpc = defineRpc({
+  name: "evolver.rollback", input: z.object({ toTag: text.optional(), reason: text }),
+  output: z.object({ ok: z.boolean(), rolledBackTo: z.string().optional(), summary: z.string(), error }),
+});
+export const evolverDoctorRpc = defineRpc({
+  name: "evolver.doctor", input: emptyInput,
+  output: z.object({ ok: z.boolean(), reportOk: z.boolean(), checks: z.array(doctorCheckSchema), error }),
+});
+export const evolverSchedulerRpc = defineRpc({
+  name: "evolver.scheduler", input: z.object({
+    action: z.enum(["status", "install", "uninstall"]), schedule: scheduleSchema.partial().optional(),
+    backend: z.enum(["auto", "systemd", "cron", "launchd", "windows-task"]).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(), schedulerOk: z.boolean(), backend: schedulerBackendSchema, details: z.array(z.string()),
+    schedule: scheduleSchema.nullable(), warnings: z.array(z.string()), error,
+  }),
+});
+export const evolverLogsRpc = defineRpc({
+  name: "evolver.logs", input: z.object({
+    limit: z.number().int().optional(), command: z.enum(runCommands).optional(),
+    status: z.enum(runStatuses).optional(), trigger: z.enum(runTriggers).optional(),
+  }).default({}),
+  output: z.object({ ok: z.boolean(), logFile: z.string().nullable(), total: z.number().int(), entries: z.array(runLogEntrySchema), error }),
+});
+export const evolverProjectRpc = defineRpc({
+  name: "evolver.project", input: z.object({
+    action: z.enum(["list", "status", "enable", "disable", "apply", "rollback", "uninstall"]),
+    dir: text.optional(), dirOrId: text.optional(), name: text.optional(), publishMode: publishModeSchema.optional(),
+    syncClaudeProjectRules: z.boolean().optional(), syncSkills: z.boolean().optional(),
+    reviewPath: text.optional(), toVersion: text.optional(), reason: text.optional(),
+    keepConfig: z.boolean().optional(), removePrivate: z.boolean().optional(),
+  }),
+  output: z.object({ ok: z.boolean(), data: z.union([record, z.array(record)]).nullable(), message: z.string(), error }),
+});
+
+export type EvolverConfig = z.infer<typeof evolverConfigSchema>;
+export type Schedule = z.infer<typeof scheduleSchema>;
+export type WorkspaceChoice = z.infer<typeof workspaceSchema>;
+export type ProjectDetails = z.infer<typeof projectDetailsSchema>;
+export type RunLogEntry = z.infer<typeof runLogEntrySchema>;
+
 export const evolverStatusRpc = defineRpc({
   name: "evolver.status",
-  input: z.object({}).default({}),
+  input: z.object({ includeScheduler: z.boolean().optional() }).default({}),
   output: z.object({
     ok: z.boolean(),
     installed: z.boolean(),
@@ -69,6 +243,11 @@ export const evolverStatusRpc = defineRpc({
     defaultScope: z.string(),
     projectsCount: z.number(),
     projects: z.array(evolverProjectOverviewSchema),
+    remoteUrl: z.string().nullable().default(null),
+    scheduler: schedulerHealthSchema.nullable().default(null),
+    schedule: scheduleSchema.nullable().default(null),
+    rollbackTags: z.array(z.string()).default([]),
+    recentRunCount: z.number().int().default(0),
     error: z.string().nullable(),
   }),
 });

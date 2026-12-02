@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -10,6 +9,7 @@ import { expandTilde, resolveProjectRepoPaths } from "../paths.js";
 import { checkSchedulerHealth } from "../sync/scheduler.js";
 import type { EvolverConfig, SyncState } from "../types.js";
 import { readJson } from "../utils/fs.js";
+import { execCliSync } from "../utils/proc.js";
 
 export interface DoctorCheck {
   name: string;
@@ -24,7 +24,7 @@ export interface DoctorReport {
 
 function cmdVersion(cmd: string, args = ["--version"]): string | null {
   try {
-    return execFileSync(cmd, args, {
+    return execCliSync(cmd, args, {
       encoding: "utf8",
       timeout: 3000,
       stdio: ["ignore", "pipe", "pipe"],

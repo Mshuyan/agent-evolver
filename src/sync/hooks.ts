@@ -63,10 +63,11 @@ function isStale() {
 
 try {
   if (isStale() && fs.existsSync(CLI_ENTRY)) {
-    const env = { ...process.env, AGENT_EVOLVER_HOME: EVOLVER_HOME };
+    const env = { ...process.env, AGENT_EVOLVER_HOME: EVOLVER_HOME, AGENT_EVOLVER_TRIGGER: "hook" };
     if (HOME_DIR) env.AGENT_EVOLVER_TEST_HOME = HOME_DIR;
     const child = spawn(process.execPath, [CLI_ENTRY, "sync", "--if-stale", "--quiet"], {
       detached: true,
+      windowsHide: true,
       stdio: "ignore",
       env
     });

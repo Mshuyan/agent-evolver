@@ -1,6 +1,9 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { RuntimeMetadata } from "./types.js";
+import { writeJsonAtomic } from "./utils/fs.js";
 
 export interface EvolverPaths {
   homeDir: string;
@@ -8,6 +11,9 @@ export interface EvolverPaths {
   configFile: string;
   defaultPackRepo: string;
   privateDir: string;
+  runtimeFile: string;
+  logsDir: string;
+  runsLogFile: string;
   projectsPrivateDir: string;
   deploymentsFile: string;
   watermarksFile: string;
@@ -51,6 +57,10 @@ export interface ResolvePathsOptions {
   evolverHome?: string;
 }
 
+export function writeRuntimeMetadata(paths: EvolverPaths, metadata: RuntimeMetadata): void {
+  writeJsonAtomic(paths.runtimeFile, metadata);
+}
+
 export function resolvePaths(opts?: ResolvePathsOptions): EvolverPaths {
   const homeDir = path.resolve(
     opts?.homeDir ?? process.env.AGENT_EVOLVER_TEST_HOME ?? os.homedir()
@@ -61,10 +71,18 @@ export function resolvePaths(opts?: ResolvePathsOptions): EvolverPaths {
       path.join(homeDir, ".agent-evolver")
   );
   const privateDir = path.join(evolverHome, "private");
+  const logsDir = path.join(privateDir, "logs");
   const claudeDir = path.join(homeDir, ".claude");
   const antigravityDir = path.join(homeDir, ".gemini", "config");
   const dshDir = path.join(homeDir, ".dsh");
   const opencodeConfigDir = path.join(homeDir, ".config", "opencode");
+  let opencodeDb = path.join(homeDir, ".local", "share", "opencode", "opencode.db");
+  if (process.platform === "win32" && opts?.homeDir === undefined &&
+      process.env.AGENT_EVOLVER_TEST_HOME === undefined && !fs.existsSync(opencodeDb)) {
+    const localAppData = process.env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local");
+    const fallback = path.join(localAppData, "opencode", "opencode.db");
+    if (fs.existsSync(fallback)) opencodeDb = fallback;
+  }
   const codexDir = path.join(homeDir, ".codex");
   const sharedAgentsDir = path.join(homeDir, ".agents");
   const paseoDir = path.join(homeDir, ".paseo");
@@ -75,6 +93,9 @@ export function resolvePaths(opts?: ResolvePathsOptions): EvolverPaths {
     configFile: path.join(evolverHome, "config.json"),
     defaultPackRepo: path.join(evolverHome, "pack"),
     privateDir,
+    runtimeFile: path.join(privateDir, "runtime.json"),
+    logsDir,
+    runsLogFile: path.join(logsDir, "runs.jsonl"),
     projectsPrivateDir: path.join(privateDir, "projects"),
     deploymentsFile: path.join(privateDir, "deployments.jsonl"),
     watermarksFile: path.join(privateDir, "watermarks.json"),
@@ -102,7 +123,7 @@ export function resolvePaths(opts?: ResolvePathsOptions): EvolverPaths {
     dshSessionsDir: path.join(dshDir, "sessions"),
     opencodeConfigDir,
     opencodeAgentsMd: path.join(opencodeConfigDir, "AGENTS.md"),
-    opencodeDb: path.join(homeDir, ".local", "share", "opencode", "opencode.db"),
+    opencodeDb,
     codexDir,
     codexAgentsMd: path.join(codexDir, "AGENTS.md"),
     codexSkillsDir: path.join(codexDir, "skills"),

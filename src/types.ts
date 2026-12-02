@@ -36,6 +36,36 @@ export interface RunnerSpec {
 
 export type EvolutionScope = "global" | "project" | "all";
 
+export type RunTrigger = "cli" | "scheduler" | "paseo" | "hook";
+export type RunLogStatus = "ok" | "warn" | "error" | "skipped";
+export type RunLogCommand = "sync" | "collect" | "eval" | "evolve" | "rollback" | "subscribe" | "scheduler" | "project";
+
+export interface RuntimeMetadata {
+  schemaVersion: 1;
+  cliEntryPath: string;
+  nodeExecPath: string;
+  platform: NodeJS.Platform;
+  packageVersion: string;
+  updatedAt: string;
+}
+
+export interface RunLogEntry {
+  id: string;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  command: RunLogCommand;
+  action?: string;
+  scope?: EvolutionScope;
+  trigger: RunTrigger;
+  status: RunLogStatus;
+  versionBefore?: string | null;
+  versionAfter?: string | null;
+  summary: string;
+  error?: string | null;
+  details?: Record<string, unknown>;
+}
+
 export type ProjectPublishMode = "auto" | "review";
 
 export interface ProjectBudget {

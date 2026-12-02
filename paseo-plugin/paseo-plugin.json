@@ -1,7 +1,7 @@
 {
   "id": "agent-evolver",
   "name": "Agent 自我进化",
-  "description": "可选 Paseo 增强插件：提供失误记录与方法论检索 Agent 工具、状态监控与一键同步，以及在线主机推送同步。",
+  "description": "在 Paseo 管理方法论订阅、进化、项目、定时任务和运行日志，并向符合条件的会话提供进化工具。",
   "media": [],
   "requirements": {
     "paseo": ">=0.18.2"

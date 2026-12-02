@@ -237,6 +237,9 @@ test("launchd: 3 plists with TZ env, StartInterval/StartCalendarInterval schedul
     assert.match(syncPlist, /<key>StartInterval<\/key>\s*<integer>21600<\/integer>/);
     assert.ok(syncPlist.includes(`<string>${process.execPath}</string>`));
     assert.ok(syncPlist.includes(`<string>${FAKE_CLI}</string>`));
+    for (const file of res.filesWritten) {
+      assert.match(fs.readFileSync(file, "utf8"), /<string>--trigger<\/string>\s*<string>scheduler<\/string>/);
+    }
     assert.ok(syncPlist.includes("<string>sync</string>"));
 
     const dailyPlist = fs.readFileSync(path.join(agentsDir, "com.agent-evolver.evolve-daily.plist"), "utf8");
@@ -303,7 +306,7 @@ test("windows-task: 3 /Create with schedules and quoted /TR, uninstall /Delete, 
       assert.ok(call.join(" ").includes(schedule), `schedule mismatch for ${name}: ${call.join(" ")}`);
       const trIdx = call.indexOf("/TR");
       assert.ok(trIdx !== -1);
-      assert.equal(call[trIdx + 1], `"${process.execPath}" "${FAKE_CLI}" ${args}`);
+      assert.equal(call[trIdx + 1], `"${process.execPath}" "${FAKE_CLI}" ${args} --trigger scheduler`);
     }
 
     // uninstall: /Delete /TN <name> /F for all 3 tasks
@@ -389,7 +392,7 @@ test("systemd: calendar conversion + quoted ExecStart + TZ; enable failure rolls
       }
     }
     const syncService = fs.readFileSync(path.join(unitDir, "agent-evolver-sync.service"), "utf8");
-    assert.ok(syncService.includes(`ExecStart="${process.execPath}" "${FAKE_CLI}" sync --quiet`));
+    assert.ok(syncService.includes(`ExecStart="${process.execPath}" "${FAKE_CLI}" sync --quiet --trigger scheduler`));
     assert.ok(syncService.includes('Environment="TZ=Asia/Shanghai"'));
     const syncTimer = fs.readFileSync(path.join(unitDir, "agent-evolver-sync.timer"), "utf8");
     assert.ok(syncTimer.includes("OnCalendar=*-*-* 00/6:15:00 Asia/Shanghai"));
@@ -481,6 +484,7 @@ test("cron: block preserves user jobs; unreadable crontab never clobbers; orphan
     });
     assert.equal(res.backend, "cron");
     assert.equal(res.cronLines.length, 3);
+    assert.ok(res.cronLines.every((line) => line.endsWith(" --trigger scheduler")));
     assert.equal(writes.length, 1);
     assert.ok(store.includes("CRON_TZ=Asia/Shanghai"));
     assert.ok(store.includes("# AGENT-EVOLVER:BEGIN"));
@@ -768,6 +772,9 @@ test("Claude hooks: mixed matcher blocks filtered surgically on install and remo
       hookScriptPath,
     });
     assert.ok(fs.existsSync(hookScriptPath));
+    const hookScript = fs.readFileSync(hookScriptPath, "utf8");
+    assert.match(hookScript, /AGENT_EVOLVER_TRIGGER: "hook"/);
+    assert.match(hookScript, /windowsHide: true/);
     const afterInstall = readClaudeSettings(sb.paths.claudeSettingsFile);
     const sessionStart = afterInstall.hooks?.SessionStart ?? [];
     const allHooks = sessionStart.flatMap((b) => b.hooks ?? []);
@@ -832,6 +839,9 @@ test("Antigravity hooks: merge preserves unrelated keys; corrupt hooks.json refu
     const scriptPath = path.join(pluginDir, "session-start-sync.mjs");
     assert.ok(fs.existsSync(scriptPath));
     assert.ok(path.isAbsolute(scriptPath));
+    const hookScript = fs.readFileSync(scriptPath, "utf8");
+    assert.match(hookScript, /AGENT_EVOLVER_TRIGGER: "hook"/);
+    assert.match(hookScript, /windowsHide: true/);
     const merged = JSON.parse(fs.readFileSync(path.join(pluginDir, "hooks.json"), "utf8")) as {
       "user-plugin": unknown;
       "agent-evolver-sync": {

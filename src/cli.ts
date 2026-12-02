@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { collectSessionsAndIncidents } from "./collect/collector.js";
 import { runDoctor } from "./commands/doctor.js";
 import {
   applyProjectReview,
   disableProject,
   enableProject,
+  findRegisteredProject,
   getProjectStatus,
   listProjects,
   rollbackProject,
@@ -14,22 +16,27 @@ import {
 } from "./commands/project.js";
 import { recordMistake } from "./commands/record-mistake.js";
 import {
+  applyConfigPatch,
   createDefaultConfig,
   loadConfig,
   parseRunnerSpec,
   saveConfig,
   setConfigByDotPath,
   setConfigValue,
+  VALID_SOURCE_NAMES,
+  VALID_TARGET_NAMES,
 } from "./config.js";
 import { evaluateVersionEfficacy } from "./evolve/eval.js";
 import { runEvolve, runScopedEvolve } from "./evolve/evolver.js";
 import { lintPack } from "./pack/lint.js";
 import { rollbackPack } from "./pack/publish.js";
-import { expandTilde, resolvePaths } from "./paths.js";
-import { installScheduler, uninstallScheduler } from "./sync/scheduler.js";
+import { expandTilde, resolvePaths, resolveProjectRepoPaths } from "./paths.js";
+import { checkSchedulerHealth, installScheduler, uninstallScheduler } from "./sync/scheduler.js";
 import { subscribePack, syncNow } from "./sync/syncer.js";
 import { uninstallTargets } from "./sync/targets.js";
-import type { EvolutionScope } from "./types.js";
+import type { EvolutionScope, RunLogCommand, RunLogEntry, SchedulerBackend } from "./types.js";
+import { readJson } from "./utils/fs.js";
+import { appendRunLog, readRunLogs, recordRuntimeMetadata, resolveRunTrigger } from "./utils/run-log.js";
 import { isValidDateString } from "./utils/time.js";
 
 interface ParsedFlags {
@@ -48,6 +55,7 @@ function parseArgs(argv: string[]): ParsedFlags {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
   const projectBooleans = new Set(["claude-rules", "skills", "keep-config", "remove-private"]);
+  const textOptions = new Set(["backend", "command", "limit", "patch", "status", "trigger"]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -65,7 +73,8 @@ function parseArgs(argv: string[]): ParsedFlags {
         continue;
       }
       if (eq !== -1) {
-        flags[key] = parseFlagValue(body.slice(eq + 1));
+        const value = body.slice(eq + 1);
+        flags[key] = textOptions.has(key) ? value : parseFlagValue(value);
       } else {
         const next = argv[i + 1];
         if (positional[0] === "project" && projectBooleans.has(key)) {
@@ -75,7 +84,7 @@ function parseArgs(argv: string[]): ParsedFlags {
           } else {
             flags[key] = true;
           }
-        } else if (next !== undefined && !next.startsWith("-")) {
+        } else if (next !== undefined && (!next.startsWith("-") || (key === "limit" && /^-\d+$/.test(next)))) {
           flags[key] = next;
           i++;
         } else {
@@ -106,10 +115,13 @@ Commands:
   config [show] [--set k=v]           View or modify configuration
          [--set-runner adapter/model] Configure single primary runner (and optional --set-fallback / --set-reviewer)
          [--sources a,b,c] [--targets a,b,c] Shortcut list updates
+         [--patch <json>] [--reload-scheduler]
   subscribe <pack-path-or-git-url>    Subscribe to a methodology-pack repo and sync now
             [--no-scheduler]          (installs the OS scheduler by default)
   sync [--if-stale] [--no-pull]       Sync CORE.md and skills to enabled targets
-       [--project <dir>] [--quiet] [--force]
+       [--project <dir>] [--quiet] [--force] [--dry-run]
+  scheduler <status|install|uninstall> [--backend auto|systemd|cron|launchd|windows-task]
+  logs [--limit <n>] [--command <cmd>] [--status <status>] [--trigger <trigger>]
   doctor                              Inspect environment, pack lint, sync health, scheduler, and dedup
   uninstall [--keep-config]           Remove managed rules, skills, hooks, and scheduler timers
   collect [--since <ISO-date>]        Collect incremental redacted incidents and stitch Task Arcs
@@ -133,6 +145,7 @@ Commands:
                  [--scope global|project] [--project <dir>]
 
 Project commands accept --project <dir> in place of [dir].
+Logged commands accept --trigger cli|scheduler|paseo|hook. For logs it is a filter.
 
 Boolean flags accept --flag, --flag=true/false, --flag=1/0, and --no-<flag>.
 `);
@@ -169,22 +182,6 @@ function readPackageVersion(): string {
   }
 }
 
-const VALID_SOURCE_NAMES: ReadonlySet<string> = new Set([
-  "claude",
-  "antigravity",
-  "dsh",
-  "opencode",
-  "codex",
-]);
-const VALID_TARGET_NAMES: ReadonlySet<string> = new Set([
-  "claude",
-  "antigravity",
-  "dsh",
-  "opencode",
-  "codex",
-  "shared-agents",
-]);
-
 function validateCsvNames(csv: string, allowed: ReadonlySet<string>, flag: string): void {
   for (const item of csv.split(",").map((s) => s.trim()).filter(Boolean)) {
     if (!allowed.has(item)) {
@@ -203,6 +200,35 @@ function validateDateFlag(flags: Record<string, string | boolean>): string | und
   return date;
 }
 
+type RunOutcome = Pick<RunLogEntry, "summary" | "status" | "error" | "details" | "versionAfter">;
+
+interface LogRunOptions {
+  disabled?: boolean;
+  runtime?: boolean;
+  action?: string;
+  scope?: EvolutionScope;
+  version?: () => string | null;
+}
+
+function versionAt(manifestFile: string): string | null {
+  const manifest = readJson<{ packVersion?: unknown } | null>(manifestFile, null);
+  return typeof manifest?.packVersion === "string" ? manifest.packVersion : null;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function logErrorMessage(error: unknown): string {
+  // execFileSync errors can embed original command arguments, including prompts.
+  const e = error as { cmd?: unknown; spawnargs?: unknown; status?: unknown; code?: unknown } | null;
+  if (e?.cmd || e?.spawnargs) {
+    const reason = e.code ?? e.status;
+    return "Child process failed" + (reason === undefined ? "" : " (" + String(reason) + ")");
+  }
+  return messageOf(error);
+}
+
 async function main(): Promise<void> {
   const { positional, flags } = parseArgs(process.argv.slice(2));
   const cmd = positional[0];
@@ -217,18 +243,68 @@ async function main(): Promise<void> {
     return;
   }
 
+  const trigger = resolveRunTrigger(flags.trigger);
   const paths = resolvePaths();
   let config = loadConfig(paths);
+  const cliEntryPath = fileURLToPath(import.meta.url);
+  const runtime = () => recordRuntimeMetadata(paths, { cliEntryPath, packageVersion: readPackageVersion() });
+  const globalVersion = () => versionAt(path.join(expandTilde(config.pack.localRepo, paths.homeDir), "manifest.json"));
+  const install = (backend?: SchedulerBackend | "auto") =>
+    installScheduler(config, paths, { backend, cliEntryPath });
+  const warn = (messages: string[]) => {
+    for (const message of messages) process.stderr.write("Warning: " + message + "\n");
+  };
+
+  async function logRun<T>(
+    command: RunLogCommand,
+    options: LogRunOptions,
+    execute: (outcome: RunOutcome) => T | Promise<T>,
+  ): Promise<T> {
+    const label = options.action ? command + " " + options.action : command;
+    const outcome: RunOutcome = { status: "ok", summary: label + " completed" };
+    if (options.disabled) return execute(outcome);
+    const startedAt = new Date();
+    const versionBefore = options.version?.();
+    const persist = () => {
+      const finishedAt = new Date();
+      appendRunLog(paths, config, {
+        command, action: options.action, scope: options.scope, trigger,
+        startedAt: startedAt.toISOString(), finishedAt: finishedAt.toISOString(),
+        durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()),
+        versionBefore, ...outcome,
+        versionAfter: outcome.versionAfter === undefined ? options.version?.() : outcome.versionAfter,
+      });
+    };
+    let result: T;
+    try {
+      if (options.runtime) runtime();
+      result = await execute(outcome);
+    } catch (error) {
+      outcome.summary = label + " failed";
+      outcome.status = "error";
+      outcome.error = logErrorMessage(error);
+      try {
+        persist();
+      } catch (logError) {
+        warn(["Failed to record run: " + messageOf(logError)]);
+      }
+      throw error;
+    }
+    persist();
+    return result;
+  }
 
   switch (cmd) {
     case "init": {
+      if (flags["dry-run"]) throw new Error("init does not support --dry-run");
       if (!fs.existsSync(paths.configFile) || flags.force) {
         config = createDefaultConfig(paths);
         saveConfig(paths, config);
       }
       let schedInfo = "skipped (--no-scheduler)";
+      runtime();
       if (flags.scheduler !== false) {
-        const res = installScheduler(config, paths);
+        const res = install();
         schedInfo = `${res.backend} (${res.filesWritten.length || res.cronLines.length || res.tasks?.length || 0} entries)`;
         if (res.warnings.length > 0) {
           process.stderr.write(res.warnings.map((w) => `Warning: ${w}`).join("\n") + "\n");
@@ -255,6 +331,11 @@ async function main(): Promise<void> {
     case "config": {
       const sub = positional[1];
       let mutated = false;
+      const patch = textFlag(flags, "patch");
+      if (patch !== undefined) {
+        config = applyConfigPatch(config, patch);
+        mutated = true;
+      }
       const setRunner = asString(flags["set-runner"]);
       if (setRunner) {
         config.runner.primary = parseRunnerSpec(setRunner, config.runner.primary);
@@ -295,8 +376,16 @@ async function main(): Promise<void> {
         config = setConfigByDotPath(config, setExpr.slice(0, eq), setExpr.slice(eq + 1));
         mutated = true;
       }
-      if (mutated || sub === "save") {
+      if (mutated || sub === "save" || flags["reload-scheduler"]) {
         saveConfig(paths, config);
+      }
+      if (flags["reload-scheduler"]) {
+        try {
+          warn(install().warnings);
+        } catch (error) {
+          warn(["Scheduler reload failed: " + messageOf(error)]);
+        }
+        runtime();
       }
       process.stdout.write(`${JSON.stringify(config, null, 2)}\n`);
       return;
@@ -305,35 +394,101 @@ async function main(): Promise<void> {
     case "subscribe": {
       const src = positional[1];
       if (!src) throw new Error("subscribe requires <pack-path-or-git-url>");
-      const res = subscribePack(src, config, paths);
-      let scheduler: unknown = "skipped (--no-scheduler)";
-      if (flags.scheduler !== false) {
-        const sched = installScheduler(config, paths);
-        scheduler = {
-          backend: sched.backend,
-          filesWritten: sched.filesWritten,
-          cronLines: sched.cronLines,
-          warnings: sched.warnings,
-        };
-        if (sched.warnings.length > 0) {
-          process.stderr.write(sched.warnings.map((w) => `Warning: ${w}`).join("\n") + "\n");
+      const result = await logRun("subscribe", { runtime: true }, (log) => {
+        const res = subscribePack(src, config, paths, { cliEntryPath });
+        let scheduler: unknown = "skipped (--no-scheduler)";
+        let schedulerWarnings = 0;
+        if (flags.scheduler !== false) {
+          const sched = install();
+          scheduler = {
+            backend: sched.backend,
+            filesWritten: sched.filesWritten,
+            cronLines: sched.cronLines,
+            warnings: sched.warnings,
+          };
+          warn(sched.warnings);
+          schedulerWarnings = sched.warnings.length;
         }
-      }
-      process.stdout.write(`${JSON.stringify({ ...res, scheduler }, null, 2)}\n`);
+        log.status = schedulerWarnings || res.warnings?.length ? "warn" : "ok";
+        log.versionAfter = res.version;
+        return { ...res, scheduler };
+      });
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       return;
     }
 
     case "sync": {
-      const res = syncNow(config, paths, {
-        ifStale: Boolean(flags["if-stale"]),
-        noPull: flags.pull === false,
-        projectDir: asString(flags.project),
-        quiet: Boolean(flags.quiet),
-        force: Boolean(flags.force),
+      const dryRun = Boolean(flags["dry-run"]);
+      const res = await logRun("sync", { disabled: dryRun, runtime: true }, (log) => {
+        if (dryRun) {
+          return { skipped: true, reason: "dry-run", pulled: false, version: globalVersion(), syncedTargets: [] };
+        }
+        const synced = syncNow(config, paths, {
+          ifStale: Boolean(flags["if-stale"]),
+          noPull: flags.pull === false,
+          projectDir: asString(flags.project),
+          quiet: Boolean(flags.quiet),
+          force: Boolean(flags.force),
+          cliEntryPath,
+        });
+        log.status = synced.skipped ? "skipped" : synced.warnings?.length ? "warn" : "ok";
+        log.summary = synced.skipped ? "Sync skipped: " + (synced.reason ?? "not needed") :
+          "Synced " + synced.syncedTargets.length + " target(s)";
+        log.versionAfter = synced.version;
+        return synced;
       });
       if (!flags.quiet) {
         process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       }
+      return;
+    }
+
+    case "scheduler": {
+      const sub = positional[1];
+      const backend = oneOfFlag(flags, "backend", ["auto", "systemd", "cron", "launchd", "windows-task"]);
+      const healthFor = (selected: SchedulerBackend | "auto" | undefined = backend) =>
+        checkSchedulerHealth(config, { paths, backend: selected });
+      if (sub === "status") {
+        process.stdout.write(JSON.stringify({ ...healthFor(), schedule: config.schedule }, null, 2) + "\n");
+      } else if (sub === "install") {
+        const result = await logRun("scheduler", { action: sub, runtime: true }, (log) => {
+          const res = install(backend);
+          const ok = res.backend !== "none";
+          const health = healthFor(ok ? res.backend : backend);
+          log.status = !ok ? "error" : res.warnings.length || !health.ok ? "warn" : "ok";
+          log.summary = ok ? "Installed scheduler: " + res.backend : "No scheduler backend installed";
+          log.details = { backend: res.backend, healthy: health.ok };
+          return { ok, ...res, health, schedule: config.schedule };
+        });
+        process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+      } else if (sub === "uninstall") {
+        const result = await logRun("scheduler", { action: sub }, (log) => {
+          const res = uninstallScheduler(paths, { backend });
+          const health = healthFor();
+          if (health.backend !== "none") {
+            log.status = "warn";
+            log.summary = "Scheduler entries still detected";
+          }
+          return { ok: true, ...res, health, schedule: config.schedule };
+        });
+        process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+      } else {
+        throw new Error("Usage: agent-evolver scheduler <status|install|uninstall> [--backend <backend>]");
+      }
+      return;
+    }
+
+    case "logs": {
+      const rawLimit = textFlag(flags, "limit");
+      const limit = rawLimit === undefined ? undefined : Number(rawLimit);
+      if (rawLimit !== undefined && (!/^-?\d+$/.test(rawLimit) || !Number.isSafeInteger(limit))) {
+        throw new Error("Invalid --limit: expected an integer");
+      }
+      const result = readRunLogs(paths, {
+        limit, command: textFlag(flags, "command"), status: textFlag(flags, "status"),
+        trigger: flags.trigger === undefined ? undefined : trigger,
+      });
+      process.stdout.write(JSON.stringify({ ok: true, logFile: paths.runsLogFile, ...result }, null, 2) + "\n");
       return;
     }
 
@@ -357,10 +512,16 @@ async function main(): Promise<void> {
     }
 
     case "collect": {
-      const summary = await collectSessionsAndIncidents(config, paths, {
-        since: asString(flags.since),
-        dryRun: Boolean(flags["dry-run"]),
-        ignoreWatermarks: Boolean(flags["ignore-watermarks"]),
+      const dryRun = Boolean(flags["dry-run"]);
+      const summary = await logRun("collect", { disabled: dryRun }, async (log) => {
+        const collected = await collectSessionsAndIncidents(config, paths, {
+          since: asString(flags.since),
+          dryRun,
+          ignoreWatermarks: Boolean(flags["ignore-watermarks"]),
+        });
+        log.summary = "Collected " + collected.sessionsCollected + " session(s) and " +
+          collected.incidentsCreated + " incident(s)";
+        return collected;
       });
       process.stdout.write(
         `${JSON.stringify(
@@ -369,7 +530,7 @@ async function main(): Promise<void> {
             arcsStitched: summary.arcsStitched,
             incidentsCreated: summary.incidentsCreated,
             bySource: summary.bySource,
-            dryRun: Boolean(flags["dry-run"]),
+            dryRun,
           },
           null,
           2
@@ -381,11 +542,12 @@ async function main(): Promise<void> {
     case "eval": {
       const date = validateDateFlag(flags);
       const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
-      const scorecard = evaluateVersionEfficacy({
-        config,
-        paths,
-        packDir,
-        date,
+      const scorecard = await logRun("eval", {}, (log) => {
+        const evaluated = evaluateVersionEfficacy({ config, paths, packDir, date });
+        log.versionAfter = evaluated.activeVersion;
+        log.status = evaluated.rollbackDecision.shouldRollback ? "warn" : "ok";
+        log.summary = "Evaluated " + evaluated.totalSessionsScanned + " session(s)";
+        return evaluated;
       });
       process.stdout.write(`${JSON.stringify(scorecard, null, 2)}\n`);
       return;
@@ -399,43 +561,39 @@ async function main(): Promise<void> {
         throw new Error("Supply a single project directory as [dir] or --project <dir>");
       }
       const dir = flaggedDir ?? positionalDir;
-      let result: unknown;
-      switch (sub) {
-        case "enable": {
-          const { config: _updatedConfig, ...enabled } = enableProject(config, paths, {
-            dir,
-            name: textFlag(flags, "name"),
-            publishMode: oneOfFlag(flags, "publish-mode", ["review", "auto"]),
-            syncClaudeProjectRules: typeof flags["claude-rules"] === "boolean" ? flags["claude-rules"] : undefined,
-            syncSkills: typeof flags.skills === "boolean" ? flags.skills : undefined,
-          });
-          result = enabled;
-          break;
+      const execute = () => {
+        switch (sub) {
+          case "enable": {
+            const { config: _updatedConfig, ...enabled } = enableProject(config, paths, {
+              dir,
+              name: textFlag(flags, "name"),
+              publishMode: oneOfFlag(flags, "publish-mode", ["review", "auto"]),
+              syncClaudeProjectRules: typeof flags["claude-rules"] === "boolean" ? flags["claude-rules"] : undefined,
+              syncSkills: typeof flags.skills === "boolean" ? flags.skills : undefined,
+            });
+            return enabled;
+          }
+          case "disable":
+            return disableProject(config, paths, dir);
+          case "list":
+            if (dir) throw new Error("Usage: agent-evolver project list (no directory)");
+            return listProjects(config, paths);
+          case "status":
+            return getProjectStatus(config, paths, dir);
+          case "apply":
+            return applyProjectReview(config, paths, { dirOrId: dir, reviewPath: textFlag(flags, "review") });
+          case "rollback":
+            return rollbackProject(config, paths, { dirOrId: dir, toVersion: textFlag(flags, "to"), reason: textFlag(flags, "reason") });
+          case "uninstall":
+            return uninstallProject(config, paths, {
+              dirOrId: dir, keepConfig: flags["keep-config"] === true, removePrivate: flags["remove-private"] === true,
+            });
+          default:
+            throw new Error("Usage: agent-evolver project <enable|disable|list|status|apply|rollback|uninstall> [dir] [options]");
         }
-        case "disable":
-          result = disableProject(config, paths, dir);
-          break;
-        case "list":
-          if (dir) throw new Error("Usage: agent-evolver project list (no directory)");
-          result = listProjects(config, paths);
-          break;
-        case "status":
-          result = getProjectStatus(config, paths, dir);
-          break;
-        case "apply":
-          result = applyProjectReview(config, paths, { dirOrId: dir, reviewPath: textFlag(flags, "review") });
-          break;
-        case "rollback":
-          result = rollbackProject(config, paths, { dirOrId: dir, toVersion: textFlag(flags, "to"), reason: textFlag(flags, "reason") });
-          break;
-        case "uninstall":
-          result = uninstallProject(config, paths, {
-            dirOrId: dir, keepConfig: flags["keep-config"] === true, removePrivate: flags["remove-private"] === true,
-          });
-          break;
-        default:
-          throw new Error("Usage: agent-evolver project <enable|disable|list|status|apply|rollback|uninstall> [dir] [options]");
-      }
+      };
+      const mutating = sub !== undefined && ["enable", "disable", "apply", "rollback", "uninstall"].includes(sub);
+      const result = mutating ? await logRun("project", { action: sub, scope: "project" }, execute) : execute();
       process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       return;
     }
@@ -460,15 +618,38 @@ async function main(): Promise<void> {
         since: asString(flags.since),
         force: Boolean(flags.force),
       } satisfies Parameters<typeof runEvolve>[2];
-      if (effectiveScope === "global" && !projectDir) {
-        const res = await runEvolve(config, paths, options);
-        process.stdout.write(JSON.stringify(res, null, 2) + "\n");
-        if (res.action === "lint_rejected") process.exitCode = 1;
-      } else {
+      const version = () => {
+        if (effectiveScope !== "project") return globalVersion();
+        const enabled = (config.projects?.registered ?? []).filter((entry) => entry.enabled);
+        const project = projectDir ? findRegisteredProject(config, projectDir) : enabled.length === 1 ? enabled[0] : undefined;
+        return project ? versionAt(resolveProjectRepoPaths(project.rootPath).manifestFile) : null;
+      };
+      const result = await logRun("evolve", {
+        disabled: options.dryRun, runtime: true, action: modeRaw, scope: effectiveScope, version,
+      }, async (log) => {
+        if (effectiveScope === "global" && !projectDir) {
+          const res = await runEvolve(config, paths, options);
+          log.summary = "Evolution: " + res.action;
+          if (res.action === "lint_rejected") {
+            log.status = "error";
+            process.exitCode = 1;
+          } else if (res.action === "reviewer_rejected") {
+            log.status = "warn";
+          } else if (res.action === "no_incidents") {
+            log.status = "skipped";
+          }
+          return res;
+        }
         const res = await runScopedEvolve(config, paths, { ...options, scope: effectiveScope, projectDir });
-        process.stdout.write(JSON.stringify(res, null, 2) + "\n");
-        if (!res.ok) process.exitCode = 1;
-      }
+        log.summary = "Evolution processed " + res.projects.length + " project(s)" +
+          (res.global ? " and the global pack (" + res.global.action + ")" : "");
+        if (!res.ok) {
+          log.status = "error";
+          process.exitCode = 1;
+        }
+        return res;
+      });
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       return;
     }
 
@@ -487,15 +668,20 @@ async function main(): Promise<void> {
     case "rollback": {
       const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
       const reason = asString(flags.reason) ?? "Manual rollback requested via CLI";
-      const rb = rollbackPack(packDir, {
-        toTag: asString(flags.to),
-        reason,
-        autoGitCommitTag: config.publish.autoGitCommitTag,
-        autoGitPush: config.publish.autoGitPush,
-        extraDenylist: config.redaction.denylistPatterns,
+      const result = await logRun("rollback", { version: globalVersion }, (log) => {
+        const rb = rollbackPack(packDir, {
+          toTag: asString(flags.to),
+          reason,
+          autoGitCommitTag: config.publish.autoGitCommitTag,
+          autoGitPush: config.publish.autoGitPush,
+          extraDenylist: config.redaction.denylistPatterns,
+        });
+        const synced = syncNow(config, paths, { noPull: true, cliEntryPath });
+        log.status = synced.warnings?.length ? "warn" : "ok";
+        log.versionAfter = rb.newVersion;
+        return { rollback: rb, synced };
       });
-      const synced = syncNow(config, paths, { noPull: true });
-      process.stdout.write(`${JSON.stringify({ rollback: rb, synced }, null, 2)}\n`);
+      process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       return;
     }
 

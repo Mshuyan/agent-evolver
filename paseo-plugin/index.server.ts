@@ -9,17 +9,36 @@ import {
   previewCollectDryRun,
   recordMistake,
   syncMethodology,
+  getEvolverConfig,
+  saveEvolverConfig,
+  subscribeEvolverPack,
+  createEvolutionSession,
+  runEvolverRollback,
+  runEvolverDoctor,
+  manageEvolverScheduler,
+  getEvolverLogs,
+  manageEvolverProject,
 } from "./server/evolver-bridge.ts";
 import {
   evolverEvolveDryRunRpc,
   evolverRecordMistakeRpc,
   evolverStatusRpc,
   evolverSyncRpc,
+  evolverConfigGetRpc,
+  evolverConfigSaveRpc,
+  evolverSubscribeRpc,
+  evolverEvolveRpc,
+  evolverRollbackRpc,
+  evolverDoctorRpc,
+  evolverSchedulerRpc,
+  evolverLogsRpc,
+  evolverProjectRpc,
 } from "./shared/contracts.ts";
 import { DEFAULT_EVOLVER_SETTINGS, evolverSettings, type EvolverSettingsValues } from "./shared/settings.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(evolverSettings);
+  const evolution = createEvolutionSession();
   let disposed = false;
 
   async function readValues(): Promise<EvolverSettingsValues> {
@@ -49,9 +68,9 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
-  server.handle(evolverStatusRpc, async () => {
+  server.handle(evolverStatusRpc, async (input) => {
     const values = await readValues();
-    return getEvolverStatus({ cliPath: values.cliPath, evolverHome: values.evolverHome });
+    return getEvolverStatus({ cliPath: values.cliPath, evolverHome: values.evolverHome, includeScheduler: input.includeScheduler });
   });
 
   server.handle(evolverSyncRpc, async (input, { paseo }) => {
@@ -77,8 +96,19 @@ export default function contribute(server: PluginServerContext) {
     return previewCollectDryRun({ cliPath: values.cliPath, evolverHome: values.evolverHome });
   });
 
+  server.handle(evolverConfigGetRpc, async (_input, { paseo }) => getEvolverConfig(await readValues(), paseo));
+  server.handle(evolverConfigSaveRpc, async (input) => saveEvolverConfig(input, await readValues()));
+  server.handle(evolverSubscribeRpc, async (input) => subscribeEvolverPack(input, await readValues()));
+  server.handle(evolverEvolveRpc, async (input) => evolution.invoke(input, await readValues()));
+  server.handle(evolverRollbackRpc, async (input) => runEvolverRollback(input, await readValues()));
+  server.handle(evolverDoctorRpc, async () => runEvolverDoctor(await readValues()));
+  server.handle(evolverSchedulerRpc, async (input) => manageEvolverScheduler(input, await readValues()));
+  server.handle(evolverLogsRpc, async (input) => getEvolverLogs(input, await readValues()));
+  server.handle(evolverProjectRpc, async (input) => manageEvolverProject(input, await readValues()));
+
   return () => {
     disposed = true;
+    evolution.dispose();
     unhook();
   };
 }

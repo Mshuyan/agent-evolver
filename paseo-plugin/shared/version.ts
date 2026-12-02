@@ -1,0 +1,1 @@
+export const pluginVersion = "0.4.0";

@@ -8,6 +8,7 @@ import { ensureDir, writeFileAtomic } from "../utils/fs.js";
 
 const CRON_BEGIN = "# AGENT-EVOLVER:BEGIN";
 const CRON_END = "# AGENT-EVOLVER:END";
+const SCHEDULER_TRIGGER = ["--trigger", "scheduler"] as const;
 
 /** Every external scheduler command must be bounded so a hung daemon cannot freeze the CLI. */
 const EXEC_TIMEOUT_MS = 10_000;
@@ -85,6 +86,7 @@ function errMessage(err: unknown): string {
 
 function defaultSystemctl(args: string[]): string {
   return execFileSync("systemctl", ["--user", ...args], {
+    windowsHide: true,
     encoding: "utf8",
     timeout: EXEC_TIMEOUT_MS,
     stdio: ["ignore", "pipe", "pipe"],
@@ -100,6 +102,7 @@ function defaultSystemctl(args: string[]): string {
 function defaultCrontabRead(): string {
   try {
     return execFileSync("crontab", ["-l"], {
+      windowsHide: true,
       encoding: "utf8",
       timeout: EXEC_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "pipe"],
@@ -118,6 +121,7 @@ function defaultCrontabRead(): string {
 
 function defaultCrontabWrite(content: string): void {
   execFileSync("crontab", ["-"], {
+    windowsHide: true,
     input: content,
     encoding: "utf8",
     timeout: EXEC_TIMEOUT_MS,
@@ -127,6 +131,7 @@ function defaultCrontabWrite(content: string): void {
 
 function defaultLaunchctl(args: string[]): string {
   return execFileSync("launchctl", args, {
+    windowsHide: true,
     encoding: "utf8",
     timeout: EXEC_TIMEOUT_MS,
     stdio: ["ignore", "pipe", "pipe"],
@@ -135,6 +140,7 @@ function defaultLaunchctl(args: string[]): string {
 
 function defaultSchtasks(args: string[]): string {
   return execFileSync("schtasks", args, {
+    windowsHide: true,
     encoding: "utf8",
     timeout: EXEC_TIMEOUT_MS,
     stdio: ["ignore", "pipe", "pipe"],
@@ -331,7 +337,7 @@ Description=${description}
 [Service]
 Type=oneshot
 ${envLines}
-ExecStart="${process.execPath}" "${cliEntryPath}" ${args}
+ExecStart="${process.execPath}" "${cliEntryPath}" ${args} ${SCHEDULER_TRIGGER.join(" ")}
 `,
       timer: `[Unit]
 Description=Timer for ${description}
@@ -479,10 +485,11 @@ function buildCronLines(
   cliEntryPath: string
 ): string[] {
   const envPrefix = `AGENT_EVOLVER_HOME='${paths.evolverHome}' AGENT_EVOLVER_TEST_HOME='${paths.homeDir}' TZ='${config.schedule.timezone}'`;
+  const trigger = SCHEDULER_TRIGGER.join(" ");
   return [
-    `${config.schedule.syncCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' sync --quiet`,
-    `${config.schedule.dailyEvolveCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' evolve --mode daily`,
-    `${config.schedule.weeklyEvolveCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' evolve --mode weekly`,
+    `${config.schedule.syncCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' sync --quiet ${trigger}`,
+    `${config.schedule.dailyEvolveCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' evolve --mode daily ${trigger}`,
+    `${config.schedule.weeklyEvolveCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' evolve --mode weekly ${trigger}`,
   ];
 }
 
@@ -587,7 +594,7 @@ function buildLaunchdPlist(
   cliEntryPath: string,
   scheduleXml: string
 ): string {
-  const programArgs = [process.execPath, cliEntryPath, ...args]
+  const programArgs = [process.execPath, cliEntryPath, ...args, ...SCHEDULER_TRIGGER]
     .map((a) => `    <string>${xmlEscape(a)}</string>`)
     .join("\n");
   const envEntries = [
@@ -741,7 +748,7 @@ function installWindowsTask(
     for (const spec of specs) {
       const schedule = windowsScheduleArgs(spec.cron, spec.name, spec.fallback);
       if (schedule.warning) localWarnings.push(schedule.warning);
-      const tr = `"${process.execPath}" "${cliEntryPath}" ${spec.args}`;
+      const tr = `"${process.execPath}" "${cliEntryPath}" ${spec.args} ${SCHEDULER_TRIGGER.join(" ")}`;
       schtasks(["/Create", "/TN", spec.name, ...schedule.args, "/TR", tr, "/F"]);
       registered.push(spec.name);
     }
@@ -834,11 +841,13 @@ export function uninstallScheduler(
   opts?: SchedulerOptions
 ): SchedulerUninstallResult {
   const platform = opts?.platform ?? process.platform;
+  const requested = opts?.backend ?? "auto";
+  const includes = (backend: SchedulerBackend) => requested === "auto" || requested === backend;
   const systemctl = opts?.systemctlExec ?? defaultSystemctl;
   const dir = systemdUserDir(paths, opts);
   const removedUnitFiles: string[] = [];
 
-  for (const name of UNIT_NAMES) {
+  for (const name of includes("systemd") ? UNIT_NAMES : []) {
     try {
       systemctl(["disable", "--now", `${name}.timer`]);
     } catch {
@@ -859,23 +868,25 @@ export function uninstallScheduler(
   }
 
   let cronCleaned = false;
-  try {
-    const readCron = opts?.crontabRead ?? defaultCrontabRead;
-    const writeCron = opts?.crontabWrite ?? defaultCrontabWrite;
-    const existing = readCron();
-    if (existing.includes(CRON_BEGIN)) {
-      const cleaned = stripCronBlock(existing);
-      writeCron(cleaned ? `${cleaned}\n` : "");
-      cronCleaned = true;
+  if (includes("cron")) {
+    try {
+      const readCron = opts?.crontabRead ?? defaultCrontabRead;
+      const writeCron = opts?.crontabWrite ?? defaultCrontabWrite;
+      const existing = readCron();
+      if (existing.includes(CRON_BEGIN)) {
+        const cleaned = stripCronBlock(existing);
+        writeCron(cleaned ? `${cleaned}\n` : "");
+        cronCleaned = true;
+      }
+    } catch {
+      // Ignore if crontab unavailable/unreadable — never overwrite blindly.
     }
-  } catch {
-    // Ignore if crontab unavailable/unreadable — never overwrite blindly.
   }
 
   const launchctl = opts?.launchctlExec ?? defaultLaunchctl;
   const agentsDir = launchAgentsDir(paths, opts);
   const removedPlistFiles: string[] = [];
-  for (const label of LAUNCHD_LABELS) {
+  for (const label of includes("launchd") ? LAUNCHD_LABELS : []) {
     const f = path.join(agentsDir, `${label}.plist`);
     if (!fs.existsSync(f)) continue;
     try {
@@ -892,7 +903,7 @@ export function uninstallScheduler(
   }
 
   const removedTasks: string[] = [];
-  if (platform === "win32" || opts?.schtasksExec) {
+  if (includes("windows-task") && (platform === "win32" || opts?.schtasksExec)) {
     const schtasks = opts?.schtasksExec ?? defaultSchtasks;
     for (const name of WINDOWS_TASK_NAMES) {
       try {
@@ -1034,18 +1045,13 @@ export function checkSchedulerHealth(
     return { ok: found === WINDOWS_TASK_NAMES.length, backend: "windows-task", details };
   };
 
-  const inspectors: Array<() => SchedulerHealthReport | null> =
-    platform === "linux"
-      ? [inspectSystemd, inspectCron]
-      : platform === "darwin"
-        ? [inspectLaunchd, inspectCron]
-        : platform === "win32"
-          ? [inspectWindows]
-          : [inspectCron];
-
-  for (const inspect of inspectors) {
+  const inspectors = { systemd: inspectSystemd, cron: inspectCron, launchd: inspectLaunchd, "windows-task": inspectWindows };
+  const requested = opts?.backend ?? "auto";
+  const backends = requested === "auto" ? platformChain(platform) : [requested];
+  for (const backend of backends) {
+    if (backend === "none") continue;
     try {
-      const report = inspect();
+      const report = inspectors[backend]();
       if (report) return report;
     } catch (err) {
       details.push(`scheduler inspection error: ${errMessage(err)}`);

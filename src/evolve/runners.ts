@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import type { EvolverConfig, RunnerSpec } from "../types.js";
+import { execCliSync } from "../utils/proc.js";
 
 export interface RunnerExecutionOptions {
   mockHandler?: (prompt: string) => string;
@@ -12,6 +12,11 @@ export async function invokeRunner(
   opts?: RunnerExecutionOptions
 ): Promise<string> {
   const timeoutMs = Math.max(5, spec.timeoutSeconds || 600) * 1000;
+  const runCli = (cmd: string, args: string[], stdinArgs?: string[]) => execCliSync(cmd, args, {
+    timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
+    windowsPrompt: { text: prompt, stdinArgs },
+  });
 
   if (spec.adapter === "mock") {
     if (opts?.mockHandler) {
@@ -24,15 +29,11 @@ export async function invokeRunner(
   }
 
   if (spec.adapter === "claude-cli") {
-    const args = ["-p", prompt, "--output-format", "text"];
+    const args = ["--output-format", "text"];
     if (spec.model && spec.model !== "default") {
       args.push("--model", spec.model);
     }
-    return execFileSync("claude", args, {
-      encoding: "utf8",
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    return runCli("claude", ["-p", prompt, ...args], ["-p", ...args]);
   }
 
   if (spec.adapter === "antigravity-cli") {
@@ -43,11 +44,7 @@ export async function invokeRunner(
     if (spec.effort) {
       args.push("--effort", spec.effort);
     }
-    return execFileSync("agy", args, {
-      encoding: "utf8",
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    return runCli("agy", args);
   }
 
   if (spec.adapter === "opencode-cli") {
@@ -55,20 +52,11 @@ export async function invokeRunner(
     if (spec.model && spec.model !== "default") {
       args.push("--model", spec.model);
     }
-    args.push(prompt);
-    return execFileSync("opencode", args, {
-      encoding: "utf8",
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    return runCli("opencode", [...args, prompt], args);
   }
 
   if (spec.adapter === "dsh-cli") {
-    return execFileSync("dsh", ["headless", prompt], {
-      encoding: "utf8",
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    return runCli("dsh", ["headless", prompt]);
   }
 
   if (spec.adapter === "codex-cli") {
@@ -76,12 +64,7 @@ export async function invokeRunner(
     if (spec.model && spec.model !== "default") {
       args.push("-m", spec.model);
     }
-    args.push(prompt);
-    return execFileSync("codex", args, {
-      encoding: "utf8",
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    return runCli("codex", [...args, prompt], [...args, "-"]);
   }
 
   if (spec.adapter === "openai-compatible") {

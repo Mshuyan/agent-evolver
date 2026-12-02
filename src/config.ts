@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import type { EvolverPaths } from "./paths.js";
 import type {
@@ -10,23 +9,14 @@ import type {
   SourceName,
   TargetName,
 } from "./types.js";
+import { readJsonStrict, writeJsonAtomic } from "./utils/fs.js";
+import { commandExists } from "./utils/proc.js";
 
 export const DEFAULT_PROJECTS_CONFIG: ProjectsConfig = {
   defaultScope: "global",
   registered: [],
   crossProjectPromoteMinProjects: 2,
 };
-import { readJsonStrict, writeJsonAtomic } from "./utils/fs.js";
-
-function commandExists(cmd: string): boolean {
-  try {
-    execFileSync("which", [cmd], { stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function detectLocalSources(paths: EvolverPaths): SourceName[] {
   const detected: SourceName[] = [];
   if (fs.existsSync(paths.claudeDir)) detected.push("claude");
@@ -73,9 +63,8 @@ export function detectDefaultRunner(): RunnerSpec {
 
 export interface CreateDefaultConfigOptions {
   /**
-   * When false, skip `which`-based runner detection and use the static
-   * claude-cli default. Used by loadConfig for existing config files so
-   * every load does not spawn probe subprocesses.
+   * When false, skip PATH-based runner detection and use the static
+   * claude-cli default before merging an existing config.
    */
   detectRunner?: boolean;
 }
@@ -261,6 +250,115 @@ const VALID_SCOPES: ReadonlySet<EvolutionScope> = new Set([
   "project",
   "all",
 ]);
+
+export const VALID_SOURCE_NAMES: ReadonlySet<string> = new Set<SourceName>([
+  "claude", "antigravity", "dsh", "opencode", "codex",
+]);
+export const VALID_TARGET_NAMES: ReadonlySet<string> = new Set<TargetName>([
+  "claude", "antigravity", "dsh", "opencode", "codex", "shared-agents",
+]);
+
+type PatchObject = Record<string, unknown>;
+type PatchField = (value: unknown, current: unknown, key: string) => unknown;
+type PatchFields = Record<string, PatchField>;
+
+function isPlainObject(value: unknown): value is PatchObject {
+  return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
+}
+
+function field(expected: string, valid: (value: unknown) => boolean): PatchField {
+  return (value, _current, key) => {
+    if (!valid(value)) throw new Error("Invalid " + key + ": expected " + expected);
+    return value;
+  };
+}
+
+function object(fields: PatchFields): PatchField {
+  return (value, current, key) => {
+    if (!isPlainObject(value)) throw new Error("Invalid " + (key || "config patch") + ": expected a JSON object");
+    const merged: PatchObject = isPlainObject(current) ? { ...current } : {};
+    for (const [name, item] of Object.entries(value)) {
+      const fullKey = key ? key + "." + name : name;
+      if (!Object.hasOwn(fields, name)) throw new Error("Unknown or disallowed config patch key: " + fullKey);
+      merged[name] = fields[name]!(item, merged[name], fullKey);
+    }
+    return merged;
+  };
+}
+
+const stringField = field("a string", (v) => typeof v === "string");
+const booleanField = field("a boolean", (v) => typeof v === "boolean");
+const atLeastOne = field("a number >= 1", (v) => typeof v === "number" && Number.isFinite(v) && v >= 1);
+const nonNegativeInt = field("a non-negative integer", (v) => typeof v === "number" && Number.isInteger(v) && v >= 0);
+const oneOf = (values: Iterable<string>) => {
+  const allowed = new Set(values);
+  return field([...allowed].join("|"), (v) => typeof v === "string" && allowed.has(v));
+};
+const listOf = (allowed?: ReadonlySet<string>) => field(
+  allowed ? "an array containing only " + [...allowed].join(", ") : "an array of strings",
+  (v) => Array.isArray(v) && v.every((item) => typeof item === "string" && (!allowed || allowed.has(item))),
+);
+const nullable = (validate: PatchField): PatchField =>
+  (value, current, key) => value === null ? null : validate(value, current, key);
+
+const runnerFields = {
+  adapter: oneOf(VALID_ADAPTERS),
+  model: stringField,
+  timeoutSeconds: field("a positive number", (v) => typeof v === "number" && Number.isFinite(v) && v > 0),
+  effort: oneOf(["low", "medium", "high", "xhigh", "max"]),
+  baseUrl: stringField,
+  apiKeyEnv: stringField,
+  mockResponsePath: stringField,
+};
+const mergeRunner = object(runnerFields);
+const runnerField: PatchField = (value, current, key) => {
+  const merged = mergeRunner(value, current, key) as PatchObject;
+  for (const required of ["adapter", "model", "timeoutSeconds"] as const) {
+    runnerFields[required](merged[required], undefined, key + "." + required);
+  }
+  return merged;
+};
+
+const mergeConfigPatch = object({
+  pack: object({ remoteUrl: nullable(stringField), branch: stringField, syncTtlHours: atLeastOne }),
+  sources: object({
+    enabled: listOf(VALID_SOURCE_NAMES),
+    autoDetect: booleanField,
+    arcStitching: object({ enabled: booleanField, maxGapMinutes: atLeastOne }),
+  }),
+  targets: object({ enabled: listOf(VALID_TARGET_NAMES), claudeMode: oneOf(["rules", "claude-md"]), syncHooks: booleanField }),
+  runner: object({ primary: runnerField, fallback: nullable(runnerField), reviewer: nullable(runnerField) }),
+  schedule: object({ timezone: stringField, syncCron: stringField, dailyEvolveCron: stringField, weeklyEvolveCron: stringField }),
+  publish: object({ mode: oneOf(["auto", "review"]), autoGitCommitTag: booleanField, autoGitPush: booleanField }),
+  rollback: object({
+    immediateMinSessions: nonNegativeInt,
+    windowMinDays: field("a non-negative number", (v) => typeof v === "number" && Number.isFinite(v) && v >= 0),
+    windowMinSessions: nonNegativeInt,
+  }),
+  redaction: object({ denylistPatterns: listOf() }),
+  paseo: object({ enabled: oneOf(["auto", "always", "off"]), hostUrl: stringField, pushOnlineHosts: booleanField }),
+  projects: object({
+    defaultScope: oneOf(VALID_SCOPES),
+    crossProjectPromoteMinProjects: field("an integer >= 2", (v) => typeof v === "number" && Number.isInteger(v) && v >= 2),
+  }),
+});
+
+export function applyConfigPatch(config: EvolverConfig, patchJson: string): EvolverConfig {
+  let patch: unknown;
+  try {
+    patch = JSON.parse(patchJson);
+  } catch {
+    throw new Error("Invalid --patch: expected valid JSON");
+  }
+  if (isPlainObject(patch) && isPlainObject(patch.projects) && Object.hasOwn(patch.projects, "registered")) {
+    throw new Error("Cannot patch projects.registered; use the project commands instead");
+  }
+  const current = structuredClone(config);
+  if (!current.projects && isPlainObject(patch) && Object.hasOwn(patch, "projects")) {
+    current.projects = structuredClone(DEFAULT_PROJECTS_CONFIG);
+  }
+  return mergeConfigPatch(patch, current, "") as EvolverConfig;
+}
 
 /** Config paths whose values are string lists (JSON array or `a,b,c`). */
 const LIST_VALUE_PATHS: ReadonlySet<string> = new Set([

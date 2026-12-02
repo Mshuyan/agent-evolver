@@ -2,7 +2,8 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { DEFAULT_TIMEOUT_MS, resolveCliEntry, resolveDataHome, runCliJson } from "./cli-process.ts";
+import { manageEvolverScheduler } from "./control-plane.ts";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type {
   EvolverDryRunResult,
@@ -16,6 +17,14 @@ import type {
   EvolverStatusResult,
   EvolverSyncResult,
 } from "../shared/contracts.ts";
+import { runLogEntrySchema, scheduleSchema } from "../shared/contracts.ts";
+
+export { resolveCliEntry, resolveEvolverHome, runCliJson, unwrapWindowsCmdShim, type CliResolution } from "./cli-process.ts";
+export { createEvolutionSession } from "./evolution-session.ts";
+export {
+  getEvolverConfig, saveEvolverConfig, subscribeEvolverPack, runEvolverEvolve,
+  runEvolverRollback, runEvolverDoctor, manageEvolverScheduler, getEvolverLogs, manageEvolverProject,
+} from "./control-plane.ts";
 
 /** The Paseo SDK surface a plugin handler receives (verified against @getpaseo/plugin 0.18.2). */
 export type PaseoApi = PluginHandlerContext["paseo"];
@@ -27,10 +36,10 @@ export interface EvolverBridgeOptions {
   evolverHome?: string;
   /** CLI subprocess timeout; defaults to 30_000ms. */
   timeoutMs?: number;
+  allowNonZeroJson?: boolean;
+  signal?: AbortSignal;
 }
 
-const DEFAULT_TIMEOUT_MS = 30_000;
-const JS_ENTRY_RE = /\.(?:c|m)?js$/i;
 const DATE_NAME_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function errorMessage(error: unknown): string {
@@ -75,128 +84,12 @@ function isFile(candidate: string): boolean {
   }
 }
 
-/**
- * Resolve the evolver data home: explicit override, then AGENT_EVOLVER_HOME,
- * then ~/.agent-evolver.
- */
-export function resolveEvolverHome(override?: string): string {
-  return override?.trim() || process.env.AGENT_EVOLVER_HOME || path.join(os.homedir(), ".agent-evolver");
-}
-
-export type CliResolution =
-  | { ok: true; entry: string; kind: "js" | "bin" }
-  | { ok: false; error: string };
-
-/** Module directories to probe for the bundled CLI, including the realpath (symlink-safe). */
-function defaultModuleDirs(): string[] {
-  const dirs: string[] = [];
-  try {
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    dirs.push(here);
-    try {
-      const real = fs.realpathSync(here);
-      if (real !== here) dirs.push(real);
-    } catch {
-      // realpath unavailable: keep the literal directory only.
-    }
-  } catch {
-    // import.meta.url unavailable in exotic runtimes: fall through to PATH.
-  }
-  return dirs;
-}
-
-/**
- * Resolve the agent-evolver CLI entry, probing in order:
- *  1. an explicit override path (used when it exists);
- *  2. the bundled `../dist/cli.js` beside/above the plugin (symlink/realpath safe);
- *  3. an `agent-evolver` executable on PATH.
- * Returns a clear error instead of throwing when nothing is found.
- *
- * `moduleDirs` is an internal seam for tests; production callers omit it.
- */
-export function resolveCliEntry(overrideCliPath?: string, opts?: { moduleDirs?: string[] }): CliResolution {
-  const searched: string[] = [];
-  const override = overrideCliPath?.trim();
-  if (override) {
-    const resolved = expandHome(override);
-    if (isFile(resolved)) {
-      return { ok: true, entry: resolved, kind: JS_ENTRY_RE.test(resolved) ? "js" : "bin" };
-    }
-    searched.push(`显式路径 ${resolved}（不存在）`);
-  }
-
-  const moduleDirs = opts?.moduleDirs ?? defaultModuleDirs();
-  for (const dir of moduleDirs) {
-    // dir is server/ in source layout (plugin root = dir/..), or the plugin
-    // root itself in a flattened bundle layout; probe both depths.
-    for (const candidate of [
-      path.resolve(dir, "..", "dist", "cli.js"),
-      path.resolve(dir, "..", "..", "dist", "cli.js"),
-    ]) {
-      if (isFile(candidate)) return { ok: true, entry: candidate, kind: "js" };
-      searched.push(candidate);
-    }
-  }
-
-  const pathDirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
-  const names =
-    process.platform === "win32"
-      ? ["agent-evolver.cmd", "agent-evolver.bat", "agent-evolver.exe", "agent-evolver"]
-      : ["agent-evolver"];
-  for (const dir of pathDirs) {
-    for (const name of names) {
-      const candidate = path.join(dir, name);
-      if (isFile(candidate)) {
-        return { ok: true, entry: candidate, kind: JS_ENTRY_RE.test(candidate) ? "js" : "bin" };
-      }
-    }
-  }
-  searched.push("PATH 上的 agent-evolver");
-  return {
-    ok: false,
-    error: `未找到 agent-evolver CLI（已探测：${searched.join("；")}）。请先安装并初始化 agent-evolver 独立核心，或在插件设置中指定存在的 CLI 路径。`,
-  };
-}
-
-/**
- * Run the CLI asynchronously through execFile and parse its JSON stdout.
- * `.js`/`.mjs`/`.cjs` entries run through process.execPath. The optional
- * evolverHome override travels as AGENT_EVOLVER_HOME, which the CLI honors.
- */
-export function runCliJson<T = unknown>(args: string[], opts: EvolverBridgeOptions = {}): Promise<T> {
-  const resolution = resolveCliEntry(opts.cliPath);
-  if (!resolution.ok) return Promise.reject(new Error(resolution.error));
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  const homeOverride = opts.evolverHome?.trim();
-  if (homeOverride) env.AGENT_EVOLVER_HOME = homeOverride;
-  const useNode = resolution.kind === "js";
-  const command = useNode ? process.execPath : resolution.entry;
-  const cliArgs = useNode ? [resolution.entry, ...args] : [...args];
-  return new Promise<T>((resolve, reject) => {
-    execFile(
-      command,
-      cliArgs,
-      { timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, env, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
-      (error, stdout, stderr) => {
-        if (error) {
-          const detail = (stderr ?? "").trim() || error.message;
-          reject(new Error(`agent-evolver ${args[0] ?? ""} 执行失败：${detail}`));
-          return;
-        }
-        try {
-          resolve(JSON.parse(stdout) as T);
-        } catch {
-          reject(new Error(`无法解析 agent-evolver ${args[0] ?? ""} 的 JSON 输出：${stdout.slice(0, 200)}`));
-        }
-      },
-    );
-  });
-}
 
 interface LooseConfig {
-  pack?: { localRepo?: unknown };
+  pack?: { localRepo?: unknown; remoteUrl?: unknown };
   targets?: { enabled?: unknown };
   projects?: { defaultScope?: unknown; registered?: unknown };
+  schedule?: unknown;
 }
 
 function readJsonSafe(file: string): { ok: true; value: unknown } | { ok: false; missing: boolean } {
@@ -356,12 +249,29 @@ function readHardenSuggestionsCount(file: string): number {
   return result.ok && Array.isArray(result.value) ? result.value.length : 0;
 }
 
+function countRecentRuns(file: string): number {
+  return (readTextSafe(file) ?? "").split("\n").reduce((count, line) => {
+    try { return count + Number(runLogEntrySchema.safeParse(JSON.parse(line)).success); }
+    catch { return count; }
+  }, 0);
+}
+
+function listRollbackTags(repo: string): Promise<string[]> {
+  // Don't accidentally read tags from a parent Git worktree.
+  if (!fs.existsSync(path.join(repo, ".git"))) return Promise.resolve([]);
+  return new Promise((resolve) => execFile(
+    "git", ["tag", "--list", "--sort=-version:refname"],
+    { cwd: repo, timeout: 3_000, windowsHide: true, maxBuffer: 1024 * 1024 },
+    (error, stdout) => resolve(error ? [] : stdout.split(/\r?\n/).filter((tag) => /^v?\d+\.\d+\.\d+$/.test(tag))),
+  ));
+}
+
 /**
- * Read the local evolver state without running any CLI command. Missing or
+ * Read local evolver state without a CLI command unless health is requested. Missing or
  * corrupt files degrade to null/empty fields instead of throwing.
  */
-export async function getEvolverStatus(opts: EvolverBridgeOptions = {}): Promise<EvolverStatusResult> {
-  const evolverHome = resolveEvolverHome(opts.evolverHome);
+export async function getEvolverStatus(opts: EvolverBridgeOptions & { includeScheduler?: boolean } = {}): Promise<EvolverStatusResult> {
+  const evolverHome = resolveDataHome(opts.evolverHome);
   const empty: EvolverStatusResult = {
     ok: true,
     installed: false,
@@ -379,10 +289,15 @@ export async function getEvolverStatus(opts: EvolverBridgeOptions = {}): Promise
     defaultScope: "global",
     projectsCount: 0,
     projects: [],
+    remoteUrl: null,
+    scheduler: null,
+    schedule: null,
+    rollbackTags: [],
+    recentRunCount: 0,
     error: null,
   };
   try {
-    const cli = resolveCliEntry(opts.cliPath);
+    const cli = resolveCliEntry(opts.cliPath, { evolverHome });
     const { config, corrupt } = readLooseConfig(evolverHome);
     const localRepo = resolveLocalRepo(evolverHome, config);
     const privateDir = path.join(evolverHome, "private");
@@ -421,6 +336,12 @@ export async function getEvolverStatus(opts: EvolverBridgeOptions = {}): Promise
         ? `${configFile} 已损坏无法解析，请修复或重新初始化 agent-evolver`
         : null;
 
+    const [rollbackTags, health] = await Promise.all([
+      listRollbackTags(localRepo),
+      cli.ok && opts.includeScheduler
+        ? manageEvolverScheduler({ action: "status" }, { ...opts, cliPath: cli.entry, timeoutMs: 5_000 })
+        : null,
+    ]);
     return {
       ok: true,
       installed,
@@ -438,6 +359,11 @@ export async function getEvolverStatus(opts: EvolverBridgeOptions = {}): Promise
       defaultScope,
       projectsCount: projects.length,
       projects,
+      remoteUrl: asString(config?.pack?.remoteUrl),
+      scheduler: health?.ok && health.schedule ? { ok: health.schedulerOk, backend: health.backend, details: health.details, schedule: health.schedule } : null,
+      schedule: scheduleSchema.safeParse(config?.schedule).data ?? null,
+      rollbackTags,
+      recentRunCount: countRecentRuns(path.join(privateDir, "logs", "runs.jsonl")),
       error,
     };
   } catch (error) {
@@ -617,7 +543,7 @@ export async function lookupMethodology(
     return { ok: false, query: trimmed, matches: [], error: "检索项目方法论需要提供项目目录" };
   }
   try {
-    const evolverHome = resolveEvolverHome(opts.evolverHome);
+  const evolverHome = resolveDataHome(opts.evolverHome);
     const { config } = readLooseConfig(evolverHome);
     const localRepo = resolveLocalRepo(evolverHome, config);
     const projectMatches = scope !== "global" && projectDir

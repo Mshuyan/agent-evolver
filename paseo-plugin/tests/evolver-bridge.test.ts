@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AgentToolContext, PluginHandlerContext } from "@getpaseo/plugin/server";
+import contribute from "../index.server.ts";
 import { evolverLookupResultSchema, evolverStatusRpc } from "../shared/contracts.ts";
 import {
   createEvolverTools,
@@ -13,6 +14,17 @@ import {
 } from "../server/agent-tools.ts";
 import {
   getEvolverStatus,
+  getEvolverConfig,
+  saveEvolverConfig,
+  subscribeEvolverPack,
+  runEvolverEvolve,
+  runEvolverRollback,
+  runEvolverDoctor,
+  manageEvolverScheduler,
+  getEvolverLogs,
+  manageEvolverProject,
+  unwrapWindowsCmdShim,
+  createEvolutionSession,
   lookupMethodology,
   previewCollectDryRun,
   recordMistake,
@@ -23,6 +35,173 @@ import {
 } from "../server/evolver-bridge.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
+
+test("registers the four compatible RPCs and nine new RPCs on the server entry", () => {
+  const names: string[] = [];
+  let disposed = false;
+  const cleanup = contribute({
+    registerSettings: () => ({}),
+    addHook: () => () => { disposed = true; },
+    handle: (contract: { name: string }) => names.push(contract.name),
+  } as unknown as Parameters<typeof contribute>[0]);
+  assert.deepEqual(names.sort(), [
+    "config-get", "config-save", "doctor", "evolve", "evolve-dry-run", "logs", "project",
+    "record-mistake", "rollback", "scheduler", "status", "subscribe", "sync",
+  ].map((name) => "evolver." + name));
+  cleanup();
+  assert.equal(disposed, true);
+});
+
+test("discovers runtime, hook and Windows PATH in priority order without bundle paths", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "evolver-discovery-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  for (const dir of ["private", "hooks", "bin"]) await mkdir(path.join(home, dir));
+  const entry = path.join(home, "runtime CLI.mjs");
+  const legacy = path.join(home, "legacy CLI.mjs");
+  const shim = path.join(home, "bin", "agent-evolver.cmd");
+  for (const file of [entry, legacy, shim]) await writeFile(file, "");
+  await writeFile(path.join(home, "private", "runtime.json"), JSON.stringify({ schemaVersion: 1, cliEntryPath: entry }));
+  await writeFile(path.join(home, "hooks", "agent-evolver-session-sync.mjs"), 'const CLI_ENTRY = ' + JSON.stringify(legacy) + ';\n');
+  const opts = { evolverHome: home, moduleDirs: [], pathEnv: path.dirname(shim), platform: "win32" as const };
+  assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry, kind: "js" });
+  await rm(entry);
+  assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: legacy, kind: "js" });
+  await rm(legacy);
+  assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: shim, kind: "bin" });
+});
+
+test("unwraps npm shim and runs a non-npm Windows batch wrapper", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "evolver-shim-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const shim = path.join(home, "agent-evolver.cmd");
+  const entry = path.join(home, "node_modules", "fixture", "cli.mjs");
+  await mkdir(path.dirname(entry), { recursive: true });
+  await writeFile(entry, 'console.log(JSON.stringify({ args: process.argv.slice(2), trigger: process.env.AGENT_EVOLVER_TRIGGER }));');
+  await writeFile(shim, '@ECHO off\n"%_prog%" "%dp0%\\node_modules\\fixture\\cli.mjs" %*\n');
+  assert.equal(unwrapWindowsCmdShim(shim)?.entry, entry);
+  if (process.platform !== "win32") return;
+  const arg = JSON.stringify({ value: 'a & b "%PATH%"!' });
+  assert.deepEqual(await runCliJson(["config", "--patch", arg], { cliPath: shim }), {
+    args: ["config", "--patch", arg], trigger: "paseo",
+  });
+  const fallback = path.join(home, "plain & %PATH% wrapper.bat");
+  await writeFile(fallback, '@echo off\r\n"' + process.execPath + '" "' + entry + '" %*\r\n');
+  assert.deepEqual(await runCliJson(["rollback", "--reason", "fixture with spaces"], { cliPath: fallback }), {
+    args: ["rollback", "--reason", "fixture with spaces"], trigger: "paseo",
+  });
+  assert.deepEqual(await runCliJson(["config", "--patch", arg], { cliPath: fallback }), {
+    args: ["config", "--patch", arg], trigger: "paseo",
+  });
+});
+
+test("bridges nine Wave 5A RPCs and accepts structured nonzero JSON", async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "evolver-control-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cliPath = path.join(home, "cli.mjs");
+  const projectId = "fixture-project";
+  const rootPath = path.join(home, "project");
+  const privateDir = path.join(home, "private");
+  const reviewsDir = path.join(privateDir, "projects", projectId, "reviews");
+  const reviewPath = path.join(reviewsDir, "review.json");
+  await mkdir(rootPath);
+  await mkdir(reviewsDir, { recursive: true });
+  await mkdir(path.join(privateDir, "logs"));
+  await writeFile(path.join(rootPath, "AGENTS.md"), "Unmanaged text\n<!-- AGENT-METHODOLOGY-PROJECT:BEGIN -->\nManaged fixture\n<!-- AGENT-METHODOLOGY-PROJECT:END -->\n");
+  await writeFile(reviewPath, JSON.stringify({
+    projectId, newVersion: "1.1.0", summary: "Fixture review",
+    proposal: { principleChanges: [{ id: "PP-TEST-01", action: "add", title: "Fixture principle" }] },
+  }));
+  const projectStatus = {
+    project: { id: projectId, name: "Fixture", rootPath, enabled: true, publishMode: "review", syncClaudeProjectRules: false, syncSkills: true },
+    manifest: null, packVersion: "1.0.0", snapshots: ["v1.0.0"],
+    pendingReviews: [reviewPath], pendingReviewsCount: 1, latestScorecard: null,
+  };
+  const log = { id: "012345abcdef", startedAt: "2026-01-01", finishedAt: "2026-01-01", durationMs: 2, command: "sync", trigger: "paseo", status: "ok", summary: "fixture" };
+  await writeFile(path.join(privateDir, "logs", "runs.jsonl"), JSON.stringify(log) + "\npartial line\n");
+  await writeFile(cliPath, [
+    'const args = process.argv.slice(2); const [cmd, sub] = args;',
+    'const flag = k => args.find(v => v.startsWith(k+"="))?.slice(k.length+1) ?? (args.includes(k) ? args[args.indexOf(k)+1] : undefined);',
+    'const out = obj => console.log(JSON.stringify(obj));',
+    'const schedule = { timezone:"UTC", syncCron:"0 * * * *", dailyEvolveCron:"0 3 * * *", weeklyEvolveCron:"0 4 * * 0" };',
+    'if (process.env.AGENT_EVOLVER_TRIGGER !== "paseo") process.exit(2);',
+    'if (cmd === "config") out({ schedule, patch: flag("--patch") ? JSON.parse(flag("--patch")) : null, reload: args.includes("--reload-scheduler") });',
+    'if (cmd === "subscribe") out({ skipped:false, pulled:true, version:"v1.2.3", syncedTargets:[], scheduler:args.includes("--no-scheduler") ? "skipped" : {} });',
+    'if (cmd === "evolve") { out({ action:"lint_rejected", date:"2026-01-01", args }); process.exitCode = 1; }',
+    'if (cmd === "rollback") out({ rollback:{ restoredFromTag:flag("--to"), newVersion:"1.2.4", newTag:"v1.2.4" }, synced:{ version:"1.2.4" } });',
+    'if (cmd === "doctor") { out({ ok:false, checks:[{name:"fixture", status:"fail", detail:"missing"}] }); process.exitCode = 1; }',
+    'if (cmd === "scheduler") out({ ok:true, backend:"cron", ...(sub === "status" ? {details:["active"]} : {health:{ok:sub === "install", backend:sub === "install" ? "cron" : "none", details:["checked"]}, warnings:[]}), schedule });',
+    'if (cmd === "logs") out({ ok:true, logFile:"runs.jsonl", total:1, entries:[{id:"012345abcdef", startedAt:"2026-01-01", finishedAt:"2026-01-01", durationMs:2, command:flag("--command"), trigger:flag("--trigger"), status:flag("--status"), summary:"redacted"}] });',
+    'if (cmd === "project") out(sub === "list" ? [] : sub === "status" ? ' + JSON.stringify(projectStatus) + ' : { args });',
+  ].join("\n"));
+  const opts = { evolverHome: home, cliPath };
+  const badSdk = { workspaces: { list: async () => { throw new Error("fixture"); } } } as unknown as PaseoApi;
+  const cfg = await getEvolverConfig(opts, badSdk);
+  assert.equal(cfg.ok, true);
+  assert.deepEqual(cfg.workspaces, []);
+  const workspace = { workspaceId: "fixture-workspace", title: "Fixture", cwd: home };
+  const sdk = { workspaces: { list: async () => ({
+    entries: [{ id: workspace.workspaceId, name: workspace.title, workspaceDirectory: home, projectRootPath: path.dirname(home) }],
+  }) } } as unknown as PaseoApi;
+  assert.deepEqual((await getEvolverConfig(opts, sdk)).workspaces, [workspace]);
+  const saved = await saveEvolverConfig({ patch: { publish: { autoGitPush: false } }, reloadScheduler: true }, opts);
+  assert.deepEqual(saved.config?.patch, { publish: { autoGitPush: false } });
+  assert.equal(saved.config?.reload, true);
+  assert.equal((await subscribeEvolverPack({ remoteUrl: "https://example.invalid/pack", installScheduler: false }, opts)).result?.scheduler, "skipped");
+  const evolved = await runEvolverEvolve({ mode:"daily", scope:"global", dryRun:true, force:true }, opts);
+  assert.equal(evolved.ok, false);
+  assert.equal(evolved.action, "lint_rejected");
+  assert.ok(Array.isArray(evolved.raw?.args) && evolved.raw.args.includes("--dry-run"));
+  assert.equal((await runEvolverRollback({ toTag:"v1.2.3", reason:"fixture" }, opts)).rolledBackTo, "v1.2.3");
+  const report = await runEvolverDoctor(opts);
+  assert.equal(report.ok, true);
+  assert.equal(report.reportOk, false);
+  assert.equal(report.checks[0]?.status, "fail");
+  assert.equal((await manageEvolverScheduler({ action:"status" }, opts)).schedulerOk, true);
+  const status = await getEvolverStatus({ ...opts, includeScheduler: true });
+  assert.equal(status.recentRunCount, 1);
+  assert.equal(status.scheduler?.backend, "cron");
+  const sched = await manageEvolverScheduler({ action:"install", schedule:{timezone:"UTC"}, backend:"cron" }, opts);
+  assert.equal(sched.backend, "cron");
+  assert.deepEqual(sched.details, ["checked"]);
+  assert.equal((await manageEvolverScheduler({ action:"uninstall" }, opts)).backend, "none");
+  const logs = await getEvolverLogs({ limit:5, command:"sync", status:"warn", trigger:"scheduler" }, opts);
+  assert.equal(logs.entries[0]?.trigger, "scheduler");
+  assert.deepEqual((await manageEvolverProject({ action:"list" }, opts)).data, []);
+  const details = (await manageEvolverProject({ action: "status", dirOrId: projectId }, opts)).data;
+  assert.ok(details && !Array.isArray(details));
+  assert.equal(details.charter, "Managed fixture");
+  assert.deepEqual(details.reviewSummaries, [{ path: reviewPath, summary: "Fixture review", version: "1.1.0",
+    principles: [{ id: "PP-TEST-01", action: "add", title: "Fixture principle" }] }]);
+  const project = await manageEvolverProject({ action:"enable", dir:home, name:"Fixture", publishMode:"review", syncClaudeProjectRules:false, syncSkills:true }, opts);
+  assert.ok(project.ok);
+  assert.match(JSON.stringify(project.data), /--claude-rules=false/);
+  assert.match(JSON.stringify(project.data), /--skills=true/);
+});
+
+test("hands off a long evolution to a daemon session and polls without starting it twice", async () => {
+  let runs = 0;
+  type Outcome = Awaited<ReturnType<typeof runEvolverEvolve>>;
+  let settle!: (value: Outcome) => void;
+  const completion = new Promise<Outcome>((resolve) => { settle = resolve; });
+  const handle = createEvolutionSession(() => { runs++; return completion; });
+  const start = { mode: "weekly", scope: "all", background: true } as const;
+  assert.equal((await handle.invoke({ operation: "status" }, {})).pending, false);
+  const pending = await handle.invoke(start, {});
+  assert.ok(pending.runId);
+  assert.equal(pending.pending, true);
+  assert.equal((await handle.invoke({ operation: "status" }, {})).runId, pending.runId);
+  assert.equal((await handle.invoke(start, {})).ok, false);
+  assert.equal(runs, 1);
+  settle({ ok: false, action: "lint_rejected", summary: "fixture", raw: { action: "lint_rejected" }, error: "fixture" });
+  await completion;
+  await Promise.resolve();
+  const finished = await handle.invoke({ operation: "status" }, {});
+  assert.equal(finished.runId, pending.runId);
+  assert.equal(finished.pending, false);
+  assert.equal(finished.ok, false);
+  assert.equal(finished.action, "lint_rejected");
+  handle.dispose();
+});
 
 const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -300,7 +479,7 @@ test("resolveEvolverHome: override beats env beats default", async () => {
 
 test("resolveCliEntry: explicit override, bundled dist/cli.js, PATH probe, and clear not-found error", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "evolver-cli-test-"));
-  const previousPath = process.env.PATH;
+  const userBins = { APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA };
   try {
     const mockCli = path.join(root, "mock-cli.mjs");
     await writeFile(mockCli, MOCK_CLI_SOURCE, "utf8");
@@ -313,24 +492,26 @@ test("resolveCliEntry: explicit override, bundled dist/cli.js, PATH probe, and c
       assert.equal(explicit.kind, "js");
     }
 
-    // 2. Bundled path: the real repo ships ../dist/cli.js beside the plugin.
-    const bundled = resolveCliEntry();
+    // 2. Bundled layout, independent of a build in the parent package.
+    const moduleDir = path.join(root, "plugin", "server");
+    const bundleEntry = path.join(root, "dist", "cli.js");
+    await mkdir(moduleDir, { recursive: true });
+    await mkdir(path.dirname(bundleEntry), { recursive: true });
+    await writeFile(bundleEntry, MOCK_CLI_SOURCE, "utf8");
+    const bundled = resolveCliEntry(undefined, { evolverHome: root, moduleDirs: [moduleDir], pathEnv: "" });
     assert.equal(bundled.ok, true);
     if (bundled.ok) {
-      assert.ok(bundled.entry.endsWith(path.join("dist", "cli.js")));
+      assert.equal(bundled.entry, bundleEntry);
       assert.equal(bundled.kind, "js");
     }
 
     // 3. PATH probe when no bundled candidate exists (empty module dirs).
-    const emptyDirs = path.join(root, "empty-module-dirs");
     const binDir = path.join(root, "bin");
-    await mkdir(emptyDirs, { recursive: true });
     await mkdir(binDir, { recursive: true });
     const binEntry = path.join(binDir, "agent-evolver");
     await writeFile(binEntry, "#!/bin/sh\necho '{}'\n", "utf8");
     await chmod(binEntry, 0o755);
-    process.env.PATH = binDir;
-    const fromPath = resolveCliEntry(undefined, { moduleDirs: [emptyDirs] });
+    const fromPath = resolveCliEntry(undefined, { evolverHome: root, moduleDirs: [], pathEnv: binDir });
     assert.equal(fromPath.ok, true);
     if (fromPath.ok) {
       assert.equal(fromPath.entry, binEntry);
@@ -340,17 +521,20 @@ test("resolveCliEntry: explicit override, bundled dist/cli.js, PATH probe, and c
     // 4. Nothing found: clear error, no throw.
     const emptyBin = path.join(root, "empty-bin");
     await mkdir(emptyBin, { recursive: true });
-    process.env.PATH = emptyBin;
-    const missing = resolveCliEntry(undefined, { moduleDirs: [emptyDirs] });
+    process.env.APPDATA = root;
+    process.env.LOCALAPPDATA = root;
+    const missing = resolveCliEntry(undefined, { evolverHome: root, moduleDirs: [], pathEnv: emptyBin, platform: "win32" });
     assert.equal(missing.ok, false);
     if (!missing.ok) assert.match(missing.error, /未找到 agent-evolver CLI/);
 
     // A non-existent explicit override falls through to the bundled candidate.
-    const fallthrough = resolveCliEntry(path.join(root, "does-not-exist.mjs"));
+    const fallthrough = resolveCliEntry(path.join(root, "does-not-exist.mjs"), { evolverHome: root, moduleDirs: [moduleDir], pathEnv: "" });
     assert.equal(fallthrough.ok, true);
   } finally {
-    if (previousPath === undefined) delete process.env.PATH;
-    else process.env.PATH = previousPath;
+    for (const [key, value] of Object.entries(userBins)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
     await rm(root, { recursive: true, force: true });
   }
 });
