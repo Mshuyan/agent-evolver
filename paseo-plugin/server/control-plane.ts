@@ -6,7 +6,7 @@ import {
   evolverDoctorRpc, evolverEvolveInputSchema, evolverEvolveRpc, evolverInspectRpc, evolverLogsRpc, evolverProjectRpc,
   evolverReviewApplyRpc, evolverRollbackRpc, inspectCliResultSchema, reviewApplyCliResultSchema, runnerAdapterSchema,
   evolverSchedulerRpc, evolverSubscribeRpc, projectDetailsSchema, scheduleSchema, schedulerHealthSchema,
-  subscribeResultSchema, workspaceSchema, type EvolverInspectResult, type ProviderCatalog,
+  runLogEntrySchema, subscribeResultSchema, workspaceSchema, type EvolverInspectResult, type ProviderCatalog,
 } from "../shared/contracts.ts";
 import { resolveDataHome, runCliJson } from "./cli-process.ts";
 import type { EvolverBridgeOptions, PaseoApi } from "./evolver-bridge.ts";
@@ -219,6 +219,7 @@ export async function applyEvolverGlobalReview(
     if (input.reviewPath !== undefined && !input.reviewPath.trim()) throw new Error("全局评审路径不能为空");
     const args = ["review", "apply"];
     optionalFlag(args, "--review", input.reviewPath);
+    optionalFlag(args, "--digest", input.expectedDigest);
     const { appliedVersion, reviewArtifactPath } = reviewApplyCliResultSchema.parse(await runCliJson(args, opts));
     return { ok: true, appliedVersion, reviewArtifactPath, summary: "已批准并同步全局版本 " + appliedVersion, error: null };
   } catch (error) {
@@ -329,7 +330,14 @@ export async function getEvolverLogs(input: z.infer<typeof evolverLogsRpc.input>
     optionalFlag(args, "--command", input.command);
     optionalFlag(args, "--status", input.status);
     optionalFlag(args, "--trigger", input.trigger);
-    return evolverLogsRpc.output.parse({ ...await cliRecord(args, opts), error: null });
+    const result = await cliRecord(args, opts);
+    if (!Array.isArray(result.entries)) throw new Error("核心未返回运行日志列表");
+    const entries = result.entries.flatMap((value: unknown) => {
+      const item = runLogEntrySchema.safeParse(value);
+      return item.success ? [item.data] : [];
+    });
+    const skippedMalformed = result.entries.length - entries.length;
+    return evolverLogsRpc.output.parse({ ...result, entries, ...(skippedMalformed ? { skippedMalformed } : {}), error: null });
   } catch (error) {
     return { ok: false, logFile: null, total: 0, entries: [], error: msg(error) };
   }
@@ -350,7 +358,12 @@ function addProjectDetails(data: Record<string, unknown>, opts: EvolverBridgeOpt
   const content = boundedText(path.join(project.rootPath, "AGENTS.md"));
   const charter = content?.match(/<!--\s*AGENT-METHODOLOGY-PROJECT:BEGIN(?:\s+[^>]*)?\s*-->\s*([\s\S]*?)\s*<!--\s*AGENT-METHODOLOGY-PROJECT:END\s*-->/)?.[1] ?? null;
   const reviewsDir = path.join(resolveDataHome(opts.evolverHome), "private", "projects", project.id, "reviews");
-  const reviewSummaries = pendingReviews.map((file) => {
+  const reviewSummaries = pendingReviews.map((review) => {
+    if (typeof review !== "string") return {
+      path: review.reviewArtifactPath, summary: review.summary ?? null, version: review.version,
+      principles: review.principles ?? [], contentSha256: review.contentSha256, baseVersion: review.baseVersion,
+    };
+    const file = review;
     let entry: Record<string, unknown> | null = null;
     if (path.dirname(path.resolve(file)) === reviewsDir) {
       try { entry = record(JSON.parse(boundedText(file) ?? "null")); } catch { /* unavailable */ }
@@ -386,8 +399,12 @@ export async function manageEvolverProject(input: z.infer<typeof evolverProjectR
       optionalFlag(args, "--publish-mode", input.publishMode);
       optionalFlag(args, "--claude-rules", input.syncClaudeProjectRules);
       optionalFlag(args, "--skills", input.syncSkills);
+      if (input.keepDefaultScope) args.push("--keep-default-scope");
     }
-    if (input.action === "apply") optionalFlag(args, "--review", input.reviewPath);
+    if (input.action === "apply") {
+      optionalFlag(args, "--review", input.reviewPath);
+      optionalFlag(args, "--digest", input.expectedDigest);
+    }
     if (input.action === "rollback") {
       optionalFlag(args, "--to", input.toVersion);
       optionalFlag(args, "--reason", input.reason);

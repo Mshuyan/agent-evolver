@@ -15,6 +15,7 @@ import type {
   ProjectPrincipleMeta,
   ProposedPrincipleChange,
   ProposedSkillUpdate,
+  ReviewContentBinding,
   VersionScorecard,
 } from "../types.js";
 import {
@@ -28,8 +29,10 @@ import {
   writeFileAtomic,
   writeJsonAtomic,
 } from "../utils/fs.js";
+import { markCandidatesPromoted } from "../evolve/candidates.js";
+import { fingerprintReviewBundle, reviewArtifactStem, sha256, verifyReviewContent } from "./review-content.js";
 import { compareSemverStrings, parseSemverTuple } from "../utils/git.js";
-import { parseSkillFrontmatter } from "../utils/yaml.js";
+import { parseSkillFrontmatter, stringifyYamlScalar } from "../utils/yaml.js";
 import {
   cardFieldRegex,
   compileDenylistPattern,
@@ -136,6 +139,9 @@ export function ensureProjectPackSeeded(
   project: ProjectEvolutionEntry
 ): ProjectPackManifest {
   const repoPaths = resolveProjectRepoPaths(project.rootPath);
+  if (skillSymlinkEscapes(project.rootPath, repoPaths.manifestFile)) {
+    throw new Error("Project manifest path escapes the project root");
+  }
   if (fs.existsSync(repoPaths.manifestFile)) {
     return readProjectManifest(repoPaths.manifestFile);
   }
@@ -212,11 +218,14 @@ export function renderProjectCharterMarkdown(
  */
 export function lintProjectPack(
   packOrRepoDir: string,
-  opts?: { extraDenylist?: string[] }
+  opts?: { extraDenylist?: string[]; layout?: "auto" | "live" | "staged" }
 ): LintResult {
   const issues: LintIssue[] = [];
   const resolvedRoot = path.resolve(packOrRepoDir);
-  const isStagingLayout = fs.existsSync(path.join(resolvedRoot, "manifest.json"));
+  const layout = opts?.layout ?? "auto";
+  const isStagingLayout = layout === "staged" ||
+    (layout === "auto" && fs.existsSync(path.join(resolvedRoot, "manifest.json")));
+
 
   const manifestPath = isStagingLayout
     ? path.join(resolvedRoot, "manifest.json")
@@ -400,9 +409,35 @@ export function lintProjectPack(
 
   // Manifest alignment & schema checks
   const skillNames = new Set<string>();
-  const skillPathsToScan: string[] = [];
+  const skillPathsToScan = new Set<string>();
+  const maxSkillFileBytes = 512 * 1024;
+  const collectSkillFiles = (file: string, ancestors: ReadonlySet<string> = new Set()) => {
+    const label = path.relative(resolvedRoot, file);
+    if (skillSymlinkEscapes(resolvedRoot, file)) {
+      issues.push({ severity: "error", code: "SKILL_SYMLINK_ESCAPE", file: label, message: "Skill entry points outside pack root" });
+      return;
+    }
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (stat?.isDirectory()) {
+      const real = fs.realpathSync(file);
+      if (ancestors.has(real)) {
+        issues.push({ severity: "error", code: "SKILL_SYMLINK_CYCLE", file: label, message: "Skill directory contains a symlink cycle" });
+        return;
+      }
+      for (const name of fs.readdirSync(file)) collectSkillFiles(path.join(file, name), new Set([...ancestors, real]));
+    } else if (!stat?.isFile()) {
+      issues.push({ severity: "error", code: "INVALID_SKILL_FILE", file: label, message: "Skill entry is not a regular file" });
+    } else if (stat.size > maxSkillFileBytes) {
+      issues.push({ severity: "error", code: "SKILL_FILE_TOO_LARGE", file: label, message: "Skill file exceeds " + maxSkillFileBytes + " bytes" });
+    } else {
+      skillPathsToScan.add(file);
+    }
+  };
   if (manifest) {
     for (const sk of manifest.skills) {
+      if (skillNames.has(sk.name)) {
+        issues.push({ severity: "error", code: "DUPLICATE_SKILL_NAME", file: "manifest.json", message: "Duplicate project skill: " + sk.name });
+      }
       skillNames.add(sk.name);
       if (!KEBAB_CASE_RE.test(sk.name)) {
         issues.push({
@@ -439,7 +474,8 @@ export function lintProjectPack(
           message: `Missing declared project skill file: ${sk.path}`,
         });
       } else {
-        skillPathsToScan.push(resolvedSkillPath);
+        collectSkillFiles(path.dirname(resolvedSkillPath));
+        if (!skillPathsToScan.has(resolvedSkillPath)) continue;
         const parsed = parseSkillFrontmatter(fs.readFileSync(resolvedSkillPath, "utf8"));
         if (!parsed) {
           issues.push({
@@ -629,19 +665,19 @@ export function stageCurrentProjectPack(
     cards
   );
   writeFileAtomic(path.join(stagingDir, "CORE.md"), coreText);
-  writeJsonAtomic(path.join(stagingDir, "manifest.json"), manifest);
-
-  // Copy existing managed project-* skills into staging
-  const stagedSkillsDir = path.join(stagingDir, "skills");
-  if (fs.existsSync(repoPaths.projectSkillsDir)) {
-    for (const ent of fs.readdirSync(repoPaths.projectSkillsDir, { withFileTypes: true })) {
-      if (!ent.isDirectory() || !ent.name.startsWith(PROJECT_MANAGED_SKILL_PREFIX)) continue;
-      copyDirAtomic(
-        path.join(repoPaths.projectSkillsDir, ent.name),
-        path.join(stagedSkillsDir, ent.name)
-      );
+  const repoRoot = path.resolve(project.rootPath);
+  for (const skill of manifest.skills) {
+    const source = path.resolve(repoRoot, skill.path);
+    if (!KEBAB_CASE_RE.test(skill.name) || path.basename(source) !== "SKILL.md" ||
+        escapesDir(repoRoot, source) || skillSymlinkEscapes(repoRoot, source)) {
+      throw new Error("Invalid live project skill path: " + skill.path);
+    }
+    if (fs.existsSync(source)) {
+      copyDirAtomic(path.dirname(source), path.join(stagingDir, "skills", skill.name), { preserveSymlinks: true });
     }
   }
+  manifest.skills = manifest.skills.map((skill) => ({ ...skill, path: "skills/" + skill.name + "/SKILL.md" }));
+  writeJsonAtomic(path.join(stagingDir, "manifest.json"), manifest);
   return manifest;
 }
 
@@ -656,6 +692,10 @@ function toProjectSkillName(rawName: string): string {
   return base.startsWith(PROJECT_MANAGED_SKILL_PREFIX)
     ? base
     : `${PROJECT_MANAGED_SKILL_PREFIX}${base}`;
+}
+
+function initialProjectSkillMarkdown(name: string, description: string): string {
+  return `---\nname: ${stringifyYamlScalar(name)}\ndescription: ${stringifyYamlScalar(description)}\n---\n\n# ${name}\n`;
 }
 
 function sinkProjectDemotedPrinciple(
@@ -678,7 +718,7 @@ function sinkProjectDemotedPrinciple(
     existing = fs.readFileSync(skillFile, "utf8");
   } else {
     const desc = `Project-specific operational procedures for ${manifest.projectName} (${skillName}).`;
-    existing = `---\nname: ${skillName}\ndescription: ${desc}\n---\n\n# ${skillName}\n`;
+    existing = initialProjectSkillMarkdown(skillName, desc);
     if (!manifest.skills.some((s) => s.name === skillName)) {
       manifest.skills.push({
         name: skillName,
@@ -732,7 +772,7 @@ export function applyProjectChangesToStaging(
   );
 
   for (const ch of changes) {
-    if (ch.replacesIds && ch.replacesIds.length > 0) {
+    if (ch.action === "merge" && ch.replacesIds) {
       for (const oldId of ch.replacesIds) {
         cardMap.delete(oldId);
         metaMap.delete(oldId);
@@ -789,7 +829,7 @@ export function applyProjectChangesToStaging(
       const desc =
         su.description?.trim() ||
         `Project-specific playbook ${skillName} for ${manifest.projectName}.`;
-      writeFileAtomic(skillPath, `---\nname: ${skillName}\ndescription: ${desc}\n---\n\n# ${skillName}\n`);
+      writeFileAtomic(skillPath, initialProjectSkillMarkdown(skillName, desc));
     }
     applySkillUpdate(skillPath, su);
     if (!manifest.skills.some((s) => s.name === skillName)) {
@@ -842,7 +882,7 @@ export function saveProjectSnapshot(
   stagedDir: string
 ): string {
   const snapDir = path.join(privatePaths.snapshotsDir, `v${version}`);
-  copyDirAtomic(stagedDir, snapDir);
+  copyDirAtomic(stagedDir, snapDir, { preserveSymlinks: true });
   return snapDir;
 }
 
@@ -868,82 +908,107 @@ export function syncProjectArtifacts(
 ): { version: string; updatedFiles: string[]; snapshotDir: string } {
   const repoPaths = resolveProjectRepoPaths(project.rootPath);
   const stagedManifest = readProjectManifest(path.join(stagedDir, "manifest.json"));
+  if (skillSymlinkEscapes(project.rootPath, repoPaths.manifestFile)) {
+    throw new Error("Project manifest path escapes the project root");
+  }
   const version = versionOverride ?? stagedManifest.packVersion;
   const stagedCorePath = path.join(stagedDir, "CORE.md");
   const coreText = fs.existsSync(stagedCorePath)
     ? fs.readFileSync(stagedCorePath, "utf8")
     : renderProjectCharterMarkdown(project.name, version, []);
 
-  // Write live manifest with .agents/skills/... paths when skills are mirrored,
-  // preserving canonical structure.
+  const live = fs.existsSync(repoPaths.manifestFile) ? readProjectManifest(repoPaths.manifestFile) : createInitialProjectManifest(project);
+  if (!project.syncSkills) assertUnchangedProjectSkills(project, live, stagedDir, stagedManifest);
+  const desired = new Set(stagedManifest.skills.map((skill) => skill.name));
+  const managedSkill = (name: string) => KEBAB_CASE_RE.test(name) && name.startsWith(PROJECT_MANAGED_SKILL_PREFIX);
+  if (project.syncSkills && [...live.skills, ...stagedManifest.skills].some((skill) => !managedSkill(skill.name))) {
+    throw new Error("Refusing to modify a skill outside the managed project namespace");
+  }
+  if (project.syncSkills && stagedManifest.skills.some((skill) =>
+    path.relative(path.join(stagedDir, "skills", skill.name, "SKILL.md"), path.resolve(stagedDir, skill.path)) !== "")) {
+    throw new Error("Staged project skills must use their canonical skills/<name>/SKILL.md paths");
+  }
   const liveManifest: ProjectPackManifest = {
     ...stagedManifest,
     packVersion: version,
     updatedAt: new Date().toISOString(),
-    skills: stagedManifest.skills.map((s) => ({
-      ...s,
-      path: `.agents/skills/${s.name}/SKILL.md`,
-    })),
+    skills: project.syncSkills
+      ? stagedManifest.skills.map((skill) => ({ ...skill, path: ".agents/skills/" + skill.name + "/SKILL.md" }))
+      : live.skills,
   };
-  writeProjectManifest(repoPaths.manifestFile, liveManifest);
-
-  const updatedFiles: string[] = [repoPaths.manifestFile];
 
   const existingAgents = fs.existsSync(repoPaths.agentsMdFile)
-    ? fs.readFileSync(repoPaths.agentsMdFile, "utf8")
-    : "";
-  const updatedAgents = upsertManagedBlock(
-    existingAgents,
-    version,
-    coreText,
-    PROJECT_MANAGED_MARKER
-  );
-  writeFileAtomic(repoPaths.agentsMdFile, updatedAgents);
-  updatedFiles.push(repoPaths.agentsMdFile);
-
-  if (project.syncClaudeProjectRules) {
-    const header = `<!-- Managed by agent-evolver project evolution (${project.id} v${version}). Do not edit manually. -->\n\n`;
-    writeFileAtomic(repoPaths.claudeProjectRulesFile, `${header}${coreText.trim()}\n`);
-    updatedFiles.push(repoPaths.claudeProjectRulesFile);
-  }
-
-  if (project.syncSkills) {
-    const stagedSkillsDir = path.join(stagedDir, "skills");
-    const desiredNames = new Set<string>();
-    if (fs.existsSync(stagedSkillsDir)) {
-      for (const ent of fs.readdirSync(stagedSkillsDir, { withFileTypes: true })) {
-        if (!ent.isDirectory() || !ent.name.startsWith(PROJECT_MANAGED_SKILL_PREFIX)) {
-          continue;
-        }
-        desiredNames.add(ent.name);
-        const dest = path.join(repoPaths.projectSkillsDir, ent.name);
-        copyDirAtomic(path.join(stagedSkillsDir, ent.name), dest);
-        updatedFiles.push(dest);
+    ? fs.readFileSync(repoPaths.agentsMdFile, "utf8") : "";
+  const updatedAgents = upsertManagedBlock(existingAgents, version, coreText, PROJECT_MANAGED_MARKER);
+  // Journal each managed replacement so an ordinary write failure leaves the
+  // same base available for a retry. The live manifest is the commit marker.
+  const journal = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-project-sync-"));
+  const undo: Array<() => void> = [];
+  const updatedFiles: string[] = [];
+  const update = (dest: string, action: () => void, directory = false) => {
+    const relative = path.relative(project.rootPath, dest);
+    if (relative && !escapesDir(project.rootPath, dest) && skillSymlinkEscapes(project.rootPath, dest)) {
+      throw new Error("Project artifact path escapes the project root: " + relative);
+    }
+    const old = fs.lstatSync(dest, { throwIfNoEntry: false });
+    if (old && !(directory ? old.isDirectory() : old.isFile())) {
+      throw new Error("Unexpected project artifact type at " + dest);
+    }
+    const backup = path.join(journal, String(undo.length));
+    if (old) fs.cpSync(dest, backup, { recursive: directory, verbatimSymlinks: true });
+    action();
+    undo.push(() => {
+      if (old && !directory) writeFileAtomic(dest, fs.readFileSync(backup));
+      else {
+        fs.rmSync(dest, { recursive: directory, force: true });
+        if (old) fs.cpSync(backup, dest, { recursive: directory, verbatimSymlinks: true });
+      }
+    });
+    updatedFiles.push(dest);
+  };
+  const snapshotDir = path.join(privatePaths.snapshotsDir, "v" + version);
+  try {
+    update(repoPaths.agentsMdFile, () => writeFileAtomic(repoPaths.agentsMdFile, updatedAgents));
+    if (project.syncClaudeProjectRules) {
+      const header = "<!-- Managed by agent-evolver project evolution (" + project.id + " v" + version + "). Do not edit manually. -->\n\n";
+      update(repoPaths.claudeProjectRulesFile, () => writeFileAtomic(repoPaths.claudeProjectRulesFile, header + coreText.trim() + "\n"));
+    }
+    if (project.syncSkills) {
+      for (const name of desired) {
+        const dest = path.join(repoPaths.projectSkillsDir, name);
+        update(dest, () => copyDirAtomic(path.join(stagedDir, "skills", name), dest), true);
+      }
+      for (const { name } of live.skills) {
+        if (desired.has(name)) continue;
+        const dest = path.join(repoPaths.projectSkillsDir, name);
+        if (fs.existsSync(dest)) update(dest, () => fs.rmSync(dest, { recursive: true }), true);
       }
     }
-    if (fs.existsSync(repoPaths.projectSkillsDir)) {
-      for (const ent of fs.readdirSync(repoPaths.projectSkillsDir, { withFileTypes: true })) {
-        if (
-          ent.isDirectory() &&
-          ent.name.startsWith(PROJECT_MANAGED_SKILL_PREFIX) &&
-          !desiredNames.has(ent.name)
-        ) {
-          fs.rmSync(path.join(repoPaths.projectSkillsDir, ent.name), {
-            recursive: true,
-            force: true,
-          });
-        }
-      }
+    update(snapshotDir, () => {
+      saveProjectSnapshot(privatePaths, version, stagedDir);
+    }, true);
+    updatedFiles.pop(); // The private snapshot is not a live project artifact.
+    writeProjectManifest(repoPaths.manifestFile, liveManifest);
+    updatedFiles.push(repoPaths.manifestFile);
+  } catch (error) {
+    const rollbackErrors: unknown[] = [];
+    for (const restore of undo.reverse()) {
+      try { restore(); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
     }
+    if (rollbackErrors.length) {
+      throw new AggregateError([error, ...rollbackErrors], "Project sync and restoration failed: " + String(error));
+    }
+    throw error;
+  } finally {
+    fs.rmSync(journal, { recursive: true, force: true });
   }
-
-  const snapshotDir = saveProjectSnapshot(privatePaths, version, stagedDir);
-  appendJsonl(privatePaths.deploymentsFile, {
-    host: os.hostname(),
-    version,
-    deployedAt: new Date().toISOString(),
-    targets: ["project"],
-  });
+  try {
+    appendJsonl(privatePaths.deploymentsFile, {
+      host: os.hostname(), version, deployedAt: new Date().toISOString(), targets: ["project"],
+    });
+  } catch (error) {
+    process.stderr.write("Warning: Failed to record project deployment: " + (error as Error).message + "\n");
+  }
 
   return { version, updatedFiles, snapshotDir };
 }
@@ -965,7 +1030,7 @@ export function rollbackProjectFromSnapshot(
   const repoPaths = resolveProjectRepoPaths(project.rootPath);
   const currentManifest = fs.existsSync(repoPaths.manifestFile)
     ? readProjectManifest(repoPaths.manifestFile)
-    : ensureProjectPackSeeded(project);
+    : createInitialProjectManifest(project);
 
   const snapshots = listProjectSnapshots(privatePaths);
   if (snapshots.length === 0) {
@@ -996,7 +1061,7 @@ export function rollbackProjectFromSnapshot(
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-proj-rb-"));
   const stagingDir = path.join(stagingRoot, "pack");
   try {
-    copyDirAtomic(path.join(privatePaths.snapshotsDir, targetTag), stagingDir);
+    copyDirAtomic(path.join(privatePaths.snapshotsDir, targetTag), stagingDir, { preserveSymlinks: true });
     const restoredManifest = readProjectManifest(path.join(stagingDir, "manifest.json"));
     const restoredCorePath = path.join(stagingDir, "CORE.md");
     const cards = fs.existsSync(restoredCorePath)
@@ -1012,7 +1077,7 @@ export function rollbackProjectFromSnapshot(
     restoredManifest.changelogSummary = `Rollback to ${targetTag}: ${opts?.reason ?? "Automated rollback"}`;
     writeJsonAtomic(path.join(stagingDir, "manifest.json"), restoredManifest);
 
-    const lint = lintProjectPack(stagingDir, { extraDenylist: opts?.extraDenylist });
+    const lint = lintProjectPack(stagingDir, { extraDenylist: opts?.extraDenylist, layout: "staged" });
     if (!lint.ok) {
       throw new Error(
         `Project rollback snapshot failed lint: ${lint.issues.map((i) => `[${i.code}] ${i.message}`).join("; ")}`
@@ -1031,6 +1096,50 @@ export function rollbackProjectFromSnapshot(
   }
 }
 
+function skillTree(root: string, skill: ProjectPackManifest["skills"][number]): string | null {
+  const file = path.resolve(root, skill.path);
+  const dir = path.dirname(file);
+  if (escapesDir(root, file) || skillSymlinkEscapes(root, file)) throw new Error("Invalid project skill path: " + skill.path);
+  return fs.existsSync(dir) ? fingerprintReviewBundle(dir) : null;
+}
+
+function assertUnchangedProjectSkills(
+  project: ProjectEvolutionEntry, live: ProjectPackManifest, stagedDir: string, staged: ProjectPackManifest,
+): void {
+  const current = new Map(live.skills.map((skill) => [skill.name, skill]));
+  if (staged.skills.length !== current.size || staged.skills.some((skill) => {
+    const before = current.get(skill.name);
+    return !before || skill.description !== before.description ||
+      skillTree(stagedDir, skill) !== skillTree(project.rootPath, before);
+  })) throw new Error("Publishing these changes would require project Skill syncing");
+}
+
+export function fingerprintProjectPack(project: ProjectEvolutionEntry): { version: string; fingerprint: string } {
+  const paths = resolveProjectRepoPaths(project.rootPath);
+  const fileDigest = (file: string) => fs.existsSync(file) ? sha256(fs.readFileSync(file)) : null;
+  const manifest = fs.existsSync(paths.manifestFile) ? readProjectManifest(paths.manifestFile) : createInitialProjectManifest(project);
+  const charter = fs.existsSync(paths.agentsMdFile) ? extractProjectBlockBody(fs.readFileSync(paths.agentsMdFile, "utf8")) : "";
+  const skills = [...manifest.skills].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+    .map((skill) => [skill.name, skillTree(project.rootPath, skill)]);
+  return {
+    version: manifest.packVersion,
+    fingerprint: sha256(JSON.stringify([fileDigest(paths.manifestFile), charter, fileDigest(paths.claudeProjectRulesFile), skills])),
+  };
+}
+
+export interface ProjectReviewRecord extends ReviewContentBinding {
+  projectId: string;
+  projectName: string;
+  rootPath: string;
+  newVersion: string;
+  date: string;
+  summary: string;
+  reviewBundleDir: string;
+  proposal: EvolutionProposal;
+  scorecard: VersionScorecard | null;
+  createdAt: string;
+}
+
 export function saveProjectReviewArtifact(opts: {
   project: ProjectEvolutionEntry;
   privatePaths: ProjectPrivatePaths;
@@ -1046,13 +1155,19 @@ export function saveProjectReviewArtifact(opts: {
   reviewBundleDir: string;
 } {
   ensureDir(opts.privatePaths.reviewsDir);
-  const slug = `${opts.dateStr}-v${opts.newVersion}`;
+  const contentSha256 = fingerprintReviewBundle(opts.stagedDir);
+  const base = fingerprintProjectPack(opts.project);
+  const slug = reviewArtifactStem(opts.privatePaths.reviewsDir, opts.dateStr + "-v" + opts.newVersion, contentSha256);
   const reviewArtifactPath = path.join(opts.privatePaths.reviewsDir, `${slug}.json`);
   const reviewMarkdownPath = path.join(opts.privatePaths.reviewsDir, `${slug}.md`);
   const reviewBundleDir = path.join(opts.privatePaths.reviewsDir, slug);
 
-  copyDirAtomic(opts.stagedDir, reviewBundleDir);
-  writeJsonAtomic(reviewArtifactPath, {
+  copyDirAtomic(opts.stagedDir, reviewBundleDir, { preserveSymlinks: true });
+  if (fingerprintReviewBundle(reviewBundleDir) !== contentSha256) throw new Error("Review storage did not preserve the staged project content");
+  const record: ProjectReviewRecord = {
+    contentSha256,
+    baseVersion: base.version,
+    baseFingerprint: base.fingerprint,
     projectId: opts.project.id,
     projectName: opts.project.name,
     rootPath: opts.project.rootPath,
@@ -1063,7 +1178,7 @@ export function saveProjectReviewArtifact(opts: {
     proposal: opts.proposal,
     scorecard: opts.scorecard ?? null,
     createdAt: new Date().toISOString(),
-  });
+  };
 
   const mdLines = [
     `# Project Evolution Review: ${opts.project.name} (v${opts.newVersion} / ${opts.dateStr})`,
@@ -1085,6 +1200,7 @@ export function saveProjectReviewArtifact(opts: {
     "",
   ];
   writeFileAtomic(reviewMarkdownPath, mdLines.join("\n"));
+  writeJsonAtomic(reviewArtifactPath, record);
 
   return { reviewArtifactPath, reviewMarkdownPath, reviewBundleDir };
 }
@@ -1093,7 +1209,7 @@ export function applyProjectReviewArtifact(
   project: ProjectEvolutionEntry,
   privatePaths: ProjectPrivatePaths,
   reviewPathOrDir?: string,
-  opts?: { extraDenylist?: string[] }
+  opts?: { extraDenylist?: string[]; expectedDigest?: string }
 ): { version: string; reviewJsonPath: string; updatedFiles: string[] } {
   if (!fs.existsSync(privatePaths.reviewsDir) && !reviewPathOrDir) {
     throw new Error(`No pending review artifacts found for project ${project.name}`);
@@ -1118,29 +1234,44 @@ export function applyProjectReviewArtifact(
     reviewJsonPath = path.join(privatePaths.reviewsDir, jsonFiles[jsonFiles.length - 1]!);
   }
 
-  const record = readJson<{
-    newVersion?: string;
-    reviewBundleDir?: string;
-  } | null>(reviewJsonPath, null);
-  if (!record || !record.reviewBundleDir || !fs.existsSync(record.reviewBundleDir)) {
-    throw new Error(`Invalid or missing project review bundle referenced by ${reviewJsonPath}`);
+  const record = readJson<ProjectReviewRecord | null>(reviewJsonPath, null);
+  const bundle = reviewJsonPath.slice(0, -".json".length);
+  if (!record || record.projectId !== project.id || record.reviewBundleDir !== bundle ||
+      !fs.existsSync(bundle) || !fs.lstatSync(bundle).isDirectory()) {
+    throw new Error("Invalid review artifact or wrong project: " + reviewJsonPath);
   }
-
-  const lint = lintProjectPack(record.reviewBundleDir, {
-    extraDenylist: opts?.extraDenylist,
-  });
+  verifyReviewContent(record, bundle, opts?.expectedDigest);
+  const base = fingerprintProjectPack(project);
+  if (base.version !== record.baseVersion || base.fingerprint !== record.baseFingerprint) {
+    throw new Error("Project review is stale: live project pack differs from the reviewed base");
+  }
+  if (!parseSemverTuple(record.newVersion) || compareSemverStrings(record.newVersion, base.version) <= 0) {
+    throw new Error("Review version is not newer than the live project pack: " + record.newVersion);
+  }
+  const staged = readProjectManifest(path.join(bundle, "manifest.json"));
+  if (staged.projectId !== project.id || staged.packVersion !== record.newVersion) {
+    throw new Error("Review bundle project or version does not match: " + reviewJsonPath);
+  }
+  const lint = lintProjectPack(bundle, { extraDenylist: opts?.extraDenylist, layout: "staged" });
   if (!lint.ok) {
     throw new Error(
       `Review bundle failed lint check: ${lint.issues.map((i) => `[${i.code}] ${i.message}`).join("; ")}`
     );
   }
 
+  const repo = resolveProjectRepoPaths(project.rootPath);
+  const previous = fs.existsSync(repo.manifestFile) ? readProjectManifest(repo.manifestFile).principles : [];
+  const previousStatus = new Map(previous.map(({ id, status }) => [id, status]));
+  const promoted = staged.principles.filter(({ id, status }) =>
+    !previousStatus.has(id) || (status === "active" && previousStatus.get(id) === "probation"))
+    .map(({ targetMistakeClass }) => targetMistakeClass);
   const synced = syncProjectArtifacts(
     project,
     privatePaths,
-    record.reviewBundleDir,
+    bundle,
     record.newVersion
   );
+  markCandidatesPromoted(privatePaths.candidatesFile, promoted);
   return {
     version: synced.version,
     reviewJsonPath,

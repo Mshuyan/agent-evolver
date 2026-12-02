@@ -68,6 +68,13 @@ export interface RunLogEntry {
 
 export type ProjectPublishMode = "auto" | "review";
 
+/** The staged content and the live base the reviewer approved. */
+export interface ReviewContentBinding {
+  contentSha256: string;
+  baseVersion: string;
+  baseFingerprint: string;
+}
+
 export interface ProjectBudget {
   maxChineseChars: number;
   maxPrinciples: number;
@@ -392,6 +399,8 @@ export interface CandidateItem {
   proposedDomain: string;
   summary: string;
   l3RootCause?: string;
+  /** Evidence at or before this rollback time cannot contribute to promotion. */
+  evidenceAfter?: string;
 }
 
 export interface PrincipleVerdict {

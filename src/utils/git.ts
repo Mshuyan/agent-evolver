@@ -7,11 +7,13 @@ import { ensureDir, writeFileAtomic } from "./fs.js";
 export interface GitRunOptions {
   cwd?: string;
   timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
 }
 
 export function runGit(args: string[], opts?: GitRunOptions): string {
   return execFileSync("git", args, {
     cwd: opts?.cwd,
+    env: opts?.env,
     encoding: "utf8",
     timeout: opts?.timeoutMs ?? 15000,
     stdio: ["ignore", "pipe", "pipe"],
@@ -196,34 +198,18 @@ export function gitListSemverTags(repoDir: string): string[] {
     .sort(compareSemverStrings);
 }
 
-/**
- * Restore tracked files cleanly to the exact tree at targetRef without moving HEAD,
- * deleting any files added between targetRef and HEAD.
- */
-export function gitRestoreTreeFromRef(repoDir: string, targetRef: string): void {
-  const addedSinceRef = runGit(
-    ["diff", "--name-only", "--diff-filter=A", targetRef, "HEAD"],
-    { cwd: repoDir }
-  );
-  if (addedSinceRef) {
-    for (const rel of addedSinceRef.split("\n")) {
-      const trimmed = rel.trim();
-      if (!trimmed) continue;
-      const abs = path.join(repoDir, trimmed);
-      fs.rmSync(abs, { force: true });
-    }
-  }
-  runGit(["checkout", targetRef, "--", "."], { cwd: repoDir });
+export function gitCurrentBranch(repoDir: string): string {
+  return runGit(["branch", "--show-current"], { cwd: repoDir });
 }
 
-/**
- * Push the given branch plus tags to the given remote. Checks that the
- * remote exists first; when it does not (e.g. a purely local pack repo),
- * this is a graceful no-op instead of a hard failure.
- */
-export function gitPush(repoDir: string, branch = "main", remote = "origin"): void {
-  if (!gitHasRemote(repoDir, remote)) return;
-  runGit(["push", remote, branch, "--tags"], { cwd: repoDir, timeoutMs: 30000 });
+/** Push only the release branch and, when supplied, its exact tag. */
+export function gitPush(repoDir: string, branch = "main", tag?: string): void {
+  if (!gitHasRemote(repoDir)) return;
+  // A configured push.followTags must not expand the caller's explicit refs.
+  const index = Number(process.env.GIT_CONFIG_COUNT ?? "0");
+  const env = { ...process.env, GIT_CONFIG_COUNT: String(index + 1),
+    ["GIT_CONFIG_KEY_" + index]: "push.followTags", ["GIT_CONFIG_VALUE_" + index]: "false" };
+  runGit(["push", "origin", branch, ...(tag ? ["refs/tags/" + tag] : [])], { cwd: repoDir, timeoutMs: 30000, env });
 }
 
 const GIT_EXPORT_MAX_BUFFER = 64 * 1024 * 1024;
@@ -234,25 +220,44 @@ const GIT_EXPORT_MAX_BUFFER = 64 * 1024 * 1024;
  * byte-exact (binary-safe).
  */
 export function gitExportRefToDir(repoDir: string, ref: string, destDir: string): void {
-  const listing = execFileSync("git", ["ls-tree", "-r", "-z", "--name-only", ref], {
+  const listing = execFileSync("git", ["ls-tree", "-r", "-z", ref], {
     cwd: repoDir,
     encoding: "utf8",
     timeout: 15000,
     maxBuffer: GIT_EXPORT_MAX_BUFFER,
   });
   ensureDir(destDir);
-  for (const rel of listing.split("\0")) {
-    if (!rel) continue;
-    if (path.isAbsolute(rel) || rel.split("/").includes("..")) {
-      throw new Error(`Refusing to export unsafe tracked path: ${rel}`);
+  const windowsLinksDisabled = process.platform === "win32" && gitConfigValue(repoDir, "core.symlinks") === "false";
+  for (const entry of listing.split("\0")) {
+    if (!entry) continue;
+    const match = /^(100644|100755|120000) blob ([a-f0-9]+)\t([\s\S]+)$/.exec(entry);
+    if (!match) throw new Error("Unsupported Git tree entry: " + entry);
+    const mode = match[1]!;
+    const oid = match[2]!;
+    const rel = match[3]!;
+    if (path.isAbsolute(rel) || rel.split("/").some((part) => part === ".." || part.toLowerCase() === ".git") ||
+        (process.platform === "win32" && /[\\:]/.test(rel))) {
+      throw new Error("Refusing to export unsafe tracked path: " + rel);
     }
-    const content = execFileSync("git", ["show", `${ref}:${rel}`], {
+    const content = execFileSync("git", ["cat-file", "blob", oid], {
       cwd: repoDir,
       encoding: "buffer",
       timeout: 15000,
       maxBuffer: GIT_EXPORT_MAX_BUFFER,
     });
-    writeFileAtomic(path.join(destDir, rel), content);
+    const file = path.join(destDir, rel);
+    if (mode === "120000" && !windowsLinksDisabled) {
+      const target = content.toString("utf8");
+      const within = path.relative(destDir, path.resolve(path.dirname(file), target));
+      if (path.isAbsolute(target) || within === ".." || within.startsWith(".." + path.sep) || path.isAbsolute(within)) {
+        throw new Error("Refusing to export a symbolic link outside the pack: " + rel);
+      }
+      ensureDir(path.dirname(file));
+      fs.symlinkSync(target, file);
+    } else {
+      writeFileAtomic(file, content);
+      if (mode === "100755" && process.platform !== "win32") fs.chmodSync(file, 0o755);
+    }
   }
 }
 

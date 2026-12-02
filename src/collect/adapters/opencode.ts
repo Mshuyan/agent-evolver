@@ -102,8 +102,11 @@ export async function collectOpenCodeSessions(
     // time_updated (epoch seconds vs milliseconds) from the newest row so
     // the comparison stays correct; the JS-side guard below remains the
     // authoritative filter regardless.
-    let sessionSql =
-      "SELECT id, directory, path, model, time_created, time_updated FROM session";
+    const sessionColumns = new Set(
+      (db.prepare("PRAGMA table_info(session)").all() as Array<{ name: string }>).map(({ name }) => name)
+    );
+    const optionalColumns = ["path", "model"].map((name) => sessionColumns.has(name) ? name : `NULL AS ${name}`);
+    let sessionSql = `SELECT id, directory, ${optionalColumns.join(", ")}, time_created, time_updated FROM session`;
     const sessionParams: number[] = [];
     if (lastWatermarkMs > 0) {
       const sample = db

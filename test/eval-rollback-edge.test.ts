@@ -890,8 +890,9 @@ test("returnPrinciplesToIncubator: pure incubator return + YAML round-trip + exi
     assert.equal(item.mistakeClass, "unverified-or-stale-completion-claims");
     assert.equal(item.status, "observing");
     assert.equal(item.severity, "normal");
-    assert.equal(item.occurrences, 1);
+    assert.equal(item.occurrences, 0);
     assert.deepEqual(item.sessionIds, []);
+    assert.equal(item.evidenceAfter, dateStr);
     assert.equal(item.firstSeen, dateStr);
     assert.equal(item.lastSeen, dateStr);
     assert.equal(item.proposedDomain, meta.domain);
@@ -905,7 +906,7 @@ test("returnPrinciplesToIncubator: pure incubator return + YAML round-trip + exi
     saveCandidates(paths.candidatesFile, items);
     assert.deepEqual(loadCandidates(paths.candidatesFile), items);
 
-    // Existing item merge: note prefixed, status reset to observing, evidence kept.
+    // Existing item merge: preserve explanatory context but invalidate old evidence.
     const existing: CandidateItem = {
       mistakeClass: "unverified-or-stale-completion-claims",
       severity: "high",
@@ -927,9 +928,10 @@ test("returnPrinciplesToIncubator: pure incubator return + YAML round-trip + exi
     assert.ok(m.summary.includes("Prior evidence from two sessions"));
     assert.ok(m.summary.includes(reason));
     assert.equal(m.lastSeen, dateStr);
-    assert.equal(m.occurrences, 3);
-    assert.deepEqual(m.sessionIds, ["s-old-1", "s-old-2"]);
-    assert.equal(m.severity, "high");
+    assert.equal(m.occurrences, 0);
+    assert.deepEqual(m.sessionIds, []);
+    assert.equal(m.severity, "normal");
+    assert.equal(m.evidenceAfter, dateStr);
     assert.equal(m.l3RootCause, "optimism bias");
     saveCandidates(paths.candidatesFile, merged);
     assert.deepEqual(loadCandidates(paths.candidatesFile), merged);

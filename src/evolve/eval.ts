@@ -19,7 +19,7 @@ import type {
   VersionScorecard,
 } from "../types.js";
 import { readJson, readJsonl, writeJsonAtomic } from "../utils/fs.js";
-import { compareSemverStrings, gitListSemverTags, isGitRepo } from "../utils/git.js";
+import { compareSemverStrings, gitListSemverTags, isGitRepo, parseSemverTuple } from "../utils/git.js";
 import { addDaysToDateString, formatDateInTimezone, isValidDateString } from "../utils/time.js";
 
 const MS_PER_DAY = 24 * 3600 * 1000;
@@ -445,21 +445,27 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
     });
   }
 
-  const targetRollbackVersion = activeVersion && (immediateOffenders.length || windowedOffenders.length)
-    ? opts.listRollbackVersions().filter((version) => compareSemverStrings(version, activeVersion) < 0).at(-1) ?? null
+  const offendingPrincipleIds = [...immediateOffenders, ...windowedOffenders];
+  const cutoffs = offendingPrincipleIds.map((id) => {
+    const principle = principlesById.get(id);
+    return [principle?.lastTouchedIn, principle?.introducedIn]
+      .find((version): version is string => Boolean(version && parseSemverTuple(version)));
+  });
+  const minCutoff = cutoffs.every((version): version is string => version !== undefined)
+    ? cutoffs.sort(compareSemverStrings)[0] : undefined;
+  const targetRollbackVersion = activeVersion && minCutoff
+    ? opts.listRollbackVersions()
+        .filter((version) => parseSemverTuple(version) && compareSemverStrings(version, minCutoff) < 0 &&
+          compareSemverStrings(version, activeVersion) < 0)
+        .sort(compareSemverStrings).at(-1) ?? null
     : null;
 
-  const shouldRollback =
-    (immediateOffenders.length > 0 || windowedOffenders.length > 0) &&
-    targetRollbackVersion !== null;
-
-  const rollbackDecision: RollbackDecision = shouldRollback
+  const rollbackDecision: RollbackDecision = targetRollbackVersion !== null
     ? {
         shouldRollback: true,
         tier: immediateOffenders.length > 0 ? "immediate" : "windowed",
         targetVersion: targetRollbackVersion,
-        offendingPrincipleIds:
-          immediateOffenders.length > 0 ? immediateOffenders : windowedOffenders,
+        offendingPrincipleIds,
         reason:
           immediateOffenders.length > 0
             ? `Immediate auto-rollback triggered by probation principle(s): ${immediateOffenders.join(", ")}`
@@ -469,9 +475,9 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
         shouldRollback: false,
         tier: "none",
         targetVersion: null,
-        offendingPrincipleIds: [],
-        reason: immediateOffenders.length || windowedOffenders.length
-          ? "Regression detected but no older rollback version is available"
+        offendingPrincipleIds,
+        reason: offendingPrincipleIds.length
+          ? "Regression detected but no available rollback version predates the offending revisions"
           : "Within acceptable efficacy and side-effect thresholds",
       };
 

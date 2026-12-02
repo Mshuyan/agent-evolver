@@ -305,7 +305,7 @@ test("v0.5 normal one-session addition is stripped before staging even when it c
   assert.deepEqual(result.proposal?.principleChanges, []);
   assert.equal(result.proposal?.bumpLevel, "none");
   assert.match(result.gatedDowngrades?.[0]?.reason ?? "", /1 independent session/);
-  assert.match(fs.readFileSync(result.retroPath, "utf8"), /Promotion gate kept these additions observing/);
+  assert.match(fs.readFileSync(result.retroPath, "utf8"), /Principle changes blocked by the evidence or scorecard gate/);
   assert.equal(loadCandidates(f.paths.candidatesFile)[0]?.status, "observing");
   assert.equal(readManifest(f.pack).packVersion, "1.0.0");
   assert.equal(fs.readFileSync(path.join(f.pack, "CORE.md"), "utf8"), before);

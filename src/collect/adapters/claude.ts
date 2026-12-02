@@ -86,7 +86,9 @@ function parseClaudeJsonlFile(
   const lines = raw.split("\n");
   const agentIdMap = agentIdToSessionIdFromIndex(paseoIndex);
 
-  let sessionId = path.basename(filePath, ".jsonl");
+  const fileStem = path.basename(filePath, ".jsonl");
+  let sessionId = fileStem;
+  let recordedSessionId: string | undefined;
   let cwd: string | null = null;
   let model: string | null = null;
   let gitBranch: string | null = null;
@@ -109,8 +111,10 @@ function parseClaudeJsonlFile(
       continue;
     }
 
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
     if (typeof obj.sessionId === "string" && obj.sessionId) {
-      sessionId = obj.sessionId;
+      recordedSessionId = obj.sessionId;
+      if (!isSubagent) sessionId = recordedSessionId;
     }
     if (typeof obj.cwd === "string" && obj.cwd && !cwd) {
       cwd = obj.cwd;
@@ -213,11 +217,17 @@ function parseClaudeJsonlFile(
   }
 
   if (turns.length === 0) return null;
-  const baseSessionId = sessionId;
   // Isolate nested subagent transcripts so they can never collide with (or
   // overwrite) the parent session's identity during stitching/dedup.
-  if (isSubagent) sessionId = `subagent:${sessionId}`;
-  const paseoMeta = paseoIndex?.get(baseSessionId) ?? paseoIndex?.get(sessionId);
+  if (isSubagent) {
+    if (recordedSessionId && recordedSessionId !== fileStem) {
+      refIds.add(recordedSessionId);
+      sessionId = `subagent:${recordedSessionId}:${fileStem}`;
+    } else {
+      sessionId = `subagent:${fileStem}`;
+    }
+  }
+  const paseoMeta = paseoIndex?.get(sessionId) ?? (recordedSessionId ? paseoIndex?.get(recordedSessionId) : undefined);
   const allTools = turns.flatMap((t) => t.toolCalls);
   const skillReads = extractSkillReads(turns);
 

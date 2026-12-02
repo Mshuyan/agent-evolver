@@ -22,9 +22,9 @@ const SECRET_REGEXES: RegExp[] = [
   /\bAKIA[0-9A-Z]{16}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/g,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi,
-  /\b(password|passwd|secret|token|api[_-]?key|access[_-]?key)\s*[:=]\s*(['"]?)[^\s'",;]{6,}\2/gi,
 ];
 
+const SECRET_KEY_VALUE_RE = /(?<![\w"'-])(["']?)(password|passwd|secret|token|api[_-]?key|access[_-]?key)\1([ \t]*[:=][ \t]*)("(?:\\[^\r\n]|[^"\\\r\n]){6,}"|'[^'\r\n]{6,}'|[^\s'"<>,;()[\]{}]{6,})/gi;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const IPV4_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|1?\d\d?)\b/g;
 const HIGH_ENTROPY_TOKEN_RE = /\b(?=[A-Za-z0-9_-]{32,}\b)(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-Za-z0-9_-]{32,}\b/g;
@@ -50,7 +50,7 @@ const PATH_BOUNDARY_RE = /[/\\\s"')\],;:]/;
 
 const HOST_MOUNT_RE = /[/\\]+mnt[/\\]+host-[a-z](?=[/\\\s"'<>()[\]{},;:]|$)(?:[/\\]+[^\s"'\x60<>()[\]{},;]*)?|[/\\]+mnt[/\\]+[a-z][/\\]+Users[/\\]+[^\s"'\x60<>()[\]{},;]+/gi;
 const UNKNOWN_WINDOWS_HOME_RE = /[a-z]:[/\\]+Users[/\\]+[^/\\\s"'\x60<>()[\]{},;:]+/gi;
-const UNKNOWN_POSIX_HOME_RE = /[/\\]+(?:home|Users)[/\\]+[^/\\\s"'\x60<>()[\]{},;:]+/gi;
+const UNKNOWN_POSIX_HOME_RE = /(?<![\w./\\>-])\/+(?:home|Users)\/+(?!\.+(?=$|[/\\\s"'\x60<>()[\]{},;:、，。]))[^/\\\s"'\x60<>()[\]{},;:、，。*?]+/gi;
 const PATH_START = "(?<![\\w./\\\\-])";
 const PATH_TERMINATORS = String.raw`\s"\x60'()\[\]{},;:<>`;
 const PATH_END = "(?=$|[" + PATH_TERMINATORS + "])";
@@ -86,6 +86,17 @@ export function containsHostMountPath(input: string): boolean {
   return input.search(HOST_MOUNT_RE) !== -1;
 }
 
+export function containsUnmaskedHomePath(input: string): boolean {
+  return input.search(UNKNOWN_POSIX_HOME_RE) !== -1 || input.search(UNKNOWN_WINDOWS_HOME_RE) !== -1;
+}
+
+export function containsUnmaskedSecretAssignment(input: string): boolean {
+  for (const match of input.matchAll(SECRET_KEY_VALUE_RE)) {
+    if (!/^["']<REDACTED:[^>]+>["']$/.test(match[4]!)) return true;
+  }
+  return false;
+}
+
 export function redactProjectText(input: string, projectRoot: string, opts: RedactOptions): string {
   return redactText(input, { ...opts, preserveProjectRoot: projectRoot, unknownMountLabel: "<HOME>", maskUnknownHomes: true });
 }
@@ -110,12 +121,12 @@ export function redactText(input: string, opts: RedactOptions): string {
     }
     return `<REDACTED:SECRET_${n}>`;
   };
-  for (const re of SECRET_REGEXES) {
-    out = out.replace(re, (full: string, ...args: unknown[]) => {
-      const keyName = typeof args[0] === "string" ? args[0] : undefined;
-      return keyName ? `${keyName}=${secretLabel(full)}` : secretLabel(full);
-    });
-  }
+  out = out.replace(SECRET_KEY_VALUE_RE, (full, quote: string, key: string, separator: string, rawValue: string) => {
+    const value = /^["']/.test(rawValue) ? rawValue.slice(1, -1) : rawValue;
+    if (/^<REDACTED:[^>]+>$/.test(value)) return full;
+    return quote ? `${quote}${key}${quote}${separator}${secretLabel(value)}` : `${key}=${secretLabel(value)}`;
+  });
+  for (const re of SECRET_REGEXES) out = out.replace(re, secretLabel);
   out = out.replace(HIGH_ENTROPY_TOKEN_RE, (full: string) => secretLabel(full));
 
   // 2. Custom denylist patterns: `/regex/flags` syntax or plain literals.
@@ -139,10 +150,11 @@ export function redactText(input: string, opts: RedactOptions): string {
   out = replaceKnownPath(out, opts.homeDir, "<HOME>");
   const mountLabel = opts.unknownMountLabel ?? "<HOST_PATH>";
   out = out.replace(HOST_MOUNT_RE, mountLabel);
-  const windowsHomes = opts.maskUnknownHomes ? UNKNOWN_WINDOWS_HOME_RE :
-    new RegExp(UNKNOWN_WINDOWS_HOME_RE.source + String.raw`[^\s"'\x60<>()[\]{},;]*`, "gi");
-  out = out.replace(windowsHomes, opts.maskUnknownHomes ? "<HOME>" : mountLabel);
-  if (opts.maskUnknownHomes) out = out.replace(UNKNOWN_POSIX_HOME_RE, "<HOME>");
+  for (const home of [UNKNOWN_WINDOWS_HOME_RE, UNKNOWN_POSIX_HOME_RE]) {
+    const pattern = opts.maskUnknownHomes ? home :
+      new RegExp(home.source + String.raw`(?:[/\\][^\s"'\x60<>()[\]{},;:]*)?`, home.flags);
+    out = out.replace(pattern, opts.maskUnknownHomes ? "<HOME>" : mountLabel);
+  }
 
   // 5. Network & personal identifiers
   out = out.replace(EMAIL_RE, "<EMAIL>");

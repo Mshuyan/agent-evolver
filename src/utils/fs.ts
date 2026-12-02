@@ -8,17 +8,6 @@ function escapeMarkerRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function buildMarkerRegexes(markerPrefix = DEFAULT_MANAGED_MARKER): {
-  beginReG: RegExp;
-  endReG: RegExp;
-} {
-  const escaped = escapeMarkerRegex(markerPrefix);
-  return {
-    beginReG: new RegExp(`<!--\\s*${escaped}:BEGIN(?:\\s+[^>]*)?\\s*-->`, "g"),
-    endReG: new RegExp(`<!--\\s*${escaped}:END\\s*-->`, "g"),
-  };
-}
-
 export function ensureDir(dirPath: string): void {
   fs.mkdirSync(dirPath, { recursive: true });
 }
@@ -30,8 +19,16 @@ export function writeFileAtomic(filePath: string, content: string | Buffer): voi
     dir,
     `.tmp-${path.basename(filePath)}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`
   );
-  fs.writeFileSync(tmpPath, content, "utf8");
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    try { fs.rmSync(tmpPath, { force: true }); }
+    catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], "Atomic write and temporary file cleanup failed", { cause: error });
+    }
+    throw error;
+  }
 }
 
 export function readJson<T>(filePath: string, fallback: T): T {
@@ -105,16 +102,19 @@ export function readJsonl<T>(filePath: string): T[] {
 /**
  * Atomically replace destDir with a fresh copy of srcDir without relying on symlinks.
  */
-export function copyDirAtomic(srcDir: string, destDir: string): void {
+export function copyDirAtomic(srcDir: string, destDir: string, opts?: { preserveSymlinks?: boolean }): void {
   const parent = path.dirname(destDir);
   ensureDir(parent);
   const token = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
   const tmpDir = path.join(parent, `.tmp-${path.basename(destDir)}-${token}`);
   const bakDir = path.join(parent, `.bak-${path.basename(destDir)}-${token}`);
 
-  fs.cpSync(srcDir, tmpDir, { recursive: true, dereference: true });
   let hadDest = false;
   try {
+    fs.cpSync(srcDir, tmpDir, {
+      recursive: true,
+      ...(opts?.preserveSymlinks ? { verbatimSymlinks: true } : { dereference: true }),
+    });
     if (fs.existsSync(destDir)) {
       fs.renameSync(destDir, bakDir);
       hadDest = true;
@@ -153,73 +153,55 @@ export function formatManagedBlock(
 interface ManagedRegion {
   start: number;
   end: number;
+  paired: boolean;
 }
 
-/**
- * Locate every managed region for `markerPrefix` in `content`:
- * - complete BEGIN..END blocks (paired in document order), and
- * - orphan BEGIN markers lacking a matching END.
- *
- * Regions are expanded to whole lines only when the markers occupy their
- * lines entirely (modulo leading/trailing whitespace), so user text sharing
- * a line with a marker is never swallowed. Overlapping regions are merged.
- * Orphan END markers are left untouched as ordinary user content.
- */
+interface ContentLine {
+  text: string;
+  eol: string;
+}
+
 function findManagedRegions(
   content: string,
   markerPrefix = DEFAULT_MANAGED_MARKER
-): ManagedRegion[] {
-  const { beginReG, endReG } = buildMarkerRegexes(markerPrefix);
-  const begins: Array<{ start: number; end: number }> = [];
-  const ends: Array<{ start: number; end: number }> = [];
-  for (const m of content.matchAll(beginReG)) {
-    const start = m.index ?? 0;
-    begins.push({ start, end: start + m[0].length });
-  }
-  for (const m of content.matchAll(endReG)) {
-    const start = m.index ?? 0;
-    ends.push({ start, end: start + m[0].length });
-  }
-
+): { lines: ContentLine[]; regions: ManagedRegion[] } {
+  const prefix = escapeMarkerRegex(markerPrefix);
+  const begin = new RegExp(`^[ \\t]*<!--[ \\t]*${prefix}:BEGIN(?:[ \\t]+[^>\\r\\n]*)?[ \\t]*-->[ \\t]*$`);
+  const end = new RegExp(`^[ \\t]*<!--[ \\t]*${prefix}:END[ \\t]*-->[ \\t]*$`);
+  const lines: ContentLine[] = [];
   const regions: ManagedRegion[] = [];
-  const usedEnds = new Set<number>();
-  for (const b of begins) {
-    const eIdx = ends.findIndex((e, i) => !usedEnds.has(i) && e.start >= b.end);
-    if (eIdx !== -1) {
-      usedEnds.add(eIdx);
-      regions.push({ start: b.start, end: ends[eIdx]!.end });
-    } else {
-      regions.push({ start: b.start, end: b.end });
+  let open: number | undefined;
+  for (const match of content.matchAll(/([^\n]*?)(\r?\n|$)/g)) {
+    if (!match[0]) continue;
+    const line = { text: match[1]!, eol: match[2]! };
+    const index = lines.length;
+    lines.push(line);
+    if (begin.test(line.text)) {
+      if (open !== undefined) regions.push({ start: open, end: open + 1, paired: false });
+      open = index;
+    } else if (open !== undefined && end.test(line.text)) {
+      regions.push({ start: open, end: index + 1, paired: true });
+      open = undefined;
     }
   }
+  if (open !== undefined) regions.push({ start: open, end: open + 1, paired: false });
+  return { lines, regions };
+}
 
-  // Expand each side to full-line boundaries when safe.
-  const expanded = regions.map((r) => {
-    let start = r.start;
-    let end = r.end;
-    const lineStart = content.lastIndexOf("\n", r.start - 1) + 1;
-    if (/^[ \t]*$/.test(content.slice(lineStart, r.start))) {
-      start = lineStart;
-    }
-    const nl = content.indexOf("\n", r.end);
-    const lineRest = content.slice(r.end, nl === -1 ? content.length : nl);
-    if (/^[ \t\r]*$/.test(lineRest)) {
-      end = nl === -1 ? content.length : nl + 1;
-    }
-    return { start, end };
-  });
+function joinLines(lines: ContentLine[]): string {
+  return lines.map(({ text, eol }) => text + eol).join("");
+}
 
-  expanded.sort((a, b) => a.start - b.start);
-  const merged: ManagedRegion[] = [];
-  for (const r of expanded) {
-    const last = merged[merged.length - 1];
-    if (last && r.start <= last.end) {
-      last.end = Math.max(last.end, r.end);
-    } else {
-      merged.push({ ...r });
-    }
+function replaceManagedRegions(lines: ContentLine[], regions: ManagedRegion[], replacement = ""): string {
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (const region of regions) {
+    chunks.push(joinLines(lines.slice(cursor, region.start)));
+    if (cursor === 0) chunks.push(replacement);
+    cursor = region.end;
   }
-  return merged;
+  chunks.push(joinLines(lines.slice(cursor)));
+  return chunks.join("");
 }
 
 /**
@@ -230,23 +212,9 @@ export function extractManagedBlockBody(
   existingContent: string,
   markerPrefix = DEFAULT_MANAGED_MARKER
 ): string | null {
-  const { beginReG, endReG } = buildMarkerRegexes(markerPrefix);
-  const beginMatch = beginReG.exec(existingContent);
-  if (!beginMatch) return null;
-  const bodyStart = beginMatch.index + beginMatch[0].length;
-  endReG.lastIndex = bodyStart;
-  const endMatch = endReG.exec(existingContent);
-  if (!endMatch) return null;
-  return existingContent.slice(bodyStart, endMatch.index).trim();
-}
-
-function spliceOutRegions(content: string, regions: ManagedRegion[]): string {
-  let out = content;
-  for (let i = regions.length - 1; i >= 0; i--) {
-    const r = regions[i]!;
-    out = out.slice(0, r.start) + out.slice(r.end);
-  }
-  return out;
+  const { lines, regions } = findManagedRegions(existingContent, markerPrefix);
+  const region = regions.find((candidate) => candidate.paired);
+  return region ? joinLines(lines.slice(region.start + 1, region.end - 1)).trim() : null;
 }
 
 /**
@@ -269,23 +237,18 @@ export function upsertManagedBlock(
 ): string {
   const eol = existingContent.includes("\r\n") ? "\r\n" : "\n";
   const block = formatManagedBlock(version, body, eol, markerPrefix);
-  const regions = findManagedRegions(existingContent, markerPrefix);
+  const { lines, regions } = findManagedRegions(existingContent, markerPrefix);
 
   if (regions.length === 0) {
-    if (existingContent.trim().length === 0) {
+    if (existingContent.length === 0) {
       return `${block}${eol}`;
     }
     let prefix = existingContent;
     if (!prefix.endsWith("\n")) prefix += eol;
-    // Exactly one blank separator line before the block; user bytes untouched.
-    return `${prefix}${eol}${block}${eol}`;
+    return `${prefix}${block}${eol}`;
   }
 
-  const insertAt = regions[0]!.start;
-  const stripped = spliceOutRegions(existingContent, regions);
-  let result = stripped.slice(0, insertAt) + block + stripped.slice(insertAt);
-  if (!result.endsWith("\n")) result += eol;
-  return result;
+  return replaceManagedRegions(lines, regions, block + eol);
 }
 
 /**
@@ -301,29 +264,12 @@ export function removeManagedBlock(
   changed: boolean;
   isEmpty: boolean;
 } {
-  const regions = findManagedRegions(existingContent, markerPrefix);
-  if (regions.length === 0) {
-    return {
-      content: existingContent,
-      changed: false,
-      isEmpty: existingContent.trim().length === 0,
-    };
-  }
-
-  const last = regions[regions.length - 1]!;
-  const atEof = /^[ \t\r\n]*$/.test(existingContent.slice(last.end));
-  let content = spliceOutRegions(existingContent, regions);
-
-  if (atEof) {
-    const eol = existingContent.includes("\r\n") ? "\r\n" : "\n";
-    if (content.endsWith(`${eol}${eol}`)) {
-      content = content.slice(0, content.length - eol.length);
-    }
-  }
+  const { lines, regions } = findManagedRegions(existingContent, markerPrefix);
+  const content = replaceManagedRegions(lines, regions);
 
   return {
     content,
-    changed: true,
+    changed: regions.length > 0,
     isEmpty: content.trim().length === 0,
   };
 }

@@ -852,7 +852,9 @@ test("Antigravity hooks: merge preserves unrelated keys; corrupt hooks.json refu
     assert.deepEqual(merged["user-plugin"], userPlugin);
     assert.equal(merged["agent-evolver-sync"].extraUserKey, 42);
     assert.equal(merged["agent-evolver-sync"].SessionStart.length, 1);
-    assert.equal(merged["agent-evolver-sync"].SessionStart[0]!.command, `"${process.execPath}" "${scriptPath}"`);
+    const quoteArg = (value: string) =>
+      process.platform === "win32" ? `"${value}"` : `'${value.replaceAll("'", "'\\''")}'`;
+    assert.equal(merged["agent-evolver-sync"].SessionStart[0]!.command, `${quoteArg(process.execPath)} ${quoteArg(scriptPath)}`);
     assert.equal(merged["agent-evolver-sync"].SessionStart[0]!.timeout, 5);
 
     // corrupt existing hooks.json: throws, file untouched

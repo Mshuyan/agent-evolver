@@ -33,7 +33,7 @@ export function resolveDataHome(override?: string): string {
 }
 
 export type CliResolution =
-  | { ok: true; entry: string; kind: "js" | "bin" }
+  | { ok: true; entry: string; kind: "js" | "bin"; nodeExecPath?: string }
   | { ok: false; error: string };
 
 function env(key: string, windows: boolean): string | undefined {
@@ -65,10 +65,13 @@ export interface CliDiscoveryOptions {
   extraCandidates?: string[];
 }
 
-function readRuntime(home: string): string | undefined {
+function readRuntime(home: string): { cliEntryPath: string; nodeExecPath?: string } | undefined {
   try {
     const data = JSON.parse(fs.readFileSync(path.join(home, "private", "runtime.json"), "utf8"));
-    if (data?.schemaVersion === 1 && typeof data.cliEntryPath === "string") return data.cliEntryPath;
+    if (data?.schemaVersion === 1 && typeof data.cliEntryPath === "string") {
+      const nodeExecPath = typeof data.nodeExecPath === "string" ? expand(data.nodeExecPath) : undefined;
+      return { cliEntryPath: data.cliEntryPath, nodeExecPath: nodeExecPath && file(nodeExecPath) ? nodeExecPath : undefined };
+    }
   } catch { /* absent or corrupt metadata */ }
 }
 
@@ -88,8 +91,13 @@ export function resolveCliEntry(overrideCliPath?: string, opts: CliDiscoveryOpti
     const entry = expand(candidate);
     if (file(entry, executable)) return { ok: true, entry, kind: JS.test(entry) ? "js" : "bin" };
   };
-  const explicit = hit(overrideCliPath?.trim()) ?? hit(readRuntime(home)) ?? hit(readHook(home));
+  const explicit = hit(overrideCliPath?.trim());
   if (explicit) return explicit;
+  const runtime = readRuntime(home);
+  const entry = hit(runtime?.cliEntryPath);
+  if (entry?.ok) return entry.kind === "js" && runtime?.nodeExecPath ? { ...entry, nodeExecPath: runtime.nodeExecPath } : entry;
+  const hook = hit(readHook(home));
+  if (hook) return hook;
 
   for (const dir of opts.moduleDirs ?? moduleDirs()) {
     for (const depth of [1, 2, 3]) {
@@ -173,7 +181,7 @@ export async function runCliJson<T = unknown>(args: string[], opts: EvolverBridg
   const batch = process.platform === "win32" && BATCH.test(entry);
   const shim = batch ? unwrapWindowsCmdShim(entry) : null;
   const useCmd = batch && !shim;
-  const command = shim?.command ?? (useCmd ? env("ComSpec", true) || "cmd.exe" : kind === "js" ? process.execPath : entry);
+  const command = shim?.command ?? (useCmd ? env("ComSpec", true) || "cmd.exe" : kind === "js" ? (resolution.nodeExecPath ?? process.execPath) : entry);
   const argv = shim
     ? [shim.entry, ...args]
     : useCmd ? ["/d", "/s", "/v:off", "/c", batchLine(entry, args)]

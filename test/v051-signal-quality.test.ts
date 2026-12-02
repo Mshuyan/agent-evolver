@@ -198,7 +198,7 @@ test("global redaction masks host mounts after honoring known prefix labels", ()
   assert.equal(redactText(
     '"/mnt/host-z/workspace/demo-proj/main.ts", /mnt/d/Users/alice/repo (C:\\Users\\alice\\repo) c:/uSeRs/alice/repo /home/u/work/a.ts and /home/user2/b.ts',
     { homeDir: "/home/u", workspaceRoots: ["/home/u/work"] },
-  ), '"<HOST_PATH>", <HOST_PATH> (<HOST_PATH>) <HOST_PATH> <WORKSPACE_1>/a.ts and /home/user2/b.ts');
+  ), '"<HOST_PATH>", <HOST_PATH> (<HOST_PATH>) <HOST_PATH> <WORKSPACE_1>/a.ts and <HOST_PATH>');
   assert.equal(redactText("/mnt/host-z/workspace/demo-proj/a.ts", {
     homeDir: "/home/u", workspaceRoots: ["/mnt/host-z/workspace/demo-proj"],
   }), "<WORKSPACE_1>/a.ts");

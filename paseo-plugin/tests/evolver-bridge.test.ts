@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { AgentToolContext, PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { AgentToolContext, AgentToolDefinition, PluginHandlerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.ts";
 import {
   evolverConfigGetRpc, evolverConfigSaveRpc, evolverConfigSchema, evolverInspectRpc, evolverLookupResultSchema,
-  evolverReviewApplyRpc, evolverStatusRpc,
+  evolverProjectRpc, evolverReviewApplyRpc, evolverStatusRpc, projectDetailsSchema,
 } from "../shared/contracts.ts";
 import {
   createEvolverTools,
@@ -1427,4 +1427,198 @@ test("createEvolverTools executes callbacks and returns structured errors", asyn
   } finally {
     await rm(sandbox.root, { recursive: true, force: true });
   }
+});
+
+
+const boundDigest = "a".repeat(64);
+
+test("Wave 11B bridges both review digests, project scope preference, and pending review metadata", async (t) => {
+  const pending = { ...fixtureReview, contentSha256: boundDigest, baseVersion: "1.2.0" };
+  const projectReview = {
+    reviewArtifactPath: fixtureReviewPath, version: "1.3.0", createdAt: fixtureDate,
+    contentSha256: boundDigest, baseVersion: "1.2.0", summary: "Fixture",
+    principles: [{ id: "PP-TEST-01", action: "add", title: "Fixture principle" }],
+  };
+  const projectStatus = {
+    project: { id: "fixture", name: "Fixture", rootPath: os.tmpdir(),
+      enabled: true, publishMode: "review", syncClaudeProjectRules: false, syncSkills: true },
+    packVersion: "1.2.0", manifest: null, snapshots: [], latestScorecard: null,
+    pendingReviews: [projectReview], pendingReviewsCount: 1,
+  };
+  const opts = await makeCliFixture(t, [
+    'const args = process.argv.slice(2);',
+    'const out = data => console.log(JSON.stringify(data));',
+    'const requireArgs = expected => { if (JSON.stringify(args) !== JSON.stringify(expected)) process.exit(2); };',
+    'if (args[0] === "inspect") out(' + JSON.stringify({ ...fixtureInspection, pendingReviews: [pending] }) + ');',
+    'if (args[0] === "review") { requireArgs(' + JSON.stringify(
+      ["review", "apply", "--review", fixtureReviewPath, "--digest", boundDigest]) + ');',
+    'out(' + JSON.stringify({ ok: true, appliedVersion: "1.3.0", reviewArtifactPath: fixtureReviewPath, reviewBranch: null, synced: true }) + '); }',
+    'if (args[0] === "project" && args[1] === "status") out(' + JSON.stringify(projectStatus) + ');',
+    'if (args[0] === "project" && args[1] === "apply") { requireArgs(' + JSON.stringify(
+      ["project", "apply", "--project", "fixture", "--review", fixtureReviewPath, "--digest", boundDigest]) + '); out({args}); }',
+    'if (args[0] === "project" && args[1] === "enable") { requireArgs(' + JSON.stringify(
+      ["project", "enable", "--project", "fixture", "--keep-default-scope"]) + '); out({args}); }',
+  ].join("\n"));
+  assert.equal(evolverConfigSchema.parse({ projects: { crossProjectPromoteMinProjects: 1 } }).projects.crossProjectPromoteMinProjects, 1);
+  assert.equal(evolverReviewApplyRpc.input.safeParse({ expectedDigest: "wrong" }).success, false);
+  const inspect = await inspectEvolverMethodology(opts);
+  assert.equal(inspect.ok, true, inspect.error ?? undefined);
+  assert.equal(inspect.pendingReviews[0]?.contentSha256, boundDigest);
+  assert.equal(inspect.pendingReviews[0]?.baseVersion, "1.2.0");
+  assert.equal((await applyEvolverGlobalReview({ reviewPath: fixtureReviewPath, expectedDigest: boundDigest }, opts)).ok, true);
+  for (const input of [
+    { action: "apply", dirOrId: "fixture", reviewPath: fixtureReviewPath, expectedDigest: boundDigest },
+    { action: "enable", dir: "fixture", keepDefaultScope: true },
+  ]) {
+    const result = await manageEvolverProject(evolverProjectRpc.input.parse(input), opts);
+    assert.equal(result.ok, true, result.error ?? undefined);
+  }
+  const status = await manageEvolverProject({ action: "status", dirOrId: "fixture" }, opts);
+  const details = projectDetailsSchema.parse(status.data);
+  assert.deepEqual(details.pendingReviews, [projectReview]);
+  assert.equal(details.reviewSummaries?.[0]?.baseVersion, projectReview.baseVersion);
+  assert.equal(details.reviewSummaries?.[0]?.contentSha256, boundDigest);
+});
+
+test("Wave 11B retains valid logs alongside malformed legacy entries", async (t) => {
+  const log = { id: "fixture", startedAt: fixtureDate, finishedAt: fixtureDate,
+    durationMs: 2, command: "sync", trigger: "paseo", status: "ok", summary: "Test" };
+  const opts = await makeCliFixture(t, "console.log(JSON.stringify(" + JSON.stringify({
+    ok: true, logFile: "runs.jsonl", total: 4, entries: [{ ...log, durationMs: "old" }, log, null, { summary: "Incomplete" }],
+  }) + "));");
+  const result = await getEvolverLogs({}, opts);
+  assert.equal(result.ok, true, result.error ?? undefined);
+  assert.deepEqual(result.entries, [log]);
+  assert.equal(result.skippedMalformed, 3);
+});
+
+test("Wave 11B rejects primitive and array config files and bounds lookup by resolved root and file size", async (t) => {
+  const opts = await makeCliFixture(t, "console.log('{}');");
+  const config = path.join(opts.evolverHome, "config.json");
+  for (const value of ["[]", "null", "false", '"text"', "7"]) {
+    await writeFile(config, value);
+    const status = await getEvolverStatus(opts);
+    assert.equal(status.installed, false);
+    assert.match(status.error ?? "", /config\.json/);
+  }
+  await writeFile(config, "{}");
+  const pack = path.join(opts.evolverHome, "pack");
+  const skills = path.join(pack, "skills");
+  const outside = path.join(opts.evolverHome, "not-a-pack");
+  const large = path.join(skills, "methodology-large");
+  await mkdir(large, { recursive: true });
+  await mkdir(outside);
+  const keyword = "boundary-fixture";
+  await writeFile(path.join(outside, "SKILL.md"), keyword);
+  await symlink(outside, path.join(skills, "methodology-escape"), process.platform === "win32" ? "junction" : "dir");
+  await writeFile(path.join(large, "SKILL.md"), keyword + " ".repeat(512 * 1024));
+  await mkdir(path.join(skills, "methodology-directory", "SKILL.md"), { recursive: true });
+  assert.deepEqual((await lookupMethodology(keyword, opts)).matches, []);
+
+  const normal = path.join(skills, "methodology-fixture");
+  await mkdir(normal);
+  await writeFile(path.join(normal, "SKILL.md"), keyword);
+  assert.deepEqual((await lookupMethodology(keyword, opts)).matches.map((hit) => hit.id), ["methodology-fixture"]);
+});
+
+test("Wave 11B prefers the existing runtime Node executable and falls back when absent", async (t) => {
+  const opts = await makeCliFixture(t, "console.log('{}');");
+  const privateDir = path.join(opts.evolverHome, "private");
+  await mkdir(privateDir);
+  const entry = path.join(opts.evolverHome, "runtime-cli.js");
+  await writeFile(entry, "console.log(JSON.stringify({execPath:process.execPath}));");
+  const alternate = path.join(opts.evolverHome, process.platform === "win32" ? "fixture-node.exe" : "fixture-node");
+  await copyFile(process.execPath, alternate);
+  if (process.platform !== "win32") await chmod(alternate, 0o755);
+  const runtimeFile = path.join(privateDir, "runtime.json");
+  await writeFile(runtimeFile, JSON.stringify({ schemaVersion: 1, cliEntryPath: entry, nodeExecPath: alternate }));
+  const discovery = { evolverHome: opts.evolverHome };
+  assert.equal((await runCliJson<{execPath: string}>([], discovery)).execPath, alternate);
+  await writeFile(runtimeFile, JSON.stringify({ schemaVersion: 1, cliEntryPath: entry, nodeExecPath: alternate + ".missing" }));
+  assert.equal((await runCliJson<{execPath: string}>([], discovery)).execPath, process.execPath);
+});
+
+test("Wave 11B remote sync selects the last balanced JSON result, with nested fields and quoted braces", async (t) => {
+  const sandbox = await makeSandbox();
+  t.after(() => rm(sandbox.root, { recursive: true, force: true }));
+  const output = JSON.stringify({ skipped: false, version: "1.4.0", syncedTargets: ["shared-agents"],
+    warnings: ['warning { includes a "quote" and } brace'], nested: { result: { ok: true } } }, null, 2);
+  const paseo = makeFakePaseo({
+    hosts: [hostEntry({ serverId: "fixture", label: "Fixture" })],
+    captureLines: ['{"version":"0.0.0","syncedTargets":[]}', "Warning: {initial quote \"}", ...output.split("\n"), "Warning: {trailing {text}}"],
+  });
+  const result = await syncMethodology({ cliPath: sandbox.cli, evolverHome: sandbox.home, pushHosts: true,
+    pollIntervalMs: 5, timeoutMs: 2_000 }, paseo);
+  assert.equal(result.hostReport?.hosts[0]?.ok, true);
+  assert.match(result.hostReport?.hosts[0]?.detail ?? "", /1\.4\.0.*shared-agents/);
+});
+
+test("Wave 11B re-reads injected tool permissions and resolves invocation cwd and cancellation", async (t) => {
+  const sandbox = await makeSandbox();
+  t.after(() => rm(sandbox.root, { recursive: true, force: true }));
+  let enabled = true;
+  let reads = 0;
+  let cliPath = sandbox.cli;
+  type Hook = (input: { request: { background: boolean; purpose: string; tools: AgentToolDefinition[] } }) =>
+    Promise<{ tools: AgentToolDefinition[] } | undefined>;
+  let hook!: Hook;
+  const stop = contribute({
+    registerSettings: () => ({ read: async () => {
+      reads++;
+      return { status: "ready", values: { cliPath, evolverHome: sandbox.home, injectTools: enabled, pushOnlineHosts: false } };
+    } }),
+    addHook: (_name: string, callback: Hook) => { hook = callback; return () => {}; },
+    handle: () => {},
+  } as unknown as Parameters<typeof contribute>[0]);
+  t.after(stop);
+  const request = { background: false, purpose: "interactive", tools: [] };
+  const tools = (await hook({ request }))?.tools;
+  assert.ok(tools);
+  const context = { ...makeToolContext(makeFakePaseo(), "fixture", sandbox.home), cwd: sandbox.root };
+  const input = { summary: "Fixture", scope: "project", projectDir: "relative-project" };
+  assert.equal((await tools[0]!.execute(input, context)).isError, undefined);
+  const record = JSON.parse(await readFile(path.join(sandbox.root, "last-recorded-mistake.json"), "utf8"));
+  assert.equal(record.project, path.join(sandbox.root, "relative-project"));
+  enabled = false;
+  for (const [i, params] of [input, { query: "fixture" }, { force: true }].entries()) {
+    assert.match((await tools[i]!.execute(params, context)).text ?? "", /关闭智能体工具/);
+  }
+  assert.equal(reads, 5);
+  assert.equal(await hook({ request }), undefined);
+
+  enabled = true;
+  const marker = path.join(sandbox.root, "cli-started");
+  cliPath = path.join(sandbox.root, "slow-cli.mjs");
+  await writeFile(cliPath, 'import { writeFileSync } from "node:fs"; writeFileSync(' +
+    JSON.stringify(marker) + ', "started"); setTimeout(() => console.log("{}"), 10000);');
+  const aborter = new AbortController();
+  const pending = tools[0]!.execute(input, { ...context, signal: aborter.signal });
+  let started = false;
+  try {
+    const deadline = Date.now() + 4_000;
+    while (Date.now() < deadline) {
+      try { started = (await readFile(marker, "utf8")) === "started"; break; }
+      catch { await new Promise((resolve) => setTimeout(resolve, 15)); }
+    }
+    assert.equal(started, true);
+  } finally { aborter.abort(); }
+  assert.match((await pending).text ?? "", /执行已取消/);
+});
+
+test("Wave 11B Paseo UI guards approval identity and displays save failures without HTML", async () => {
+  const readSection = (name: string) => readFile(path.join(pluginRoot, "client", "sections", name + ".tsx"), "utf8");
+  const [overview, projects, settings, core] = await Promise.all(
+    ["overview", "projects", "plugin-settings", "core-settings"].map(readSection));
+  for (const jsx of [overview, projects, settings, core]) {
+    assert.doesNotMatch(jsx!, /<(?:div|span|p|button|input|label|section|form)\b/);
+  }
+  assert.match(overview!, /review\.contentSha256 === selectedReview\.contentSha256/);
+  assert.match(overview!, /expectedDigest: selectedReview\.contentSha256/);
+  assert.match(projects!, /item\.contentSha256 === review\.digest/);
+  assert.match(projects!, /expectedDigest: review\.digest/);
+  assert.match(projects!, /value=\{keepDefaultScope\}/);
+  assert.match(settings!, /ok === false/);
+  assert.match(settings!, /toast\.error\(settings\.saveError\)/);
+  assert.match(settings!, /<SettingsRow[^>]*error=\{settings\.saveError\}/);
+  assert.match(core!, /仅项目（全部已启用）/);
 });

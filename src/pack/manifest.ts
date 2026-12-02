@@ -319,7 +319,7 @@ export function applyCoreAndManifestChanges(
   const metaMap = new Map(manifest.principles.map((p) => [p.id, p]));
 
   for (const ch of changes) {
-    if (ch.replacesIds && ch.replacesIds.length > 0) {
+    if (ch.action === "merge" && ch.replacesIds) {
       for (const oldId of ch.replacesIds) {
         cardMap.delete(oldId);
         metaMap.delete(oldId);

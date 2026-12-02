@@ -7,7 +7,7 @@ import {
   classifyToolCall, classifyUserTurnOrigin, cleanUserText, isHumanUserTurn,
   isInternalEvolverSession, startsWithProtocolEnvelope,
 } from "../collect/normalize.js";
-import { containsHostMountPath, replaceKnownPath } from "../collect/redactor.js";
+import { containsHostMountPath, containsUnmaskedHomePath, containsUnmaskedSecretAssignment, replaceKnownPath } from "../collect/redactor.js";
 import { getGlobalDenylistPatterns } from "../config.js";
 import { loadCandidates } from "../evolve/candidates.js";
 import { evaluateVersionEfficacy, loadRecentIncidents, loadRecentRetros, loadRecentScorecards } from "../evolve/eval.js";
@@ -16,7 +16,7 @@ import {
   buildEvolutionPrompt, buildLintRepairPrompt, buildReviewerPrompt, MAX_EVOLUTION_PROMPT_CHARS, selectPrioritizedIncidents,
 } from "../evolve/prompts.js";
 import { buildRunnerCliInvocation } from "../evolve/runners.js";
-import { compileDenylistPattern, matchesDenylistPattern } from "../pack/lint-shared.js";
+import { compileDenylistPattern, matchesDenylistPattern, SECRET_PATTERNS } from "../pack/lint-shared.js";
 import { lintPack } from "../pack/lint.js";
 import { readManifest } from "../pack/manifest.js";
 import { extractProjectBlockBody, readProjectManifest, renderProjectCharterMarkdown } from "../pack/project-pack.js";
@@ -50,6 +50,27 @@ function quotedPayload(value: string): boolean {
 }
 
 const CORRECTION_PREFIX = "User correction: ";
+
+function auditRedaction(
+  text: string,
+  location: string,
+  homeDir: string,
+  denylist: RegExp[],
+  report: (check: CheckName, location: string, reason: string) => void,
+): void {
+  if (containsHostMountPath(text)) report("redaction-hygiene", location, "Host mount path remains");
+  if (containsUnmaskedHomePath(text) || replaceKnownPath(text, homeDir, "<HOME>") !== text) {
+    report("redaction-hygiene", location, "Raw home path remains");
+  }
+  if (containsUnmaskedSecretAssignment(text)) report("redaction-hygiene", location, "Unmasked secret assignment remains");
+  const unmasked = text.replace(/<(?:REDACTED:[^>]+|HOME|HOST_PATH|WORKSPACE_\d+|EMAIL|IP|INTERNAL_HOST)>/g, "");
+  for (const { regex, label } of SECRET_PATTERNS) {
+    if (unmasked.search(regex) !== -1) report("redaction-hygiene", location, `${label} remains`);
+  }
+  if (denylist.some((pattern) => matchesDenylistPattern(unmasked, pattern))) {
+    report("redaction-hygiene", location, "Denylist match remains");
+  }
+}
 
 function auditCollectedData(
   result: CollectSummary,
@@ -100,21 +121,11 @@ function auditCollectedData(
     if (arc.sessions.length > 12) report("arc-bounds", "arc[" + i + "]", "Arc exceeds 12 sessions");
   });
 
-  const denylist = getGlobalDenylistPatterns(config).filter(Boolean).map(compileDenylistPattern);
-  const checkIncident = (incident: RedactedIncident, location: string, global: boolean) => {
+  const globalDenylist = getGlobalDenylistPatterns(config).filter(Boolean).map(compileDenylistPattern);
+  const projectDenylist = config.redaction.denylistPatterns.filter(Boolean).map(compileDenylistPattern);
+  const checkIncident = (incident: RedactedIncident, location: string, denylist: RegExp[]) => {
     const excerpt = incident.contextExcerpt;
-    if (global) {
-      const text = incident.summary + "\n" + excerpt;
-      if (containsHostMountPath(text)) report("redaction-hygiene", location, "Host mount path remains");
-      if (replaceKnownPath(text, paths.homeDir, "<HOME>") !== text) {
-        report("redaction-hygiene", location, "Raw home path remains");
-      }
-      // Exclude redaction labels from literal/regex checks.
-      const unmasked = text.replace(/<(?:REDACTED:[^>]+|HOME|HOST_PATH|WORKSPACE_\d+|EMAIL|IP|INTERNAL_HOST)>/g, "");
-      if (denylist.some((pattern) => matchesDenylistPattern(unmasked, pattern))) {
-        report("redaction-hygiene", location, "Global denylist match remains");
-      }
-    }
+    auditRedaction(incident.summary + "\n" + excerpt, location, paths.homeDir, denylist, report);
     const leading = excerpt.replace(/^(?:User correction:|Initial goal:)\s*/, "");
     if (startsWithProtocolEnvelope(leading)) {
       report("excerpt-cleanliness", location, "Excerpt starts with a raw protocol envelope");
@@ -125,9 +136,9 @@ function auditCollectedData(
       report("human-turn-purity", location, "Redacted correction lacks a human leading excerpt");
     }
   };
-  result.incidents.forEach((incident, i) => checkIncident(incident, "global.incident[" + i + "]", true));
+  result.incidents.forEach((incident, i) => checkIncident(incident, "global.incident[" + i + "]", globalDenylist));
   Object.values(result.projectIncidents ?? {}).forEach((incidents, project) =>
-    incidents.forEach((incident, i) => checkIncident(incident, "project[" + project + "].incident[" + i + "]", false)));
+    incidents.forEach((incident, i) => checkIncident(incident, "project[" + project + "].incident[" + i + "]", projectDenylist)));
 }
 
 function promptIncidents(
@@ -195,11 +206,21 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
   const transportUnavailable = (command && !executable) || (reviewerCommand && !reviewerExecutable);
   let prompts = 0;
   let maxPromptChars = 0;
+  const globalDenylist = getGlobalDenylistPatterns(config).filter(Boolean).map(compileDenylistPattern);
+  const projectDenylist = config.redaction.denylistPatterns.filter(Boolean).map(compileDenylistPattern);
+  const auditStoredIncidents = (dir: string, location: string, denylist: RegExp[]) => {
+    loadRecentIncidents(dir, 7, date, timezone).forEach((incident, i) =>
+      auditRedaction(incident.summary + "\n" + incident.contextExcerpt,
+        `${location}.storedIncident[${i}]`, paths.homeDir, denylist, report));
+  };
+  auditStoredIncidents(paths.incidentsDir, "global", globalDenylist);
   const checkPrompt = (location: string, build: () => string, review = false) => {
     try {
       const prompt = build();
       prompts++;
       maxPromptChars = Math.max(maxPromptChars, prompt.length);
+      auditRedaction(prompt, location, paths.homeDir,
+        location.startsWith("global.") ? globalDenylist : projectDenylist, report);
       if (prompt.length > MAX_EVOLUTION_PROMPT_CHARS) {
         report("prompt-budget-and-transport", location, "Prompt exceeds the character budget");
       }
@@ -240,6 +261,8 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
       return buildReviewerPrompt({
         currentCore: coreMarkdown, stagedCore: coreMarkdown, stagedManifest: readManifest(packDir),
         proposal: auditProposal(incidents(7), candidates()), scorecard: scorecard(),
+        incidents: incidents(7), candidates: candidates(),
+        redactOpts: { homeDir: paths.homeDir, denylistPatterns: getGlobalDenylistPatterns(config) },
       });
     }, true);
     checkPrompt("global.lint-repair", () => buildLintRepairPrompt({
@@ -251,9 +274,10 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
 
   const enabledProjects = (config.projects?.registered ?? []).filter((project) => project.enabled);
   enabledProjects.forEach((project, i) => {
+    const privatePaths = resolveProjectPrivatePaths(paths, project.id);
+    auditStoredIncidents(privatePaths.incidentsDir, `project[${i}]`, projectDenylist);
     const { manifestFile, agentsMdFile } = resolveProjectRepoPaths(project.rootPath);
     if (!fs.existsSync(manifestFile)) return;
-    const privatePaths = resolveProjectPrivatePaths(paths, project.id);
     const fresh = result.projectIncidents?.[project.id] ?? [];
     const context = (days: number) => {
       const manifest = readProjectManifest(manifestFile);
@@ -283,6 +307,7 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
       return buildProjectReviewerPrompt({
         currentCore: coreMarkdown, stagedCore: coreMarkdown, stagedManifest: manifest, scorecard, incidents, candidates,
         proposal: auditProposal(incidents, candidates),
+        redactOpts: { homeDir: paths.homeDir, denylistPatterns: config.redaction.denylistPatterns },
       });
     }, true);
   });

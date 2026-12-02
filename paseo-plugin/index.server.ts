@@ -64,9 +64,12 @@ export default function contribute(server: PluginServerContext) {
       tools: [
         ...request.tools,
         ...createEvolverTools({
-          cliPath: values.cliPath,
-          evolverHome: values.evolverHome,
-          pushOnlineHosts: values.pushOnlineHosts,
+          readSettings: async () => {
+            if (disposed) throw new Error("插件已停用");
+            const state = await settings.read();
+            if (state.status !== "ready") throw new Error("无法读取智能体工具的当前插件设置");
+            return state.values;
+          },
         }),
       ],
     };

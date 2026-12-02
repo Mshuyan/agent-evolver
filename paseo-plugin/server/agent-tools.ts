@@ -1,4 +1,5 @@
-import { defineAgentTool, type AgentToolDefinition, type AgentToolResult } from "@getpaseo/plugin/server";
+import path from "node:path";
+import { defineAgentTool, type AgentToolContext, type AgentToolDefinition, type AgentToolResult } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { EvolverLookupResult } from "../shared/contracts.ts";
 import {
@@ -34,6 +35,7 @@ export function shouldInjectEvolverTools(request: EvolverToolInjectionRequest): 
 }
 
 export interface EvolverToolsOptions extends EvolverBridgeOptions {
+  readSettings?: () => Promise<Pick<EvolverToolsOptions, "cliPath" | "evolverHome" | "pushOnlineHosts"> & { injectTools: boolean }>;
   /** Settings default for the sync tool's pushHosts argument. */
   pushOnlineHosts?: boolean;
   /** Internal polling seam for tests; production callers omit it. */
@@ -53,10 +55,20 @@ function errorResult(error: unknown): AgentToolResult {
 }
 
 export function createEvolverTools(opts: EvolverToolsOptions = {}): AgentToolDefinition[] {
-  const bridgeOpts: EvolverBridgeOptions = {
-    cliPath: opts.cliPath,
-    evolverHome: opts.evolverHome,
-    timeoutMs: opts.timeoutMs,
+  const invocation = async (signal: AbortSignal) => {
+    if (signal.aborted) throw new Error("执行已取消");
+    const live = await opts.readSettings?.();
+    if (live?.injectTools === false) throw new Error("插件设置已关闭智能体工具");
+    if (signal.aborted) throw new Error("执行已取消");
+    return { ...opts, ...live, signal };
+  };
+  const projectDir = (context: AgentToolContext & { cwd?: string | null }, input?: string) => {
+    // Current Paseo exposes cwd on the agent; prefer invocation cwd if supplied.
+    const cwd = context.cwd ?? context.agent.cwd;
+    if (input === undefined) return cwd ?? undefined;
+    if (path.isAbsolute(input)) return path.normalize(input);
+    if (!cwd) throw new Error("相对项目路径需要智能体工作目录");
+    return path.resolve(cwd, input);
   };
 
   const recordTool = defineAgentTool({
@@ -75,6 +87,7 @@ export function createEvolverTools(opts: EvolverToolsOptions = {}): AgentToolDef
     }),
     async execute(input, context) {
       try {
+        const bridgeOpts = await invocation(context.signal);
         const result = await recordMistake(
           {
             summary: input.summary,
@@ -84,7 +97,8 @@ export function createEvolverTools(opts: EvolverToolsOptions = {}): AgentToolDef
             sessionId: input.sessionId ?? context.agent.id,
             context: input.context,
             scope: input.scope,
-            projectDir: input.projectDir ?? (input.scope === "project" ? context.agent.cwd ?? undefined : undefined),
+            projectDir: input.projectDir !== undefined || input.scope === "project"
+              ? projectDir(context, input.projectDir) : undefined,
           },
           bridgeOpts,
         );
@@ -107,10 +121,11 @@ export function createEvolverTools(opts: EvolverToolsOptions = {}): AgentToolDef
     }),
     async execute(input, context) {
       try {
+        const bridgeOpts = await invocation(context.signal);
         const result: EvolverLookupResult = await lookupMethodology(input.query, {
           ...bridgeOpts,
           scope: input.scope,
-          projectDir: input.projectDir ?? context.agent.cwd ?? undefined,
+          projectDir: projectDir(context, input.projectDir),
         });
         return toResult(result);
       } catch (error) {
@@ -130,11 +145,12 @@ export function createEvolverTools(opts: EvolverToolsOptions = {}): AgentToolDef
     }),
     async execute(input, context) {
       try {
+        const bridgeOpts = await invocation(context.signal);
         const result = await syncMethodology(
           {
             ...bridgeOpts,
             force: input.force,
-            pushHosts: input.pushHosts ?? opts.pushOnlineHosts ?? false,
+            pushHosts: input.pushHosts ?? bridgeOpts.pushOnlineHosts ?? false,
             pollIntervalMs: opts.pollIntervalMs,
           },
           context.paseo,

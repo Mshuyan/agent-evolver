@@ -1,14 +1,14 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { EvolverPaths } from "../paths.js";
-import type { EvolutionProposal, LintResult, VersionScorecard } from "../types.js";
-import { ensureDir, listFilesRecursive, readJson, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
+import type { EvolutionProposal, LintResult, ReviewContentBinding, VersionScorecard } from "../types.js";
+import { copyDirAtomic, ensureDir, readJson, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
 import {
   compareSemverStrings,
   gitCommitAll,
   gitCreateReviewBranchFromDir,
+  gitCurrentBranch,
   gitExportRefToDir,
   gitHasChanges,
   gitHasCommits,
@@ -27,6 +27,17 @@ import {
   readManifest,
   writeManifest,
 } from "./manifest.js";
+
+import { fingerprintPackTree, fingerprintReviewBundle, reviewArtifactStem } from "./review-content.js";
+export { fingerprintPackTree } from "./review-content.js";
+
+export function assertPublishBranch(packDir: string, branch?: string): void {
+  if (branch === undefined) return;
+  const current = gitCurrentBranch(packDir);
+  if (current !== branch) {
+    throw new Error("Checked-out branch " + (current || "(detached HEAD)") + " does not match configured branch " + branch);
+  }
+}
 
 export interface PublishOptions {
   autoGitCommitTag: boolean;
@@ -69,7 +80,19 @@ export function publishPackChanges(
   if (opts.autoGitCommitTag && isGitRepo(packDir)) {
     // Idempotent release: when the version tag already exists, never create a
     // redundant commit or move the existing tag to a different commit.
-    if (!gitTagExists(packDir, tag)) {
+    assertPublishBranch(packDir, opts.branch ?? (opts.autoGitPush && gitHasRemote(packDir) ? "main" : undefined));
+    if (gitTagExists(packDir, tag)) {
+      const exported = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-publish-tag-"));
+      try {
+        gitExportRefToDir(packDir, "refs/tags/" + tag, exported);
+        const exact = { includeExecutable: true };
+        if (fingerprintPackTree(exported, exact) !== fingerprintPackTree(packDir, exact)) {
+          throw new Error("Refusing idempotent publish: existing tag " + tag + " differs from the live pack content");
+        }
+      } finally {
+        fs.rmSync(exported, { recursive: true, force: true });
+      }
+    } else {
       if (!gitHasCommits(packDir) || gitHasChanges(packDir)) {
         gitCommitAll(
           packDir,
@@ -80,7 +103,7 @@ export function publishPackChanges(
       gitTag(packDir, tag, `Methodology pack ${tag}`);
     }
     if (opts.autoGitPush && gitHasRemote(packDir)) {
-      gitPush(packDir, opts.branch ?? "main");
+      gitPush(packDir, opts.branch ?? "main", tag);
       pushed = true;
     }
   }
@@ -128,41 +151,37 @@ function normalizeRollbackTarget(toTag: string | undefined, tags: string[]): str
   return trimmed;
 }
 
-/**
- * Atomically sync verified staging files back into repoDir (per-file atomic
- * writes, .git untouched) and remove stale files under skills/ that no longer
- * exist in the restored tree.
- */
-function syncStagingToRepo(stagingDir: string, repoDir: string): void {
-  const stagedRels = listFilesRecursive(stagingDir).map((abs) =>
-    path.relative(stagingDir, abs)
-  );
-  const stagedSet = new Set(stagedRels);
-  for (const rel of stagedRels) {
-    writeFileAtomic(path.join(repoDir, rel), fs.readFileSync(path.join(stagingDir, rel)));
-  }
-
-  const skillsRoot = path.join(repoDir, "skills");
-  if (fs.existsSync(skillsRoot)) {
-    for (const abs of listFilesRecursive(skillsRoot)) {
-      const rel = path.relative(repoDir, abs);
-      if (!stagedSet.has(rel)) {
-        fs.rmSync(abs, { force: true });
+/** Mirror every staged pack entry while preserving Git metadata. */
+export function syncStagingToRepo(stagingDir: string, repoDir: string): void {
+  const mirror = (source: string, dest: string) => {
+    ensureDir(dest);
+    const staged = new Map(fs.readdirSync(source, { withFileTypes: true }).map((entry) => [entry.name, entry]));
+    for (const entry of fs.readdirSync(dest, { withFileTypes: true })) {
+      if (entry.name === ".git") continue;
+      const chosen = staged.get(entry.name);
+      if (!chosen || chosen.isDirectory() !== entry.isDirectory() || entry.isSymbolicLink()) {
+        fs.rmSync(path.join(dest, entry.name), { recursive: true, force: true });
       }
     }
-    removeEmptyDirs(skillsRoot);
-  }
-}
-
-function removeEmptyDirs(root: string): void {
-  for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
-    if (!ent.isDirectory()) continue;
-    const full = path.join(root, ent.name);
-    removeEmptyDirs(full);
-    if (fs.readdirSync(full).length === 0) {
-      fs.rmdirSync(full);
+    for (const entry of staged.values()) {
+      if (entry.name === ".git") continue;
+      const from = path.join(source, entry.name);
+      const to = path.join(dest, entry.name);
+      if (entry.isDirectory()) {
+        mirror(from, to);
+        if (fs.readdirSync(to).length === 0) fs.rmdirSync(to);
+      } else if (entry.isSymbolicLink()) {
+        fs.rmSync(to, { force: true });
+        fs.symlinkSync(fs.readlinkSync(from), to);
+      } else if (entry.isFile()) {
+        writeFileAtomic(to, fs.readFileSync(from));
+        if (process.platform !== "win32") fs.chmodSync(to, fs.statSync(from).mode & 0o777);
+      } else {
+        throw new Error("Unsupported staged pack entry: " + from);
+      }
     }
-  }
+  };
+  mirror(stagingDir, repoDir);
 }
 
 /**
@@ -203,6 +222,10 @@ export function rollbackPack(
     throw new Error(`Cannot rollback: ${packDir} is not a git repository`);
   }
 
+  if (gitHasChanges(packDir)) throw new Error("Cannot rollback a dirty pack working tree");
+  if (opts.autoGitCommitTag ?? true) {
+    assertPublishBranch(packDir, opts.branch ?? (opts.autoGitPush && gitHasRemote(packDir) ? "main" : undefined));
+  }
   const currentManifest = readManifest(packDir);
   const currentVersion = currentManifest.packVersion;
   const tags = gitListSemverTags(packDir);
@@ -242,7 +265,7 @@ export function rollbackPack(
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-rollback-"));
   const stagingDir = path.join(stagingRoot, "pack");
   try {
-    gitExportRefToDir(packDir, targetTag, stagingDir);
+    gitExportRefToDir(packDir, "refs/tags/" + targetTag, stagingDir);
 
     const restoredManifest = readManifest(stagingDir);
 
@@ -287,7 +310,7 @@ export function rollbackPack(
       );
       gitTag(packDir, newTag, `Rollback to ${targetTag}: ${safeReason}`);
       if (opts.autoGitPush && gitHasRemote(packDir)) {
-        gitPush(packDir, opts.branch ?? "main");
+        gitPush(packDir, opts.branch ?? "main", newTag);
       }
     }
 
@@ -301,7 +324,7 @@ export function rollbackPack(
   }
 }
 
-export interface GlobalReviewArtifact {
+export interface GlobalReviewArtifact extends ReviewContentBinding {
   schemaVersion: 1;
   date: string;
   version: string;
@@ -311,30 +334,11 @@ export interface GlobalReviewArtifact {
   proposal: EvolutionProposal;
   scorecard: VersionScorecard | null;
   createdAt: string;
-  baseVersion?: string;
-  baseFingerprint?: string;
+  reviewBundleDir: string;
   reviewCommit?: string;
   publishedFingerprint?: string;
   appliedAt?: string;
   appliedVersion?: string;
-}
-
-export function fingerprintPackTree(repoDir: string): string {
-  const hash = crypto.createHash("sha256");
-  const walk = (dir: string) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.name === ".git") continue;
-      const file = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(file);
-      else if (entry.isFile() || entry.isSymbolicLink()) {
-        const digest = crypto.createHash("sha256")
-          .update(entry.isSymbolicLink() ? fs.readlinkSync(file) : fs.readFileSync(file)).digest("hex");
-        hash.update(JSON.stringify([path.relative(repoDir, file), entry.isSymbolicLink(), digest]));
-      }
-    }
-  };
-  walk(repoDir);
-  return hash.digest("hex");
 }
 
 export type PendingGlobalReview = GlobalReviewArtifact & { reviewArtifactPath: string };
@@ -383,10 +387,16 @@ export function publishReviewArtifact(
   opts: PublishReviewArtifactOptions
 ): PublishReviewArtifactResult {
   ensureDir(opts.reviewsDir);
-  const base = `${opts.dateStr}-v${opts.newVersion}`;
+  const digest = fingerprintReviewBundle(opts.stagedDir);
+  const base = reviewArtifactStem(opts.reviewsDir, opts.dateStr + "-v" + opts.newVersion, digest);
   const reviewArtifactPath = path.join(opts.reviewsDir, `${base}.json`);
   const reviewMarkdownPath = path.join(opts.reviewsDir, `${base}.md`);
-  const reviewBranchName = `evolve/review-${opts.dateStr}-v${opts.newVersion}`;
+  const reviewBranchName = "evolve/review-" + base;
+  const reviewBundleDir = path.join(opts.reviewsDir, base);
+  copyDirAtomic(opts.stagedDir, reviewBundleDir, { preserveSymlinks: true });
+  if (fingerprintReviewBundle(reviewBundleDir) !== digest) {
+    throw new Error("Review storage did not preserve the staged pack content");
+  }
 
   const artifact: GlobalReviewArtifact = {
     schemaVersion: 1,
@@ -395,6 +405,8 @@ export function publishReviewArtifact(
     summary: opts.summary,
     repoDir: opts.repoDir,
     reviewBranch: null,
+    reviewBundleDir,
+    contentSha256: digest,
     proposal: opts.proposal,
     scorecard: opts.scorecard ?? null,
     createdAt: new Date().toISOString(),
@@ -415,8 +427,8 @@ export function publishReviewArtifact(
     artifact.reviewCommit = runGit(["rev-parse", "--verify", "refs/heads/" + reviewBranch], { cwd: opts.repoDir });
   }
 
+  writeFileAtomic(reviewMarkdownPath, renderReviewMarkdown({ ...opts, stagedDir: reviewBundleDir }, reviewBranchName));
   writeJsonAtomic(reviewArtifactPath, artifact);
-  writeFileAtomic(reviewMarkdownPath, renderReviewMarkdown(opts, reviewBranchName));
   return {
     reviewArtifactPath,
     reviewMarkdownPath,

@@ -13,6 +13,7 @@ import type {
   PrincipleMeta,
   ProjectEvolutionEntry,
   RedactedIncident,
+  WatermarkEntry,
   WatermarkStore,
 } from "../types.js";
 import { appendJsonl, readJson, readJsonl, writeJsonAtomic } from "../utils/fs.js";
@@ -111,25 +112,28 @@ export function matchEnabledProject(
 
 export { redactProjectText } from "./redactor.js";
 
-function resolveSignalOwnership(
+function resolveIncidentFacts(
   sig: FrictionSignal,
-  owners: NormalizedSession[],
+  session: NormalizedSession,
   arc: NormalizedArc,
   fallbackOccurredAt: string,
   timezone: string,
 ) {
-  const ownerSession = owners.find((session) => session.frictionSignals.includes(sig)) ?? owners[0];
-  const occurredAt = (ownerSession
-    ? [ownerSession.turns.find((turn) => turn.index === sig.turnIndex)?.timestamp, ownerSession.endedAt, ownerSession.startedAt]
-    : [arc.endedAt, arc.startedAt]
-  ).find((time): time is string => Boolean(time && Number.isFinite(Date.parse(time)))) ?? fallbackOccurredAt;
+  const occurredAt = [
+    session.turns.find((turn) => turn.index === sig.turnIndex)?.timestamp,
+    session.endedAt, session.startedAt, arc.endedAt, arc.startedAt,
+  ].find((time): time is string => Boolean(time && Number.isFinite(Date.parse(time)))) ?? fallbackOccurredAt;
+  const normalizedExcerpt = sig.evidenceExcerpt.normalize("NFC").trim().replace(/\s+/g, " ");
+  const excerptHash = crypto.createHash("sha256").update(normalizedExcerpt).digest("hex").slice(0, 12);
+  const id = crypto.createHash("sha256")
+    .update(JSON.stringify([session.source, session.sessionId, sig.turnIndex, sig.type, excerptHash]))
+    .digest("hex").slice(0, 16);
   return {
-    cwd: ownerSession ? ownerSession.cwd : arc.cwd,
-    effectiveVersion: ownerSession ? ownerSession.effectiveVersion : arc.effectiveVersion,
+    id,
     occurredAt,
     date: formatDateInTimezone(new Date(occurredAt), timezone),
-    sources: ownerSession ? [ownerSession.source] : arc.sources,
-    sessionIds: ownerSession ? [...new Set(owners.map((session) => session.sessionId))] : arc.sessionIds,
+    sources: [session.source],
+    sessionIds: [session.sessionId],
   };
 }
 
@@ -164,6 +168,32 @@ function persistIncidents(incidentsDir: string, candidates: RedactedIncident[]):
   return accepted;
 }
 
+function loadWatermarks(file: string): WatermarkStore {
+  return readJson<WatermarkStore>(file, { schemaVersion: 1, entries: {} });
+}
+
+function sameWatermark(a?: WatermarkEntry, b?: WatermarkEntry): boolean {
+  return a?.mtimeMs === b?.mtimeMs && a?.size === b?.size &&
+    a?.lastTimestamp === b?.lastTimestamp && a?.lastLine === b?.lastLine;
+}
+
+function mergeWatermarks(file: string, baseline: WatermarkStore, updates: Map<string, WatermarkEntry>): void {
+  if (!updates.size) return;
+  const current = loadWatermarks(file);
+  for (const [key, update] of updates) {
+    const committed = current.entries[key];
+    // An overlapping run may already have committed newer progress. For
+    // ambiguous ties use its signature rather than imposing an order on sizes
+    // (a replacement/checkpoint can shrink a file).
+    if (!committed || sameWatermark(committed, baseline.entries[key]) ||
+        (update.mtimeMs > committed.mtimeMs &&
+          (update.lastTimestamp ?? "") >= (committed.lastTimestamp ?? ""))) {
+      current.entries[key] = update;
+    }
+  }
+  writeJsonAtomic(file, current);
+}
+
 export async function collectSessionsAndIncidents(
   config: EvolverConfig,
   paths: EvolverPaths,
@@ -173,14 +203,10 @@ export async function collectSessionsAndIncidents(
   // With --ignore-watermarks we run against a disposable in-memory store and
   // NEVER write it back over the persisted watermarks (which would reset
   // incremental collection for every later run).
-  const workingWatermarks: WatermarkStore = ignoreWatermarks
+  const baseline: WatermarkStore = ignoreWatermarks || opts?.dryRun
     ? { schemaVersion: 1, entries: {} }
-    : structuredClone(
-        readJson<WatermarkStore>(paths.watermarksFile, {
-          schemaVersion: 1,
-          entries: {},
-        })
-      );
+    : loadWatermarks(paths.watermarksFile);
+  const watermarkUpdates = new Map<string, WatermarkEntry>();
 
   const sinceMs = opts?.since ? Date.parse(opts.since) : undefined;
   const paseoIndex =
@@ -199,33 +225,30 @@ export async function collectSessionsAndIncidents(
   const allSessions: NormalizedSession[] = [];
   const bySource: Record<string, number> = {};
 
+  const adapters = {
+    claude: [collectClaudeSessions, paths.claudeProjectsDir],
+    antigravity: [collectAntigravitySessions, paths.antigravityBrainDir],
+    dsh: [collectDshSessions, paths.dshSessionsDir],
+    opencode: [collectOpenCodeSessions, paths.opencodeDb],
+    codex: [collectCodexSessions, paths.codexSessionsDir],
+  } as const;
   for (const source of config.sources.enabled) {
-    let batch: NormalizedSession[] = [];
-    if (source === "claude") {
-      batch = collectClaudeSessions(paths.claudeProjectsDir, workingWatermarks, adapterOpts);
-    } else if (source === "antigravity") {
-      batch = collectAntigravitySessions(
-        paths.antigravityBrainDir,
-        workingWatermarks,
-        adapterOpts
-      );
-    } else if (source === "dsh") {
-      batch = collectDshSessions(paths.dshSessionsDir, workingWatermarks, adapterOpts);
-    } else if (source === "opencode") {
-      batch = await collectOpenCodeSessions(
-        paths.opencodeDb,
-        workingWatermarks,
-        adapterOpts
-      );
-    } else if (source === "codex") {
-      batch = collectCodexSessions(paths.codexSessionsDir, workingWatermarks, adapterOpts);
-    }
     bySource[source] = 0;
-    for (const raw of batch) {
-      const session = canonicalizeSession(raw, extractSkillReads);
-      if (isInternalEvolverSession(session)) continue;
-      allSessions.push(session);
-      bySource[session.source] = (bySource[session.source] ?? 0) + 1;
+    const adapter = adapters[source];
+    if (!adapter) continue;
+    const [collect, input] = adapter;
+    const localWatermarks = structuredClone(baseline);
+    try {
+      const batch = (await collect(input, localWatermarks, adapterOpts))
+        .map((raw) => canonicalizeSession(raw, extractSkillReads))
+        .filter((session) => !isInternalEvolverSession(session));
+      for (const session of batch) allSessions.push(session);
+      bySource[source] = batch.length;
+      for (const [key, update] of Object.entries(localWatermarks.entries)) {
+        if (!sameWatermark(update, baseline.entries[key])) watermarkUpdates.set(key, update);
+      }
+    } catch (error) {
+      warnings.push(`${source} adapter failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -287,38 +310,25 @@ export async function collectSessionsAndIncidents(
   const nowIso = new Date().toISOString();
 
   for (const arc of arcs) {
-    for (const sig of arc.frictionSignals) {
-      const isSample = sig.type === "SESSION_REVIEW_SAMPLE";
-      const owners = arc.sessions.filter((session) => session.frictionSignals.some((signal) =>
-        signal === sig || (!isSample && signal.type === sig.type && signal.evidenceExcerpt === sig.evidenceExcerpt)));
-      const { cwd, effectiveVersion, occurredAt, date, sources, sessionIds } =
-        resolveSignalOwnership(sig, owners, arc, nowIso, config.schedule.timezone);
-      const sampleIdentity = isSample ? ":" + sessionIds.join(",") : "";
-      const id = crypto
-        .createHash("sha256")
-        .update(`${arc.arcId}:${sig.type}:${sig.turnIndex}:${sig.summary}${sampleIdentity}`)
-        .digest("hex")
-        .slice(0, 16);
-
-      candidates.push({
-        id,
-        date,
-        arcId: arc.arcId,
-        sources,
-        sessionIds,
-        effectiveVersion,
-        signalType: sig.type,
-        severity: sig.severity,
-        summary: redactText(sig.summary, globalRedactOpts),
-        contextExcerpt: redactText(sig.evidenceExcerpt, { ...globalRedactOpts, ...incidentExcerptOptions(sig) }),
-        suspectedOverridePrincipleId: sig.suspectedOverridePrincipleId,
-        createdAt: nowIso,
-        occurredAt,
-        inferredMistakeClass: inferSignalClass(sig),
-        scope: "global",
-        projectId: match(cwd)?.id ?? null,
-        projectRoot: null,
-      });
+    for (const session of arc.sessions) {
+      for (const sig of session.frictionSignals) {
+        const identity = resolveIncidentFacts(sig, session, arc, nowIso, config.schedule.timezone);
+        candidates.push({
+          ...identity,
+          arcId: arc.arcId,
+          effectiveVersion: session.effectiveVersion,
+          signalType: sig.type,
+          severity: sig.severity,
+          summary: redactText(sig.summary, globalRedactOpts),
+          contextExcerpt: redactText(sig.evidenceExcerpt, { ...globalRedactOpts, ...incidentExcerptOptions(sig) }),
+          suspectedOverridePrincipleId: sig.suspectedOverridePrincipleId,
+          createdAt: nowIso,
+          inferredMistakeClass: inferSignalClass(sig),
+          scope: "global",
+          projectId: match(session.cwd)?.id ?? null,
+          projectRoot: null,
+        });
+      }
     }
 
     const projectSessions = new Map<ProjectEvolutionEntry, NormalizedSession[]>();
@@ -368,19 +378,12 @@ export async function collectSessionsAndIncidents(
         attributeVersion(session.startedAt, state.deployments) ?? state.manifest?.packVersion ?? null;
       const signals: FrictionSignal[] = projectPrinciples?.length
         ? detectFrictionSignals(session, projectPrinciples)
-        : session.frictionSignals.filter((signal) => arc.frictionSignals.includes(signal));
+        : session.frictionSignals;
       for (const sig of signals) {
-        const { occurredAt, date, sources, sessionIds } =
-          resolveSignalOwnership(sig, [session], arc, nowIso, config.schedule.timezone);
-        const id = crypto.createHash("sha256")
-          .update(`${project.id}:${arc.arcId}:${session.sessionId}:${sig.type}:${sig.turnIndex}:${sig.summary}`)
-          .digest("hex").slice(0, 16);
+        const identity = resolveIncidentFacts(sig, session, arc, nowIso, config.schedule.timezone);
         state.candidates.push({
-          id,
-          date,
+          ...identity,
           arcId: arc.arcId,
-          sources,
-          sessionIds,
           effectiveVersion,
           signalType: sig.type,
           severity: sig.severity,
@@ -391,7 +394,6 @@ export async function collectSessionsAndIncidents(
           }),
           suspectedOverridePrincipleId: sig.suspectedOverridePrincipleId,
           createdAt: nowIso,
-          occurredAt,
           inferredMistakeClass: inferSignalClass(sig),
           scope: "project",
           projectId: project.id,
@@ -401,26 +403,22 @@ export async function collectSessionsAndIncidents(
     }
   }
 
-  let incidents = candidates;
-  if (!opts?.dryRun) {
-    // Serialize incident dedup/append and watermark persistence against
-    // concurrent collector processes.
-    incidents = withFileLockSync(paths.lockFile, () => {
-      const accepted = persistIncidents(paths.incidentsDir, candidates);
-      if (!ignoreWatermarks) {
-        writeJsonAtomic(paths.watermarksFile, workingWatermarks);
-      }
-      return accepted;
-    });
-  }
-
-  const projectIncidents = Object.fromEntries([...projectState].map(([id, state]) => [
+  const commitProjects = () => Object.fromEntries([...projectState].map(([id, state]) => [
     id,
     opts?.dryRun || state.candidates.length === 0
       ? state.candidates
       : withFileLockSync(state.privatePaths.lockFile, () =>
           persistIncidents(state.privatePaths.incidentsDir, state.candidates)),
   ]));
+  const { incidents, projectIncidents } = opts?.dryRun
+    ? { incidents: candidates, projectIncidents: commitProjects() }
+    : withFileLockSync(paths.lockFile, () => {
+        const incidents = persistIncidents(paths.incidentsDir, candidates);
+        const projectIncidents = commitProjects();
+        // A failed incident write must leave source progress retryable.
+        if (!ignoreWatermarks) mergeWatermarks(paths.watermarksFile, baseline, watermarkUpdates);
+        return { incidents, projectIncidents };
+      });
   const byProject = Object.fromEntries(Object.entries(projectIncidents).map(([id, items]) => [id, items.length]));
 
   return {

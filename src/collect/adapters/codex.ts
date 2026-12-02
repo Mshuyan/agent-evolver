@@ -66,6 +66,75 @@ export function collectCodexSessions(
   return sessions;
 }
 
+function rolloutPayload(record: Record<string, unknown>): Record<string, unknown> {
+  return (record.payload as Record<string, unknown> | undefined) ?? record;
+}
+
+function rolloutMessage(record: Record<string, unknown>): Pick<NormalizedTurn, "role" | "text"> | undefined {
+  const payload = rolloutPayload(record);
+  if (record.type === "response_item" && payload.type === "message") {
+    if (payload.role === "user" || payload.role === "assistant") {
+      return { role: payload.role, text: extractText(payload.content) };
+    }
+  } else if (record.type === "event_msg" && (payload.type === "user_message" || payload.type === "agent_message")) {
+    return {
+      role: payload.type === "user_message" ? "user" : "assistant",
+      text: extractText(payload.message ?? payload.text),
+    };
+  }
+  return undefined;
+}
+
+/** Pair mirrors one-to-one; an unmatched event is still a real message. */
+function mirroredEventIndexes(records: Array<Record<string, unknown>>): Set<number> {
+  const events = new Map<string, number[]>();
+  const responses: Array<{ index: number; key: string }> = [];
+  for (const [index, record] of records.entries()) {
+    const message = rolloutMessage(record);
+    if (!message?.text.trim()) continue;
+    const key = JSON.stringify([message.role, message.text.normalize("NFC").trim().replace(/\s+/g, " ")]);
+    if (record.type === "event_msg") {
+      const matches = events.get(key) ?? [];
+      matches.push(index);
+      events.set(key, matches);
+    } else {
+      responses.push({ index, key });
+    }
+  }
+  const mirrored = new Set<number>();
+  for (const { index, key } of responses) {
+    let closest: number | undefined;
+    for (const event of events.get(key) ?? []) {
+      if (!mirrored.has(event) && (closest === undefined || Math.abs(event - index) < Math.abs(closest - index))) {
+        closest = event;
+      }
+    }
+    if (closest !== undefined) mirrored.add(closest);
+  }
+  return mirrored;
+}
+
+function decodeToolInput(raw: unknown): unknown {
+  if (typeof raw !== "string") return raw;
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return raw; // apply_patch-style input can be raw patch text.
+  }
+}
+
+function toolOutputFailed(payload: Record<string, unknown>, output: string): boolean {
+  const decoded = decodeToolInput(payload.output);
+  const envelope = decoded && typeof decoded === "object" ? decoded as Record<string, unknown> : {};
+  if (payload.is_error === true || envelope.is_error === true) return true;
+  const exitCode = payload.exit_code ?? payload.exitCode ?? envelope.exit_code ?? envelope.exitCode ??
+    /(?:exit code|exited with code)[:\s]+(-?\d+)\b/i.exec(output)?.[1];
+  if (typeof exitCode === "number" || (typeof exitCode === "string" && /^-?\d+$/.test(exitCode))) {
+    return Number(exitCode) !== 0;
+  }
+  return /^(?:(?:Error|FATAL):(?![ \t]*none[ \t]*\r?$)|Traceback\b|Command failed\b|Permission denied\b|apply_patch verification failed\b)/im.test(output);
+}
+
 function parseCodexRollout(
   filePath: string,
   paseoIndex?: AdapterOptions["paseoIndex"]
@@ -76,20 +145,14 @@ function parseCodexRollout(
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
-      objs.push(JSON.parse(trimmed) as Record<string, unknown>);
+      const value = JSON.parse(trimmed) as Record<string, unknown> | null;
+      if (value && typeof value === "object" && !Array.isArray(value)) objs.push(value);
     } catch {
       // Skip malformed line
     }
   }
 
-  // A rollout may carry BOTH response_item messages and event_msg mirrors of
-  // the same conversation. Prefer response_item; only fall back to event_msg
-  // when no response_item message exists, so turns are never double-counted.
-  const hasResponseItemMessage = objs.some((o) => {
-    if (o.type !== "response_item") return false;
-    const p = o.payload as Record<string, unknown> | undefined;
-    return p?.type === "message" && (p.role === "user" || p.role === "assistant");
-  });
+  const mirroredEvents = mirroredEventIndexes(objs);
 
   const agentIdMap = agentIdToSessionIdFromIndex(paseoIndex);
   let sessionId = path.basename(filePath, ".jsonl");
@@ -101,13 +164,13 @@ function parseCodexRollout(
   const callById = new Map<string, ToolEvent>();
   const refIds = new Set<string>();
 
-  for (const obj of objs) {
+  for (const [index, obj] of objs.entries()) {
     const ts = obj.timestamp ? normalizeTimestamp(obj.timestamp) : "";
     if (ts && (!startedAt || ts < startedAt)) startedAt = ts;
     if (ts && (!endedAt || ts > endedAt)) endedAt = ts;
 
     const type = typeof obj.type === "string" ? obj.type : "";
-    const payload = (obj.payload as Record<string, unknown> | undefined) ?? obj;
+    const payload = rolloutPayload(obj);
 
     if (type === "session_meta") {
       if (typeof payload.id === "string") sessionId = payload.id;
@@ -115,33 +178,23 @@ function parseCodexRollout(
       if (typeof payload.model === "string") model = payload.model;
     } else if (type === "turn_context") {
       if (typeof payload.model === "string" && payload.model) model = payload.model;
-    } else if (type === "response_item") {
+    } else if (type === "response_item" || type === "event_msg") {
+      if (mirroredEvents.has(index)) continue;
+      const message = rolloutMessage(obj);
+      if (message?.text) {
+        for (const r of extractReferencedSessionIds(message.text, sessionId, agentIdMap)) refIds.add(r);
+        turns.push({
+          ...message,
+          index: turns.length,
+          timestamp: ts || startedAt || new Date(0).toISOString(),
+          toolCalls: [],
+        });
+      }
+      if (type !== "response_item") continue;
       const pType = typeof payload.type === "string" ? payload.type : "";
-      if (pType === "message") {
-        const role = payload.role;
-        if (role !== "user" && role !== "assistant") continue;
-        const text = extractText(payload.content);
-        for (const r of extractReferencedSessionIds(text, sessionId, agentIdMap)) refIds.add(r);
-        if (text) {
-          turns.push({
-            index: turns.length,
-            role,
-            timestamp: ts || startedAt || new Date(0).toISOString(),
-            text,
-            toolCalls: [],
-          });
-        }
-      } else if (pType === "function_call") {
+      if (pType === "function_call" || pType === "custom_tool_call") {
         const callId = typeof payload.call_id === "string" ? payload.call_id : undefined;
-        let args: unknown = payload.arguments;
-        if (typeof payload.arguments === "string") {
-          try {
-            args = JSON.parse(payload.arguments);
-          } catch {
-            // apply_patch-style arguments are raw patch text, not JSON.
-            args = payload.arguments;
-          }
-        }
+        const args = decodeToolInput(payload.input ?? payload.arguments ?? payload.patch);
         const te: ToolEvent = {
           callId,
           name: typeof payload.name === "string" ? payload.name : "tool",
@@ -162,38 +215,13 @@ function parseCodexRollout(
             toolCalls: [te],
           });
         }
-      } else if (pType === "function_call_output") {
+      } else if (pType === "function_call_output" || pType === "custom_tool_call_output") {
         const callId = typeof payload.call_id === "string" ? payload.call_id : undefined;
         const output = typeof payload.output === "string" ? payload.output : extractText(payload.output);
-        const isErr = !/(?:exit code|exited with code)[:\s]+0\b/i.test(output) &&
-          (/(?:exit code|exited with code)[:\s]+[1-9]\d*/i.test(output) ||
-            /^(?:Error|FATAL|Traceback|Command failed|Permission denied):(?![ \t]*none[ \t]*$)/im.test(output));
         const existing = callId ? callById.get(callId) : undefined;
         if (existing) {
-          if (isErr) existing.isError = true;
+          if (toolOutputFailed(payload, output)) existing.isError = true;
           if (output) existing.outputPreview = output.slice(0, 300);
-        }
-      }
-    } else if (type === "event_msg") {
-      // Skip mirror messages when response_item already supplied the turns.
-      if (hasResponseItemMessage) continue;
-      const pType = typeof payload.type === "string" ? payload.type : "";
-      if (pType === "user_message" || pType === "agent_message") {
-        const text =
-          typeof payload.message === "string"
-            ? payload.message
-            : typeof payload.text === "string"
-              ? payload.text
-              : "";
-        if (text) {
-          for (const r of extractReferencedSessionIds(text, sessionId, agentIdMap)) refIds.add(r);
-          turns.push({
-            index: turns.length,
-            role: pType === "user_message" ? "user" : "assistant",
-            timestamp: ts || startedAt || new Date(0).toISOString(),
-            text,
-            toolCalls: [],
-          });
         }
       }
     } else if (obj.role === "user" || obj.role === "assistant") {

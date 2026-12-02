@@ -1,7 +1,7 @@
 import fs from "node:fs";
-import type { EvolverConfig, RunnerSpec } from "../types.js";
+import type { EvolverConfig, ReviewerFeedback, RunnerSpec } from "../types.js";
 import { execCliSync } from "../utils/proc.js";
-import { acceptLintRepair, buildLintRepairPrompt, parseEvolutionProposal, type LintRepairContext } from "./prompts.js";
+import { acceptLintRepair, buildLintRepairPrompt, parseEvolutionProposal, parseReviewerFeedback, type LintRepairContext } from "./prompts.js";
 
 export interface RunnerExecutionOptions {
   mockHandler?: (prompt: string) => string;
@@ -203,6 +203,31 @@ export async function invokeReviewer(
   if (!spec) return null;
   const output = await invokeRunner(spec, prompt, opts);
   return { output, runnerUsed: runnerLabel(spec) };
+}
+
+/** A configured independent reviewer must explicitly approve without blockers. */
+export async function runReviewerGate(
+  config: EvolverConfig,
+  buildPrompt: () => string,
+  opts?: RunnerExecutionOptions
+): Promise<ReviewerFeedback | null> {
+  if (!config.runner.reviewer) return null;
+  let phase = "invocation";
+  try {
+    const review = await invokeReviewer(config, buildPrompt(), opts);
+    if (!review) throw new Error("Configured reviewer returned no result");
+    phase = "response validation";
+    const feedback = parseReviewerFeedback(review.output);
+    if (feedback.approved && feedback.blockingIssues.length === 0) return feedback;
+    return {
+      ...feedback,
+      approved: false,
+      blockingIssues: feedback.blockingIssues.length ? feedback.blockingIssues : ["Reviewer did not explicitly approve publication"],
+    };
+  } catch {
+    // Runner errors can contain prompt arguments or raw model output.
+    return { approved: false, blockingIssues: [`Reviewer ${phase} failed`], warnings: [], notes: "Failed closed" };
+  }
 }
 
 /** One repair request, with the same parsing/fallback rules as the original run. */

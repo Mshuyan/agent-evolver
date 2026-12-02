@@ -1,13 +1,14 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { Modal, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Text } from "react-native";
 import { evolverConfigSaveRpc, evolverProjectRpc, projectDetailsSchema, projectListEntrySchema, type WorkspaceChoice } from "../../shared/contracts.ts";
 import { choice, Confirm, JsonText, message, queryRoot, useAction, type Theme } from "./common.tsx";
 import type { z } from "zod";
 
 type Entry = z.infer<typeof projectListEntrySchema>;
+type ReviewSelection = { path: string; digest: string };
 type Dialog = { kind: "detail" | "rollback" | "uninstall"; project: Entry };
 const modes = [{ value: "review", label: "审校后应用" }, { value: "auto", label: "自动应用" }] as const;
 
@@ -22,8 +23,10 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
   const [publishMode, setMode] = useState<"review" | "auto">("review");
   const [syncClaudeProjectRules, setClaude] = useState(false);
   const [syncSkills, setSkills] = useState(true);
+  const [keepDefaultScope, setKeepDefaultScope] = useState(false);
   const [dialog, setDialog] = useState<Dialog | null>(null);
-  const [review, setReview] = useState("");
+  const [review, setReview] = useState<ReviewSelection | null>(null);
+  const [confirmReview, setConfirmReview] = useState(false);
   const [snapshot, setSnapshot] = useState("");
   const [reason, setReason] = useState("");
   const [keepConfig, setKeep] = useState(false);
@@ -39,15 +42,25 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
   });
   const result = projectDetailsSchema.safeParse(details.data?.data);
   const detail = result.success ? result.data : null;
-  const pending = detail?.pendingReviews ?? [];
+  const pending = detail?.reviewSummaries ?? [];
   const snapshots = detail?.snapshots ?? [];
-  const currentReview = pending.includes(review) ? review : pending.at(-1) ?? "";
-  const selectedReview = detail?.reviewSummaries?.find((item) => item.path === currentReview);
+  const selectedReview = review && pending.find((item) => item.path === review.path && item.contentSha256 === review.digest);
+  useEffect(() => {
+    if (review && !selectedReview) {
+      setReview(null);
+      setConfirmReview(false);
+    }
+  }, [review, selectedReview]);
   const currentSnapshot = snapshots.includes(snapshot) ? snapshot : "";
   const action = useAction(rpc, {
     host,
     success: (data) => data.message,
-    after: (data) => { if (data.ok && dialog?.kind !== "detail") setDialog(null); },
+    after: (data) => {
+      if (!data.ok) return;
+      setConfirmReview(false);
+      setReview(null);
+      if (dialog?.kind !== "detail") setDialog(null);
+    },
   });
   const projects = projectListEntrySchema.array().safeParse(list.data?.data);
   const work = workspaces.find((item) => item.workspaceId === workspaceId);
@@ -55,7 +68,8 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
   const disabled = !cliReady || action.isPending;
 
   const open = (kind: Dialog["kind"], project: Entry) => {
-    setReview("");
+    setReview(null);
+    setConfirmReview(false);
     setSnapshot("");
     setReason("");
     setKeep(false);
@@ -76,8 +90,9 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
         <SettingsSelect<typeof publishMode> label="发布模式" value={publishMode} options={modes} onValueChange={setMode} disabled={disabled} />
         <SettingsSwitch label="同步 Claude 项目规则" value={syncClaudeProjectRules} onValueChange={setClaude} disabled={disabled} />
         <SettingsSwitch label="同步项目技能" value={syncSkills} onValueChange={setSkills} disabled={disabled} />
+        <SettingsSwitch label="保留当前默认进化范围" value={keepDefaultScope} onValueChange={setKeepDefaultScope} disabled={disabled} />
         <SettingsAction label="注册项目并初始化独立方法论" actionLabel={action.isPending ? "处理中…" : "启用项目"}
-          onPress={() => action.mutate({ action: "enable", dir: rootPath, name: name.trim() || undefined, publishMode, syncClaudeProjectRules, syncSkills })}
+          onPress={() => action.mutate({ action: "enable", dir: rootPath, name: name.trim() || undefined, publishMode, syncClaudeProjectRules, syncSkills, keepDefaultScope })}
           disabled={disabled || !rootPath} />
       </SettingsCard>
     </SettingsSection>
@@ -131,13 +146,19 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
           <SettingsSection title="待审校">
             <SettingsCard>
               {pending.length === 0 ? <SettingsRow label="暂无待审校记录" /> : <>
-                <SettingsSelect label="待审校版本" value={currentReview} options={pending.map((file) => ({ value: file,
-                  label: detail.reviewSummaries?.find((item) => item.path === file)?.version ?? labelPath(file) }))}
-                  onValueChange={setReview} disabled={action.isPending} />
-                <SettingsRow label="审校摘要" hint={selectedReview?.summary ?? "该记录未提供摘要。"} />
-                {selectedReview?.principles.map((item, i) => <SettingsRow key={i} label={item.id + " · " + item.action} hint={item.title} />)}
+                <SettingsSelect label="待审校版本" value={selectedReview?.path ?? ""} options={[
+                  { value: "", label: "请选择评审" },
+                  ...pending.filter((item) => item.contentSha256).map((item) => ({ value: item.path, label: labelPath(item.path) })),
+                ]} onValueChange={(file) => {
+                  const chosen = pending.find((item) => item.path === file);
+                  setReview(chosen?.contentSha256 ? { path: file, digest: chosen.contentSha256 } : null);
+                  setConfirmReview(false);
+                }} disabled={action.isPending || details.isFetching || confirmReview} />
+                {pending.some((item) => !item.contentSha256) && <SettingsRow label="部分评审缺少内容摘要" hint="请用新版核心重新生成评审。" />}
+                {selectedReview && <SettingsRow label="审校摘要" hint={selectedReview.summary ?? "该记录未提供摘要。"} />}
+                {selectedReview && selectedReview.principles.map((item, i) => <SettingsRow key={i} label={item.id + " · " + item.action} hint={item.title} />)}
                 <SettingsAction label="应用所选审校结果到项目" actionLabel={action.isPending ? "应用中…" : "审批应用 (Apply)"}
-                  onPress={() => action.mutate({ action: "apply", dirOrId: dialog.project.id, reviewPath: currentReview })} disabled={action.isPending || details.isFetching} />
+                  onPress={() => setConfirmReview(true)} disabled={!selectedReview || action.isPending || details.isFetching || Boolean(details.error)} />
               </>}
             </SettingsCard>
           </SettingsSection>
@@ -152,6 +173,11 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
       </Modal.Content>
     </Modal>}
 
+    {dialog?.kind === "detail" && confirmReview && review && selectedReview && <Confirm title="确认审批应用项目版本"
+      note={"将把 " + (selectedReview.version ?? labelPath(review.path)) + " 应用到「" + dialog.project.name + "」。"}
+      busy={action.isPending} disabled={details.isFetching || Boolean(details.error)}
+      onClose={() => setConfirmReview(false)}
+      onConfirm={() => action.mutate({ action: "apply", dirOrId: dialog.project.id, reviewPath: review.path, expectedDigest: review.digest })} />}
     {dialog?.kind === "rollback" && <Confirm title="确认回滚项目版本" note={"将恢复「" + dialog.project.name + "」的历史快照。"}
       busy={action.isPending} disabled={details.isFetching || !snapshots.length} onClose={() => setDialog(null)}
       onConfirm={() => action.mutate({ action: "rollback", dirOrId: dialog.project.id, toVersion: currentSnapshot || undefined, reason: reason.trim() || undefined })}>

@@ -487,6 +487,21 @@ test("promote graduates probation P-VERF-03 to active preserving the CORE card",
     const corePath = path.join(paths.defaultPackRepo, "CORE.md");
     const coreBefore = fs.readFileSync(corePath, "utf8");
     const cardsBefore = parseCoreSections(coreBefore).cards;
+    const today = formatDateInTimezone(new Date(), config.schedule.timezone);
+    const deployment = new Date(Date.now() - 3 * 86400_000).toISOString();
+    appendJsonl(paths.deploymentsFile, {
+      version: "1.0.0", host: os.hostname(), deployedAt: deployment, targets: [],
+    });
+    const now = new Date().toISOString();
+    for (let i = 0; i < config.rollback.windowMinSessions; i++) {
+      appendJsonl(path.join(paths.incidentsDir, today + ".jsonl"), {
+        id: "clean-context-" + i, date: today, arcId: "clean-context-" + i,
+        sources: ["claude"], sessionIds: ["exposed-session-" + i], effectiveVersion: "1.0.0",
+        signalType: "MANUAL_RECORD", severity: "normal", inferredMistakeClass: "unrelated-mistake",
+        summary: "Unrelated document issue", contextExcerpt: "Unrelated document issue",
+        occurredAt: now, createdAt: now,
+      } satisfies RedactedIncident);
+    }
 
     const res = await runEvolve(config, paths, {
       mode: "daily",
@@ -494,6 +509,7 @@ test("promote graduates probation P-VERF-03 to active preserving the CORE card",
       mockHandler: () => PROMOTE_PROPOSAL,
     });
 
+    assert.equal(res.scorecard?.verdicts.find(({ principleId }) => principleId === "P-VERF-03")?.verdict, "promote");
     assert.equal(res.action, "published");
     assert.equal(res.newVersion, "1.0.1");
     const manifest = readManifest(paths.defaultPackRepo);

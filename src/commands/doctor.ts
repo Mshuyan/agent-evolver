@@ -275,7 +275,7 @@ export async function runDoctor(
           continue;
         }
         if (!fs.existsSync(resolveProjectRepoPaths(entry.rootPath).manifestFile)) continue;
-        const lint = lintProjectPack(entry.rootPath, { extraDenylist: config.redaction.denylistPatterns });
+        const lint = lintProjectPack(entry.rootPath, { layout: "live", extraDenylist: config.redaction.denylistPatterns });
         if (!lint.ok) {
           warnings.push(label + ": " + lint.issues.filter((issue) => issue.severity === "error")
             .map((issue) => "[" + issue.code + "] " + issue.file + " " + issue.message).join("; "));

@@ -84,6 +84,11 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
   const manualTag = tags.length ? selectedTag : tag.trim();
   const score = status?.latestScorecard;
   const pendingReviews = inspect.data?.ok ? inspect.data.pendingReviews : [];
+  const selectedReviewCurrent = Boolean(selectedReview?.contentSha256 && pendingReviews.some((review) =>
+    review.reviewArtifactPath === selectedReview.reviewArtifactPath && review.contentSha256 === selectedReview.contentSha256));
+  useEffect(() => {
+    if (selectedReview && !selectedReviewCurrent) selectReview(null);
+  }, [selectedReview, selectedReviewCurrent]);
   const refreshInspection = () => { void inspect.refetch(); };
 
   return <>
@@ -140,8 +145,9 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
           label={reviewActions[change.action] + " · " + change.id + (change.title ? " · " + change.title : "")}
           hint={change.actionText || undefined} />)}
         {!review.proposal.principleChanges.length && <SettingsRow label="此版本未直接修改原则" />}
+        {!review.contentSha256 && <SettingsRow label="缺少内容摘要" hint="请用新版核心重新生成评审。" />}
         <SettingsAction label="确认后发布此评审并同步" actionLabel="审批发布全局版本 (Apply)"
-          disabled={disabled || inspect.isFetching || Boolean(inspect.error)}
+          disabled={disabled || inspect.isFetching || Boolean(inspect.error) || !review.contentSha256}
           onPress={() => { approve.reset(); selectReview(review); }} />
       </SettingsCard>)}
       {(approve.data || approve.error) && <SettingsCard>
@@ -188,15 +194,17 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
     {selectedReview && <Confirm title="确认审批发布全局版本"
       note={"将发布 " + selectedReview.version + "（" + selectedReview.date + "）并同步到已启用目标。是否提交、打标签或推送，取决于核心发布配置。"}
       busy={approve.isPending} onClose={() => selectReview(null)}
-      disabled={disabled || inspect.isFetching || Boolean(inspect.error) ||
-        !pendingReviews.some((review) => review.reviewArtifactPath === selectedReview.reviewArtifactPath)}
-      onConfirm={() => approve.mutate({ reviewPath: selectedReview.reviewArtifactPath }, {
+      disabled={disabled || inspect.isFetching || Boolean(inspect.error) || !selectedReviewCurrent}
+      onConfirm={() => {
+        if (!selectedReviewCurrent || !selectedReview.contentSha256) return;
+        approve.mutate({ reviewPath: selectedReview.reviewArtifactPath, expectedDigest: selectedReview.contentSha256 }, {
         onSettled: () => {
           for (const section of ["status", "inspect", "logs"]) {
             void cache.invalidateQueries({ queryKey: [...queryRoot(host), section] });
           }
         },
-      })}>
+        });
+      }}>
       {(approve.data?.error || approve.error) && <Result label="审批未确认完成"
         error={approve.data?.error ?? message(approve.error)} />}
     </Confirm>}

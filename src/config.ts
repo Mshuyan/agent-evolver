@@ -158,48 +158,11 @@ export function loadConfig(paths: EvolverPaths): EvolverConfig {
     );
   }
 
-  // Merge over static defaults without re-running runner detection probes.
-  const defaults = createDefaultConfig(paths, { detectRunner: false });
-  return {
-    ...defaults,
-    ...loaded,
-    pack: { ...defaults.pack, ...loaded.pack },
-    sources: {
-      ...defaults.sources,
-      ...loaded.sources,
-      arcStitching: {
-        ...defaults.sources.arcStitching,
-        ...loaded.sources?.arcStitching,
-      },
-    },
-    targets: { ...defaults.targets, ...loaded.targets },
-    runner: {
-      primary: { ...defaults.runner.primary, ...loaded.runner?.primary },
-      fallback: loaded.runner?.fallback === undefined ? defaults.runner.fallback : loaded.runner.fallback,
-      reviewer: loaded.runner?.reviewer === undefined ? defaults.runner.reviewer : loaded.runner.reviewer,
-    },
-    schedule: { ...defaults.schedule, ...loaded.schedule },
-    publish: { ...defaults.publish, ...loaded.publish },
-    rollback: { ...defaults.rollback, ...loaded.rollback },
-    redaction: {
-      ...defaults.redaction,
-      ...loaded.redaction,
-      globalDenylistPatterns: loaded.redaction?.globalDenylistPatterns ?? [],
-    },
-    paseo: { ...defaults.paseo, ...loaded.paseo },
-    projects: {
-      defaultScope:
-        loaded.projects?.defaultScope ?? DEFAULT_PROJECTS_CONFIG.defaultScope,
-      registered: Array.isArray(loaded.projects?.registered)
-        ? loaded.projects.registered
-        : [],
-      crossProjectPromoteMinProjects:
-        typeof loaded.projects?.crossProjectPromoteMinProjects === "number" &&
-        Number.isFinite(loaded.projects.crossProjectPromoteMinProjects)
-          ? loaded.projects.crossProjectPromoteMinProjects
-          : DEFAULT_PROJECTS_CONFIG.crossProjectPromoteMinProjects,
-    },
-  };
+  try {
+    return mergeConfigPatch(loaded, createDefaultConfig(paths, { detectRunner: false }), "", "load") as EvolverConfig;
+  } catch (error) {
+    throw new Error("Failed to load agent-evolver config: " + (error as Error).message);
+  }
 }
 
 export function saveConfig(paths: EvolverPaths, config: EvolverConfig): void {
@@ -240,20 +203,6 @@ export function parseRunnerSpec(spec: string, current?: RunnerSpec | null): Runn
   };
 }
 
-const KNOWN_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([
-  "schemaVersion",
-  "pack",
-  "sources",
-  "targets",
-  "runner",
-  "schedule",
-  "publish",
-  "rollback",
-  "redaction",
-  "paseo",
-  "projects",
-]);
-
 const VALID_SCOPES: ReadonlySet<EvolutionScope> = new Set([
   "global",
   "project",
@@ -268,7 +217,8 @@ export const VALID_TARGET_NAMES: ReadonlySet<string> = new Set<TargetName>([
 ]);
 
 type PatchObject = Record<string, unknown>;
-type PatchField = (value: unknown, current: unknown, key: string) => unknown;
+type ConfigAccess = "patch" | "load";
+type PatchField = (value: unknown, current: unknown, key: string, access?: ConfigAccess) => unknown;
 type PatchFields = Record<string, PatchField>;
 
 function isPlainObject(value: unknown): value is PatchObject {
@@ -282,14 +232,16 @@ function field(expected: string, valid: (value: unknown) => boolean): PatchField
   };
 }
 
-function object(fields: PatchFields): PatchField {
-  return (value, current, key) => {
-    if (!isPlainObject(value)) throw new Error("Invalid " + (key || "config patch") + ": expected a JSON object");
+function object(fields: PatchFields, persisted: PatchFields = {}): PatchField {
+  return (value, current, key, access = "patch") => {
+    if (!isPlainObject(value)) throw new Error("Invalid " + (key || "config patch") + ": expected a JSON object section");
     const merged: PatchObject = isPlainObject(current) ? { ...current } : {};
     for (const [name, item] of Object.entries(value)) {
       const fullKey = key ? key + "." + name : name;
-      if (!Object.hasOwn(fields, name)) throw new Error("Unknown or disallowed config patch key: " + fullKey);
-      merged[name] = fields[name]!(item, merged[name], fullKey);
+      const validate = Object.hasOwn(fields, name) ? fields[name] :
+        access === "load" && Object.hasOwn(persisted, name) ? persisted[name] : undefined;
+      if (!validate) throw new Error("Unknown or disallowed config patch key: " + fullKey);
+      merged[name] = validate(item, merged[name], fullKey, access);
     }
     return merged;
   };
@@ -308,7 +260,7 @@ const listOf = (allowed?: ReadonlySet<string>) => field(
   (v) => Array.isArray(v) && v.every((item) => typeof item === "string" && (!allowed || allowed.has(item))),
 );
 const nullable = (validate: PatchField): PatchField =>
-  (value, current, key) => value === null ? null : validate(value, current, key);
+  (value, current, key, access) => value === null ? null : validate(value, current, key, access);
 
 const runnerFields = {
   adapter: oneOf(VALID_ADAPTERS),
@@ -329,8 +281,25 @@ const runnerField: PatchField = (value, current, key) => {
   return merged;
 };
 
+const projectEntryFields = {
+  id: stringField, name: stringField, rootPath: stringField, enabled: booleanField,
+  publishMode: oneOf(["auto", "review"]), syncClaudeProjectRules: booleanField,
+  syncSkills: booleanField, createdAt: stringField,
+};
+const projectEntry = object(projectEntryFields);
+const registeredProjects: PatchField = (value, _current, key) => {
+  if (!Array.isArray(value)) throw new Error("Invalid " + key + ": expected an array");
+  return value.map((item, i) => {
+    const entry = projectEntry(item, undefined, key + "." + i) as PatchObject;
+    for (const name of Object.keys(projectEntryFields)) {
+      if (!Object.hasOwn(entry, name)) throw new Error("Missing " + key + "." + i + "." + name);
+    }
+    return entry;
+  });
+};
+
 const mergeConfigPatch = object({
-  pack: object({ remoteUrl: nullable(stringField), branch: stringField, syncTtlHours: atLeastOne }),
+  pack: object({ remoteUrl: nullable(stringField), branch: stringField, syncTtlHours: atLeastOne }, { localRepo: stringField }),
   sources: object({
     enabled: listOf(VALID_SOURCE_NAMES),
     autoDetect: booleanField,
@@ -350,8 +319,8 @@ const mergeConfigPatch = object({
   projects: object({
     defaultScope: oneOf(VALID_SCOPES),
     crossProjectPromoteMinProjects: field("an integer >= 1", (v) => typeof v === "number" && Number.isInteger(v) && v >= 1),
-  }),
-});
+  }, { registered: registeredProjects }),
+}, { schemaVersion: atLeastOne });
 
 export function applyConfigPatch(config: EvolverConfig, patchJson: string): EvolverConfig {
   let patch: unknown;
@@ -360,6 +329,10 @@ export function applyConfigPatch(config: EvolverConfig, patchJson: string): Evol
   } catch {
     throw new Error("Invalid --patch: expected valid JSON");
   }
+  return applyValidatedPatch(config, patch);
+}
+
+function applyValidatedPatch(config: EvolverConfig, patch: unknown): EvolverConfig {
   if (isPlainObject(patch) && isPlainObject(patch.projects) && Object.hasOwn(patch.projects, "registered")) {
     throw new Error("Cannot patch projects.registered; use the project commands instead");
   }
@@ -383,65 +356,13 @@ export function setConfigByDotPath(
   dotPath: string,
   rawValue: string
 ): EvolverConfig {
-  const parts = dotPath.split(".").filter(Boolean);
-  if (parts.length === 0) throw new Error("Empty config key");
-  if (!KNOWN_TOP_LEVEL_KEYS.has(parts[0]!)) {
-    throw new Error(
-      `Unknown config key "${parts[0]}" in "${dotPath}". ` +
-        `Allowed top-level keys: ${[...KNOWN_TOP_LEVEL_KEYS].join(", ")}`
-    );
-  }
-
-  const clone = structuredClone(config) as unknown as Record<string, unknown>;
-  let cursor: Record<string, unknown> = clone;
-  for (let i = 0; i < parts.length - 1; i++) {
-    const key = parts[i]!;
-    const next = cursor[key];
-    if (!next || typeof next !== "object" || Array.isArray(next)) {
-      throw new Error(`Invalid config path: ${dotPath}`);
-    }
-    cursor = next as Record<string, unknown>;
-  }
-
-  const leaf = parts[parts.length - 1]!;
-  const fullPath = parts.join(".");
-  const parsed = LIST_VALUE_PATHS.has(fullPath)
-    ? parseListValue(rawValue, fullPath)
+  const parts = dotPath.split(".");
+  if (parts.some((part) => !part)) throw new Error("Invalid config path: " + dotPath);
+  const parsed = LIST_VALUE_PATHS.has(dotPath)
+    ? parseListValue(rawValue, dotPath)
     : parseCliValue(rawValue);
-
-  if (fullPath === "projects.defaultScope") {
-    if (typeof parsed !== "string" || !VALID_SCOPES.has(parsed as EvolutionScope)) {
-      throw new Error(
-        `Invalid projects.defaultScope "${String(parsed)}". Allowed: global, project, all`
-      );
-    }
-  } else if (fullPath === "projects.crossProjectPromoteMinProjects") {
-    if (
-      typeof parsed !== "number" ||
-      !Number.isInteger(parsed) ||
-      parsed < 1
-    ) {
-      throw new Error(
-        `Invalid projects.crossProjectPromoteMinProjects "${String(parsed)}". Must be an integer >= 1`
-      );
-    }
-  }
-
-  const currentValue = cursor[leaf];
-  if (
-    currentValue !== null &&
-    typeof currentValue === "object" &&
-    !Array.isArray(currentValue) &&
-    (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
-  ) {
-    throw new Error(
-      `Config key "${dotPath}" is an object section; refusing to overwrite it ` +
-        `with a scalar or array value. Provide a JSON object instead.`
-    );
-  }
-
-  cursor[leaf] = parsed;
-  return clone as unknown as EvolverConfig;
+  const patch = parts.reduceRight<unknown>((value, part) => ({ [part]: value }), parsed);
+  return applyValidatedPatch(config, patch);
 }
 
 /** Canonical alias of {@link setConfigByDotPath}. */

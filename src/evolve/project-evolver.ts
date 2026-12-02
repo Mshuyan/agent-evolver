@@ -10,6 +10,7 @@ import {
   applyProjectChangesToStaging,
   createInitialProjectManifest,
   extractProjectBlockBody,
+  fingerprintProjectPack,
   lintProjectPack,
   listProjectSnapshots,
   PROJECT_HARD_MAX_BYTES,
@@ -73,13 +74,15 @@ import {
 } from "./eval.js";
 import {
   buildBudgetedEvolutionPrompt,
+  buildBudgetedPrompt,
   compactCandidatesForPrompt,
   formatIncidentSelectionSummary,
   GLOBAL_ELEVATION_CRITERIA,
   parseEvolutionProposal,
-  parseReviewerFeedback,
+  summarizeReviewerEvidence,
 } from "./prompts.js";
-import { invokeReviewer, runLintRepair, runWithOptionalFallback } from "./runners.js";
+import { runLintRepair, runReviewerGate, runWithOptionalFallback } from "./runners.js";
+import type { RedactOptions } from "../collect/redactor.js";
 
 export interface ProjectEvalOptions {
   config: EvolverConfig;
@@ -264,12 +267,12 @@ export interface ProjectReviewerPromptContext {
   scorecard: VersionScorecard;
   incidents?: RedactedIncident[];
   candidates?: CandidateItem[];
+  redactOpts?: RedactOptions;
 }
 
 export function buildProjectReviewerPrompt(ctx: ProjectReviewerPromptContext): string {
-  const incidents = ctx.incidents ?? [];
-  const candidates = compactCandidatesForPrompt(ctx.candidates ?? []);
-  return buildBudgetedEvolutionPrompt(incidents, (selected, data) => [
+  const evidence = summarizeReviewerEvidence(ctx.incidents, ctx.candidates, ctx.redactOpts);
+  return buildBudgetedPrompt((data) => [
     "# 项目演进独立红队评审\n" + INTERNAL_EVOLVER_MARKER,
     PROJECT_CONTENT_POLICY,
     PROJECT_EVIDENCE_POLICY,
@@ -279,8 +282,8 @@ export function buildProjectReviewerPrompt(ctx: ProjectReviewerPromptContext): s
     "## 变更前宪章\n" + data.text(ctx.currentCore),
     "## 暂存宪章\n" + data.text(ctx.stagedCore),
     "## 暂存清单\n" + data.json(ctx.stagedManifest),
-    "## 事件证据\n" + formatIncidentSelectionSummary(incidents, selected.length) + "\n" + JSON.stringify(selected),
-    "## 候选及评分依据\n" + data.json(candidates) + "\n" + data.json(ctx.scorecard),
+    "## 脱敏事件证据\n" + data.json(evidence.incidents),
+    "## 脱敏候选及评分依据\n" + data.json(evidence.candidates) + "\n" + data.json(ctx.scorecard),
     "## 提案\n" + data.json(ctx.proposal),
     '仅输出 JSON {"approved": false, "blockingIssues": [], "warnings": [], "notes": ""}。',
   ].join("\n\n"));
@@ -457,20 +460,28 @@ async function runProjectEvolveInner(
   };
   if (!opts.dryRun) persistHardenSuggestions(privatePaths, scorecard);
 
+  const base = fingerprintProjectPack(project);
+  const assertCurrentBase = () => {
+    if (fingerprintProjectPack(project).fingerprint !== base.fingerprint) {
+      throw new Error("Project pack changed during evolution. Run evolution again against the current pack.");
+    }
+  };
   const manifest = optionalManifest(project);
   const rollback = scorecard.rollbackDecision;
-  const lintOptions = { extraDenylist: config.redaction.denylistPatterns };
+  const lintOptions = { extraDenylist: config.redaction.denylistPatterns, layout: "staged" as const };
   if (rollback.shouldRollback && project.publishMode === "auto" && !opts.dryRun) {
-    const restored = rollbackProjectFromSnapshot(project, privatePaths, {
-      toVersion: rollback.targetVersion ?? undefined,
-      reason: rollback.reason,
-      ...lintOptions,
-    });
-    withFileLockSync(privatePaths.lockFile, () => {
+    const restored = withFileLockSync(privatePaths.lockFile, () => {
+      assertCurrentBase();
+      const result = rollbackProjectFromSnapshot(project, privatePaths, {
+        toVersion: rollback.targetVersion ?? undefined,
+        reason: rollback.reason,
+        ...lintOptions,
+      });
       saveCandidates(privatePaths.candidatesFile, returnPrinciplesToIncubator(
         loadCandidates(privatePaths.candidatesFile), rollback.offendingPrincipleIds,
-        rollback.reason, date, manifest?.principles
+        rollback.reason, date, manifest?.principles, new Date().toISOString(),
       ));
+      return result;
     });
     return finish("rolled_back", {
       ...restored,
@@ -512,7 +523,10 @@ async function runProjectEvolveInner(
     const pool = updateCandidatesFromRun(
       privatePaths.candidatesFile, incidents, originalProposal.l0ToL3Findings, { persist: false },
     );
-    const gated = gateNewPrinciples(originalProposal, incidents, pool, [], date);
+    const gated = gateNewPrinciples(originalProposal, incidents, pool, [], date, {
+      existingPrinciples: currentManifest.principles,
+      verdicts: scorecard.verdicts,
+    });
     if (!opts.dryRun) persistProjectFindings(privatePaths, incidents, gated.proposal, gated.candidates);
     return gated;
   };
@@ -530,15 +544,12 @@ async function runProjectEvolveInner(
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-project-stage-"));
   const stage = (attempt: "initial" | "repair", proposal: EvolutionProposal) => {
     const attemptRoot = path.join(stagingRoot, attempt);
+    assertCurrentBase();
     const stagingPack = path.join(attemptRoot, "pack");
     // stageCurrentProjectPack seeds a missing live manifest. A preview or
     // pending review is not authorization to create one.
     const stagedCurrent = manifest ? stageCurrentProjectPack(project, stagingPack) : structuredClone(currentManifest);
     if (!manifest) writeFileAtomic(path.join(stagingPack, "CORE.md"), core);
-    stagedCurrent.skills = stagedCurrent.skills.map((skill) => ({
-      ...skill,
-      path: skill.path.replace(/^\.agents[/\\]skills[/\\]/, "skills/"),
-    }));
     writeProjectManifest(path.join(stagingPack, "manifest.json"), stagedCurrent);
     const snapshots = listProjectSnapshots(privatePaths);
     const baseline = !opts.dryRun && project.publishMode === "auto" && snapshots.length === 0
@@ -598,42 +609,34 @@ async function runProjectEvolveInner(
     const { stagingPack, stagedCurrent, stagedManifest, nextVersion, baseline, lint, summary } = staged;
     if (!lint.ok) return finish("lint_rejected", { ...details, lint }, "Project staging failed lint. " + lintRepairNote);
 
-    let reviewerOutcome: ReviewerFeedback | null = null;
-    if (config.runner.reviewer) {
-      try {
-        const review = await invokeReviewer(config, buildProjectReviewerPrompt({
-          proposal, currentCore: core, stagedCore: fs.readFileSync(path.join(stagingPack, "CORE.md"), "utf8"),
-          stagedManifest, scorecard, incidents, candidates: gated.candidates,
-        }), { mockHandler: opts.mockHandler });
-        if (!review) throw new Error("Configured reviewer did not return a result");
-        reviewerOutcome = parseReviewerFeedback(review.output);
-        if (!reviewerOutcome.approved && reviewerOutcome.blockingIssues.length === 0) {
-          reviewerOutcome.blockingIssues.push("Reviewer did not explicitly approve the project pack");
-        }
-      } catch (error) {
-        reviewerOutcome = { approved: false, blockingIssues: ["Project reviewer unavailable or invalid: " +
-          (error as Error).message], warnings: [], notes: "Failed closed" };
-      }
-      if (!reviewerOutcome.approved || reviewerOutcome.blockingIssues.length > 0) {
-        return finish("reviewer_rejected", { ...details, lint, reviewerOutcome }, "Independent reviewer blocked publishing");
-      }
+    const reviewerOutcome = await runReviewerGate(config, () => buildProjectReviewerPrompt({
+      proposal, currentCore: core, stagedCore: fs.readFileSync(path.join(stagingPack, "CORE.md"), "utf8"),
+      stagedManifest, scorecard, incidents, candidates: gated.candidates,
+      redactOpts: { homeDir: paths.homeDir, denylistPatterns: config.redaction.denylistPatterns },
+    }), { mockHandler: opts.mockHandler });
+    if (reviewerOutcome && !reviewerOutcome.approved) {
+      return finish("reviewer_rejected", { ...details, lint, reviewerOutcome }, "Independent reviewer blocked publishing");
     }
     const verified = { ...details, lint, reviewerOutcome, newVersion: nextVersion };
     if (opts.dryRun) return finish("review_pending", verified);
-    if (project.publishMode === "review") {
-      const reviewArtifact = saveProjectReviewArtifact({
-        project, privatePaths, stagedDir: stagingPack, newVersion: nextVersion, dateStr: date,
-        summary, proposal, scorecard,
-      });
-      return finish("review_pending", { ...verified, reviewArtifactPath: reviewArtifact.reviewArtifactPath },
-        "Staged project pack awaits explicit approval. " + lintRepairNote);
-    }
-    if (baseline) saveProjectSnapshot(privatePaths, stagedCurrent.packVersion, baseline);
-    const synced = syncProjectArtifacts(project, privatePaths, stagingPack, nextVersion);
-    const promoted = proposal.principleChanges.filter((change) => change.action === "add" || change.action === "promote")
-      .map((change) => change.targetMistakeClass);
-    withFileLockSync(privatePaths.lockFile, () => markCandidatesPromoted(privatePaths.candidatesFile, promoted));
-    return finish("published", { ...verified, updatedFiles: synced.updatedFiles }, "Published project pack via private snapshot. " + lintRepairNote);
+    return withFileLockSync(privatePaths.lockFile, () => {
+      assertCurrentBase();
+      if (project.publishMode === "review") {
+        const reviewArtifact = saveProjectReviewArtifact({
+          project, privatePaths, stagedDir: stagingPack, newVersion: nextVersion, dateStr: date,
+          summary, proposal, scorecard,
+        });
+        return finish("review_pending", { ...verified, reviewArtifactPath: reviewArtifact.reviewArtifactPath },
+          "Staged project pack awaits explicit approval. " + lintRepairNote);
+      }
+      if (baseline) saveProjectSnapshot(privatePaths, stagedCurrent.packVersion, baseline);
+      const synced = syncProjectArtifacts(project, privatePaths, stagingPack, nextVersion);
+      const promoted = proposal.principleChanges.filter((change) => change.action === "add" || change.action === "promote")
+        .map((change) => change.targetMistakeClass);
+      markCandidatesPromoted(privatePaths.candidatesFile, promoted);
+      return finish("published", { ...verified, updatedFiles: synced.updatedFiles },
+        "Published project pack via private snapshot. " + lintRepairNote);
+    });
   } finally {
     fs.rmSync(stagingRoot, { recursive: true, force: true });
   }

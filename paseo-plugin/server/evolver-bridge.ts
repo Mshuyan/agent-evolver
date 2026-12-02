@@ -123,7 +123,7 @@ function readManifest(file: string): Record<string, unknown> | null {
 function readLooseConfig(evolverHome: string): { config: LooseConfig | null; corrupt: boolean } {
   const result = readJsonSafe(path.join(evolverHome, "config.json"));
   if (result.ok && isRecord(result.value)) return { config: result.value as LooseConfig, corrupt: false };
-  return { config: null, corrupt: !result.ok && !result.missing };
+  return { config: null, corrupt: result.ok || !result.missing };
 }
 
 function resolveLocalRepo(evolverHome: string, config: LooseConfig | null): string {
@@ -330,7 +330,7 @@ export async function getEvolverStatus(opts: EvolverBridgeOptions & { includeSch
     const projects = readRegisteredProjects(config).map((entry) => readProjectOverview(entry, privateDir));
 
     const configFile = path.join(evolverHome, "config.json");
-    const installed = cli.ok && fs.existsSync(configFile);
+    const installed = !corrupt && cli.ok && fs.existsSync(configFile);
     const error = !cli.ok
       ? cli.error
       : corrupt
@@ -340,7 +340,7 @@ export async function getEvolverStatus(opts: EvolverBridgeOptions & { includeSch
     const [rollbackTags, health] = await Promise.all([
       listRollbackTags(localRepo),
       cli.ok && opts.includeScheduler
-        ? manageEvolverScheduler({ action: "status" }, { ...opts, cliPath: cli.entry, timeoutMs: 5_000 })
+        ? manageEvolverScheduler({ action: "status" }, { ...opts, timeoutMs: 5_000 })
         : null,
     ]);
     return {
@@ -440,6 +440,30 @@ function skillMatch(
   };
 }
 
+/** Validate the actual file and its resolved parent chain before reading any pack content. */
+function readLookupFile(root: string, file: string): string | null {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 512 * 1024) return null;
+    const realRoot = fs.realpathSync(root);
+    const realFile = fs.realpathSync(file);
+    const relative = path.relative(realRoot, realFile);
+    if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) return null;
+    return fs.readFileSync(realFile, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function readLookupManifest(root: string, file: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(readLookupFile(root, file) ?? "null");
+    return isRecord(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 function readPlaybook(
   root: string,
   scope: LookupScope,
@@ -449,13 +473,13 @@ function readPlaybook(
   if (!name || !/^(?:project|methodology)-[a-z0-9._-]*$/i.test(name)) return null;
   if (scope === "project") {
     const dir = ".agents/skills";
-    const text = readTextSafe(path.join(root, dir, name, "SKILL.md"));
+    const text = readLookupFile(root, path.join(root, dir, name, "SKILL.md"));
     if (text !== null) return skillMatch(dir, name, text, "project");
   }
   if (name.startsWith("methodology-")) {
     // Follow an explicit project playbook reference to the shared skill, not a global keyword search.
     const dir = "skills";
-    const text = readTextSafe(path.join(globalRoot, dir, name, "SKILL.md"));
+    const text = readLookupFile(globalRoot, path.join(globalRoot, dir, name, "SKILL.md"));
     if (text !== null) return skillMatch(dir, name, text, "global");
   }
   return null;
@@ -466,11 +490,11 @@ function lookupPack(root: string, scope: LookupScope, query: string, globalRoot:
   const exactId = /^(P|PP)-[A-Z]+-\d{2}$/i.exec(query);
   if (exactId && (exactId[1]!.toUpperCase() === "PP") !== project) return [];
 
-  const manifest = readManifest(project ? projectManifestPath(root) : path.join(root, "manifest.json"));
+  const manifest = readLookupManifest(root, project ? projectManifestPath(root) : path.join(root, "manifest.json"));
   const principles = Array.isArray(manifest?.principles) ? manifest.principles.filter(isRecord) : [];
   const skills = Array.isArray(manifest?.skills) ? manifest.skills.filter(isRecord) : [];
   const cardsFile = project ? "AGENTS.md" : "CORE.md";
-  const text = readTextSafe(path.join(root, cardsFile)) ?? "";
+  const text = readLookupFile(root, path.join(root, cardsFile)) ?? "";
   const cards = project
     ? parsePrincipleCards(PROJECT_BLOCK_RE.exec(text)?.[1] ?? "", /^(PP-[A-Z]+-\d{2})\s+(.+)$/)
     : parsePrincipleCards(text, /^(P-[A-Z]+-\d{2})\s+(.+)$/);
@@ -500,7 +524,7 @@ function lookupPack(root: string, scope: LookupScope, query: string, globalRoot:
   try {
     for (const name of fs.readdirSync(path.join(root, skillsDir))) {
       if (!name.startsWith(prefix)) continue;
-      const doc = readTextSafe(path.join(root, skillsDir, name, "SKILL.md"));
+      const doc = readLookupFile(root, path.join(root, skillsDir, name, "SKILL.md"));
       if (doc !== null) skillDocs.set(name, doc);
     }
   } catch {
@@ -536,6 +560,7 @@ export async function lookupMethodology(
   query: string,
   opts: EvolverBridgeOptions & { scope?: LookupScope | "all"; projectDir?: string } = {},
 ): Promise<EvolverLookupResult> {
+  if (opts.signal?.aborted) return { ok: false, query, matches: [], error: "执行已取消" };
   const trimmed = query.trim();
   if (!trimmed) return { ok: false, query, matches: [], error: "检索词不能为空" };
   const scope = opts.scope ?? "all";
@@ -576,20 +601,30 @@ export interface SyncMethodologyOptions extends EvolverBridgeOptions {
   pollIntervalMs?: number;
 }
 
-/** Extract the flat sync-result JSON object from terminal scrollback text. */
+/** Find the last balanced sync-result object, ignoring braces inside JSON strings. */
 function extractSyncJson(text: string): Record<string, unknown> | null {
-  let found: Record<string, unknown> | null = null;
-  for (const match of text.match(/\{[^{}]*\}/g) ?? []) {
-    try {
-      const parsed: unknown = JSON.parse(match);
-      if (isRecord(parsed) && (Array.isArray(parsed.syncedTargets) || typeof parsed.skipped === "boolean")) {
-        found = parsed;
+  for (let end = text.lastIndexOf("}"); end >= 0; end = text.lastIndexOf("}", end - 1)) {
+    let quoted = false;
+    let depth = 0;
+    for (let start = end; start >= 0; start--) {
+      const char = text[start];
+      if (char === '"') {
+        let first = start;
+        while (first > 0 && text[first - 1] === "\\") first--;
+        if ((start - first) % 2 === 0) quoted = !quoted;
       }
-    } catch {
-      // Not a JSON object: keep scanning.
+      if (quoted) continue;
+      if (char === "}") depth++;
+      if (char !== "{" || --depth !== 0) continue;
+      try {
+        const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+        if (isRecord(parsed) && (Array.isArray(parsed.syncedTargets) || typeof parsed.skipped === "boolean")) return parsed;
+      } catch { /* Not a JSON result. */ }
+      break;
     }
+    if (end === 0) break;
   }
-  return found;
+  return null;
 }
 
 function extractCliError(text: string): string | null {

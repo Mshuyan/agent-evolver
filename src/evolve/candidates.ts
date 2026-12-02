@@ -4,6 +4,7 @@ import type {
   EvolutionProposal,
   EvolveResult,
   PrincipleMeta,
+  PrincipleVerdict,
   CrossProjectSignal,
   RedactedIncident,
 } from "../types.js";
@@ -47,7 +48,7 @@ type Finding = EvolutionProposal["l0ToL3Findings"][number];
 type GatedDowngrades = NonNullable<EvolveResult["gatedDowngrades"]>;
 
 export function mistakeClassKey(value: string): string {
-  return value.trim().toLowerCase().replace(/[\\s_]+/g, "-");
+  return value.trim().toLowerCase().replace(/[\s_]+/g, "-");
 }
 
 export function incidentMatchesClass(incident: RedactedIncident, mistakeClass: string): boolean {
@@ -72,23 +73,46 @@ function independentIds(ids: string[]): string[] {
   return [...new Set(ids.filter((id) => typeof id === "string" && id.trim()).map((id) => id.trim()))];
 }
 
+function isFreshEvidence(incident: RedactedIncident, candidate?: CandidateItem): boolean {
+  if (!candidate?.evidenceAfter) return true;
+  const occurredAt = incident.occurredAt ?? (incident.signalType === "MANUAL_RECORD" ? incident.createdAt : "");
+  return Date.parse(occurredAt) > Date.parse(candidate.evidenceAfter);
+}
+
 export function gateNewPrinciples(
   proposal: EvolutionProposal,
   incidents: RedactedIncident[],
   candidates: CandidateItem[],
   crossProjectSignals: CrossProjectSignal[],
-  now: string
+  now: string,
+  opts?: { existingPrinciples?: PrincipleMeta[]; verdicts?: PrincipleVerdict[] },
 ): { proposal: EvolutionProposal; candidates: CandidateItem[]; gatedDowngrades: GatedDowngrades } {
   const pool = new Map(candidates.map((candidate) => [mistakeClassKey(candidate.mistakeClass), candidate]));
+  const existingIds = new Set(opts?.existingPrinciples?.map((principle) => principle.id) ?? []);
+  const promoteIds = new Set(opts?.verdicts?.filter(({ verdict }) => verdict === "promote").map(({ principleId }) => principleId));
   const gatedDowngrades: GatedDowngrades = [];
   const principleChanges = proposal.principleChanges.filter((change) => {
-    if (change.action !== "add") return true;
+    if (change.action === "promote" && opts?.verdicts !== undefined && !promoteIds.has(change.id)) {
+      gatedDowngrades.push({
+        id: change.id, action: change.action, targetMistakeClass: change.targetMistakeClass,
+        reason: "Promotion requires a matching promote verdict in the scorecard",
+      });
+      return false;
+    }
+    const createsPrinciple = change.action === "add" ||
+      ((change.action === "update" || change.action === "merge") &&
+        opts?.existingPrinciples !== undefined && !existingIds.has(change.id));
+    if (!createsPrinciple) return true;
     const key = mistakeClassKey(change.targetMistakeClass);
     const previous = pool.get(key);
+    const eligibleIncidents = incidents.filter((incident) => isFreshEvidence(incident, previous));
     const findings = proposal.l0ToL3Findings.filter((finding) => mistakeClassKey(finding.mistakeClass) === key);
-    const linked = findings.map((finding) => ({ finding, incidents: linkFindingIncidents(incidents, finding) }));
-    const direct = incidents.filter((inc) => inc.signalType !== "SESSION_REVIEW_SAMPLE" && incidentMatchesClass(inc, key));
-    const cross = crossProjectSignals.filter((signal) => mistakeClassKey(signal.targetMistakeClass) === key);
+    const linked = findings.map((finding) => ({ finding, incidents: linkFindingIncidents(eligibleIncidents, finding) }));
+    const direct = eligibleIncidents.filter((inc) => inc.signalType !== "SESSION_REVIEW_SAMPLE" && incidentMatchesClass(inc, key));
+    // Cross-project summaries do not carry an occurrence time per session;
+    // they cannot establish that evidence postdates this candidate's rollback.
+    const cross = previous?.evidenceAfter ? [] :
+      crossProjectSignals.filter((signal) => mistakeClassKey(signal.targetMistakeClass) === key);
     const evidence = [...direct, ...linked.flatMap((entry) => entry.incidents)];
     const sessionIds = independentIds([
       ...(previous?.sessionIds ?? []), ...evidence.flatMap((inc) => inc.sessionIds),
@@ -103,12 +127,13 @@ export function gateNewPrinciples(
     if (meetsPromotionSessionThreshold(severity, sessionIds.length)) return true;
     const reason = `${severity} evidence has ${sessionIds.length} independent session(s), requires ${severity === "high" ? 1 : 2}`;
     gatedDowngrades.push({ id: change.id, action: change.action, targetMistakeClass: change.targetMistakeClass, reason });
-    pool.set(key, {
+    if (key) pool.set(key, {
       mistakeClass: previous?.mistakeClass ?? change.targetMistakeClass,
       severity, sessionIds, occurrences: sessionIds.length,
       firstSeen: previous?.firstSeen ?? now, lastSeen: now,
       status: "observing", proposedDomain: previous?.proposedDomain ?? change.domain,
       summary: previous?.summary ?? change.title, l3RootCause: previous?.l3RootCause,
+      ...(previous?.evidenceAfter ? { evidenceAfter: previous.evidenceAfter } : {}),
     });
     return false;
   });
@@ -118,7 +143,7 @@ export function gateNewPrinciples(
     proposal: {
       ...proposal, principleChanges,
       bumpLevel: principleChanges.length || proposal.skillUpdates.length ? proposal.bumpLevel : "none",
-      selfCritiquePass: { ...proposal.selfCritiquePass, notes: [proposal.selfCritiquePass.notes, "Promotion gate kept these additions observing:", notes].filter(Boolean).join("\n") },
+      selfCritiquePass: { ...proposal.selfCritiquePass, notes: [proposal.selfCritiquePass.notes, "Principle changes blocked by the evidence or scorecard gate:", notes].filter(Boolean).join("\n") },
     },
     candidates: [...pool.values()].sort((a, b) => a.mistakeClass.localeCompare(b.mistakeClass)),
     gatedDowngrades,
@@ -141,8 +166,9 @@ export function updateCandidatesFromRun(
     for (const f of findings) {
       const classKey = mistakeClassKey(f.mistakeClass);
       if (!classKey) continue;
-      const matchingIncidents = linkFindingIncidents(incidents, f);
       const prev = byClass.get(classKey);
+      const matchingIncidents = linkFindingIncidents(incidents, f).filter((inc) => isFreshEvidence(inc, prev));
+      if (prev?.evidenceAfter && !matchingIncidents.length) continue;
       if (!matchingIncidents.length && incidents.length > 0 &&
           incidents.every((inc) => inc.signalType === "SESSION_REVIEW_SAMPLE")) continue;
       const sessionIds = independentIds([...(prev?.sessionIds ?? []), ...matchingIncidents.flatMap((i) => i.sessionIds)]);
@@ -178,6 +204,7 @@ export function updateCandidatesFromRun(
         proposedDomain: prev?.proposedDomain ?? "diagnosis",
         summary: f.l0Symptom || prev?.summary || f.mistakeClass,
         l3RootCause: f.l3CognitiveRootCause,
+        ...(prev?.evidenceAfter ? { evidenceAfter: prev.evidenceAfter } : {}),
       });
     }
   } else {
@@ -185,6 +212,7 @@ export function updateCandidatesFromRun(
       if (inc.signalType === "SESSION_REVIEW_SAMPLE") continue;
       const key = inc.signalType.toLowerCase();
       const prev = byClass.get(mistakeClassKey(key));
+      if (!isFreshEvidence(inc, prev)) continue;
       const sessionIds = [
         ...new Set([...(prev?.sessionIds ?? []), ...inc.sessionIds]),
       ];
@@ -213,6 +241,7 @@ export function updateCandidatesFromRun(
         proposedDomain: prev?.proposedDomain ?? "diagnosis",
         summary: prev?.summary ?? inc.summary,
         l3RootCause: prev?.l3RootCause,
+        ...(prev?.evidenceAfter ? { evidenceAfter: prev.evidenceAfter } : {}),
       });
     }
   }
@@ -229,9 +258,9 @@ export function markCandidatesPromoted(
   mistakeClasses: string[]
 ): void {
   if (mistakeClasses.length === 0 || !fs.existsSync(candidatesFile)) return;
-  const target = new Set(mistakeClasses.map((c) => c.toLowerCase()));
+  const target = new Set(mistakeClasses.map(mistakeClassKey));
   const items = loadCandidates(candidatesFile).map((item) =>
-    target.has(item.mistakeClass.toLowerCase())
+    target.has(mistakeClassKey(item.mistakeClass))
       ? { ...item, status: "promoted" as const }
       : item
   );
@@ -253,34 +282,41 @@ export function returnPrinciplesToIncubator(
   principleIds: string[],
   reason: string,
   dateStr: string,
-  existingPrinciples?: PrincipleMeta[]
+  existingPrinciples?: PrincipleMeta[],
+  rolledBackAt = dateStr,
 ): CandidateItem[] {
   if (principleIds.length === 0) return items;
   const metaById = new Map((existingPrinciples ?? []).map((p) => [p.id, p]));
   const byClass = new Map<string, CandidateItem>(
-    items.map((item) => [item.mistakeClass.toLowerCase(), item])
+    items.map((item) => [mistakeClassKey(item.mistakeClass), item])
   );
 
   for (const pid of principleIds) {
     const meta = metaById.get(pid);
     const mistakeClass = (meta?.targetMistakeClass ?? pid).toLowerCase();
+    const key = mistakeClassKey(mistakeClass);
     const rollbackNote = `[auto-rollback ${dateStr}] ${reason} (principle ${pid}${meta ? `: ${meta.title}` : ""})`;
-    const prev = byClass.get(mistakeClass);
+    const prev = byClass.get(key);
     if (prev) {
       const combined = `${rollbackNote}; ${prev.summary}`.trim();
-      byClass.set(mistakeClass, {
+      byClass.set(key, {
         ...prev,
         status: "observing",
+        sessionIds: [],
+        occurrences: 0,
+        severity: "normal",
+        evidenceAfter: rolledBackAt,
         lastSeen: dateStr,
         summary: combined.length > 600 ? `${combined.slice(0, 600)}…` : combined,
         l3RootCause: prev.l3RootCause ?? reason,
       });
     } else {
-      byClass.set(mistakeClass, {
+      byClass.set(key, {
         mistakeClass,
         severity: "normal",
-        occurrences: 1,
+        occurrences: 0,
         sessionIds: [],
+        evidenceAfter: rolledBackAt,
         firstSeen: dateStr,
         lastSeen: dateStr,
         status: "observing",

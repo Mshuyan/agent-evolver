@@ -190,7 +190,7 @@ function ConfigForm({ config, host, providerCatalog }: { config: EvolverConfig; 
           onValueChange={(autoGitCommitTag) => setPublish((old) => ({ ...old, autoGitCommitTag }))} />
         <SettingsSwitch label="自动推送方法论包" hint="开启后，后续发布可将通过核心检查的内容推送到订阅仓库。" value={publish.autoGitPush} disabled={busy}
           onValueChange={(autoGitPush) => setPublish((old) => ({ ...old, autoGitPush }))} />
-        <SettingsSelect<EvolverConfig["projects"]["defaultScope"]> label="默认进化范围" value={defaultScope} options={[{ value: "global", label: "全局" }, { value: "project", label: "单项目" }, { value: "all", label: "全局与项目" }]}
+        <SettingsSelect<EvolverConfig["projects"]["defaultScope"]> label="默认进化范围" value={defaultScope} options={[{ value: "global", label: "全局" }, { value: "project", label: "仅项目（全部已启用）" }, { value: "all", label: "全局与项目" }]}
           onValueChange={setDefaultScope} disabled={busy} />
         <SettingsRow label="跨项目全局升格" hint="周度整合按通用性与工程思维质量判断，单项目深度总结中的通用原则也可升格。" />
       </SettingsCard>

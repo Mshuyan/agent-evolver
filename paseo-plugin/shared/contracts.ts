@@ -125,7 +125,7 @@ export const evolverConfigSchema = z.looseObject({
   }).prefault({}),
   projects: z.looseObject({
     defaultScope: evolutionScopeSchema.default("global"),
-    crossProjectPromoteMinProjects: z.number().int().min(2).default(2),
+    crossProjectPromoteMinProjects: z.number().int().min(1).default(2),
     registered: z.array(projectEntrySchema).default([]),
   }).prefault({}),
   redaction: z.looseObject({
@@ -156,18 +156,25 @@ export const projectListEntrySchema = projectEntrySchema.extend({
   pendingReviewsCount: z.number(),
   snapshotCount: z.number(),
 });
+const reviewDigest = z.string().regex(/^[a-f0-9]{64}$/);
+const reviewBinding = { contentSha256: reviewDigest.optional(), baseVersion: z.string().optional() };
+const reviewPrinciple = z.object({ id: z.string(), action: z.string(), title: z.string() });
+
 export const projectDetailsSchema = z.looseObject({
   project: projectEntrySchema,
   manifest: record.nullable(),
   packVersion: z.string().nullable(),
   snapshots: z.array(z.string()),
-  pendingReviews: z.array(z.string()),
+  pendingReviews: z.array(z.union([z.string(), z.object({
+    reviewArtifactPath: text, version: z.string(), createdAt: z.string(), ...reviewBinding,
+    summary: z.string().optional(), principles: z.array(reviewPrinciple).optional(),
+  })])),
   pendingReviewsCount: z.number(),
   latestScorecard: record.nullable(),
   charter: z.string().nullable().optional(),
   reviewSummaries: z.array(z.object({
     path: z.string(), summary: z.string().nullable(), version: z.string().nullable(),
-    principles: z.array(z.object({ id: z.string(), action: z.string(), title: z.string() })),
+    principles: z.array(reviewPrinciple), ...reviewBinding,
   })).optional(),
 });
 
@@ -210,7 +217,7 @@ const pendingGlobalReviewSchema = z.object({
     principleChanges: z.array(principleChangeSchema), changelogBullets: z.array(z.string()),
   }),
   scorecard: record.nullable(),
-  baseVersion: z.string().optional(), baseFingerprint: z.string().optional(), reviewCommit: z.string().optional(),
+  ...reviewBinding, baseFingerprint: z.string().optional(), reviewCommit: z.string().optional(),
   publishedFingerprint: z.string().optional(), appliedAt: z.string().optional(), appliedVersion: z.string().optional(),
 });
 const candidateSchema = z.object({
@@ -241,7 +248,7 @@ export const reviewApplyCliResultSchema = z.object({
   reviewBranch: z.string().nullable(), synced: z.literal(true),
 });
 export const evolverReviewApplyRpc = defineRpc({
-  name: "evolver.review-apply", input: z.object({ reviewPath: z.string().optional() }).default({}),
+  name: "evolver.review-apply", input: z.object({ reviewPath: z.string().optional(), expectedDigest: reviewDigest.optional() }).default({}),
   output: z.object({ ok: z.boolean(), appliedVersion: z.string().optional(), reviewArtifactPath: z.string().optional(), summary: z.string(), error }),
 });
 export type EvolverInspectResult = z.infer<typeof evolverInspectRpc.output>;
@@ -288,14 +295,14 @@ export const evolverLogsRpc = defineRpc({
     limit: z.number().int().optional(), command: z.enum(runCommands).optional(),
     status: z.enum(runStatuses).optional(), trigger: z.enum(runTriggers).optional(),
   }).default({}),
-  output: z.object({ ok: z.boolean(), logFile: z.string().nullable(), total: z.number().int(), entries: z.array(runLogEntrySchema), error }),
+  output: z.object({ ok: z.boolean(), logFile: z.string().nullable(), total: z.number().int(), entries: z.array(runLogEntrySchema), skippedMalformed: z.number().int().nonnegative().optional(), error }),
 });
 export const evolverProjectRpc = defineRpc({
   name: "evolver.project", input: z.object({
     action: z.enum(["list", "status", "enable", "disable", "apply", "rollback", "uninstall"]),
     dir: text.optional(), dirOrId: text.optional(), name: text.optional(), publishMode: publishModeSchema.optional(),
     syncClaudeProjectRules: z.boolean().optional(), syncSkills: z.boolean().optional(),
-    reviewPath: text.optional(), toVersion: text.optional(), reason: text.optional(),
+    reviewPath: text.optional(), expectedDigest: reviewDigest.optional(), keepDefaultScope: z.boolean().optional(), toVersion: text.optional(), reason: text.optional(),
     keepConfig: z.boolean().optional(), removePrivate: z.boolean().optional(),
   }),
   output: z.object({ ok: z.boolean(), data: z.union([record, z.array(record)]).nullable(), message: z.string(), error }),

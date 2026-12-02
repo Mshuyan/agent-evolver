@@ -191,6 +191,8 @@ export function syncTargets(
           maxSkillCount,
           syncManagedSkillsDir(packSkillsDir, path.join(staging, "skills"))
         );
+        const liveHooks = path.join(paths.antigravityPluginDir, "hooks.json");
+        let preserveHooks = !config.targets.syncHooks;
         if (config.targets.syncHooks) {
           try {
             installAntigravityHooks({
@@ -201,17 +203,17 @@ export function syncTargets(
               ttlHours: config.pack.syncTtlHours,
               evolverHome: paths.evolverHome,
               homeDir: paths.homeDir,
-              existingHooksJsonPath: path.join(paths.antigravityPluginDir, "hooks.json"),
+              existingHooksJsonPath: liveHooks,
             });
           } catch (err) {
             warnings.push(
               `Antigravity session hook skipped (existing hooks.json left untouched): ${(err as Error).message}`
             );
-            // Do not ship a half-installed hook into the plugin dir.
-            fs.rmSync(path.join(staging, "hooks.json"), { force: true });
+            preserveHooks = true;
             fs.rmSync(path.join(staging, "session-start-sync.mjs"), { force: true });
           }
         }
+        if (preserveHooks && fs.existsSync(liveHooks)) fs.copyFileSync(liveHooks, path.join(staging, "hooks.json"));
         copyDirAtomic(staging, paths.antigravityPluginDir);
       } finally {
         fs.rmSync(staging, { recursive: true, force: true });

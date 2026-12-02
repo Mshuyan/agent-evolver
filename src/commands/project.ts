@@ -8,13 +8,13 @@ import {
   applyProjectReviewArtifact,
   ensureProjectPackSeeded,
   lintProjectPack,
+  type ProjectReviewRecord,
   listProjectSnapshots,
   readProjectManifest,
   rollbackProjectFromSnapshot,
   saveProjectSnapshot,
   stageCurrentProjectPack,
   uninstallProjectArtifacts,
-  writeProjectManifest,
 } from "../pack/project-pack.js";
 import {
   computeProjectId,
@@ -24,6 +24,7 @@ import {
 } from "../paths.js";
 import type { EvolverConfig, ProjectEvolutionEntry, ProjectPublishMode } from "../types.js";
 import { readJson } from "../utils/fs.js";
+import { withFileLockSync } from "../utils/lock.js";
 import { compareSemverStrings, gitResolveRepoRoot } from "../utils/git.js";
 import { formatDateInTimezone } from "../utils/time.js";
 
@@ -109,7 +110,6 @@ export function enableProject(
       registered: [...projects.registered.filter((p) => p.id !== entry.id), entry],
     },
   };
-  saveConfig(paths, updatedConfig);
   const manifest = ensureProjectPackSeeded(entry);
   const privatePaths = resolveProjectPrivatePaths(paths, entry.id);
   const tag = "v" + manifest.packVersion;
@@ -117,17 +117,13 @@ export function enableProject(
   if (!listProjectSnapshots(privatePaths).includes(tag)) {
     const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-project-enable-"));
     try {
-      const staged = stageCurrentProjectPack(entry, stagingDir);
-      staged.skills = staged.skills.map((skill) => ({
-        ...skill,
-        path: skill.path.replace(/^\.agents[/\\]skills[/\\]/, "skills/"),
-      }));
-      writeProjectManifest(path.join(stagingDir, "manifest.json"), staged);
+      stageCurrentProjectPack(entry, stagingDir);
       snapshotDir = saveProjectSnapshot(privatePaths, manifest.packVersion, stagingDir);
     } finally {
       fs.rmSync(stagingDir, { recursive: true, force: true });
     }
   }
+  saveConfig(paths, updatedConfig);
   return { ok: true as const, project: entry, manifest, snapshotDir, config: updatedConfig, defaultScopeAutoUpgraded };
 }
 
@@ -141,23 +137,22 @@ export function disableProject(config: EvolverConfig, paths: EvolverPaths, dirOr
   return entry;
 }
 
-interface ReviewRecord {
-  projectId?: string;
-  newVersion?: string;
-  reviewBundleDir?: string;
-}
-
-function pendingReviews(reviewsDir: string, projectId: string, currentVersion: string | null): string[] {
+function pendingReviews(reviewsDir: string, projectId: string, currentVersion: string | null) {
   if (!fs.existsSync(reviewsDir)) return [];
-  return fs.readdirSync(reviewsDir)
-    .filter((file) => file.endsWith(".json")).sort()
-    .map((file) => path.join(reviewsDir, file))
-    .filter((file) => {
-      const record = readJson<ReviewRecord | null>(file, null);
-      return record?.projectId === projectId && Boolean(record.reviewBundleDir && fs.existsSync(record.reviewBundleDir)) &&
-        typeof record.newVersion === "string" &&
-        (!currentVersion || compareSemverStrings(record.newVersion, currentVersion) > 0);
-    });
+  return fs.readdirSync(reviewsDir, { withFileTypes: true })
+    .filter((file) => file.isFile() && file.name.endsWith(".json"))
+    .flatMap((file) => {
+      const reviewArtifactPath = path.join(reviewsDir, file.name);
+      const record = readJson<Partial<ProjectReviewRecord> | null>(reviewArtifactPath, null);
+      if (record?.projectId !== projectId || !record.reviewBundleDir || !fs.existsSync(record.reviewBundleDir) ||
+          typeof record.newVersion !== "string" ||
+          (currentVersion && compareSemverStrings(record.newVersion, currentVersion) <= 0)) return [];
+      return [{ reviewArtifactPath, version: record.newVersion, createdAt: record.createdAt ?? "",
+        contentSha256: record.contentSha256, baseVersion: record.baseVersion, summary: record.summary,
+        principles: Array.isArray(record.proposal?.principleChanges) ? record.proposal.principleChanges
+          .map(({ id, action, title }) => ({ id, action, title })) : [] }];
+    })
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.reviewArtifactPath.localeCompare(a.reviewArtifactPath));
 }
 
 function inspectManifest(entry: ProjectEvolutionEntry) {
@@ -197,7 +192,7 @@ export function getProjectStatus(config: EvolverConfig, paths: EvolverPaths, dir
     project,
     manifest,
     packVersion,
-    lint: lintProjectPack(project.rootPath, { extraDenylist: config.redaction.denylistPatterns }),
+    lint: lintProjectPack(project.rootPath, { layout: "live", extraDenylist: config.redaction.denylistPatterns }),
     snapshots,
     snapshotCount: snapshots.length,
     pendingReviews: reviews,
@@ -210,29 +205,19 @@ export function getProjectStatus(config: EvolverConfig, paths: EvolverPaths, dir
 export function applyProjectReview(
   config: EvolverConfig,
   paths: EvolverPaths,
-  opts?: { dirOrId?: string; reviewPath?: string }
+  opts?: { dirOrId?: string; reviewPath?: string; expectedDigest?: string }
 ) {
   const entry = requireProject(config, opts?.dirOrId);
   const privatePaths = resolveProjectPrivatePaths(paths, entry.id);
-  const version = inspectManifest(entry)?.packVersion ?? null;
-  const selected = opts?.reviewPath
-    ? path.resolve(opts.reviewPath)
-    : pendingReviews(privatePaths.reviewsDir, entry.id, version).at(-1);
-  if (!selected) throw new Error("No pending review artifacts found for project " + entry.name);
-  const jsonPath = fs.existsSync(selected) && fs.statSync(selected).isDirectory() ? selected + ".json" : selected;
-  const record = readJson<ReviewRecord | null>(jsonPath, null);
-  if (!record || record.projectId !== entry.id || !record.newVersion || !record.reviewBundleDir) {
-    throw new Error("Invalid review artifact or wrong project: " + jsonPath);
-  }
-  if (version && compareSemverStrings(record.newVersion, version) <= 0) {
-    throw new Error("Review version is not newer than the live project pack: " + record.newVersion);
-  }
-  const staged = readProjectManifest(path.join(record.reviewBundleDir, "manifest.json"));
-  if (staged.projectId !== entry.id || staged.packVersion !== record.newVersion) {
-    throw new Error("Review bundle project or version does not match: " + jsonPath);
-  }
-  return applyProjectReviewArtifact(entry, privatePaths, jsonPath, {
-    extraDenylist: config.redaction.denylistPatterns,
+  return withFileLockSync(privatePaths.lockFile, () => {
+    const version = inspectManifest(entry)?.packVersion ?? null;
+    const selected = opts?.reviewPath
+      ? path.resolve(opts.reviewPath)
+      : pendingReviews(privatePaths.reviewsDir, entry.id, version)[0]?.reviewArtifactPath;
+    if (!selected) throw new Error("No pending review artifacts found for project " + entry.name);
+    return applyProjectReviewArtifact(entry, privatePaths, selected, {
+      extraDenylist: config.redaction.denylistPatterns, expectedDigest: opts?.expectedDigest,
+    });
   });
 }
 
@@ -243,13 +228,15 @@ export function rollbackProject(
 ) {
   const entry = requireProject(config, opts?.dirOrId);
   const privatePaths = resolveProjectPrivatePaths(paths, entry.id);
-  if (listProjectSnapshots(privatePaths).length === 0) {
-    throw new Error("No project snapshots found for " + entry.name);
-  }
-  return rollbackProjectFromSnapshot(entry, privatePaths, {
-    toVersion: opts?.toVersion,
-    reason: opts?.reason,
-    extraDenylist: config.redaction.denylistPatterns,
+  return withFileLockSync(privatePaths.lockFile, () => {
+    if (listProjectSnapshots(privatePaths).length === 0) {
+      throw new Error("No project snapshots found for " + entry.name);
+    }
+    return rollbackProjectFromSnapshot(entry, privatePaths, {
+      toVersion: opts?.toVersion,
+      reason: opts?.reason,
+      extraDenylist: config.redaction.denylistPatterns,
+    });
   });
 }
 

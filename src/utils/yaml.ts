@@ -30,13 +30,13 @@ export function parseSkillFrontmatter(markdown: string): ParsedFrontmatter | nul
       i++;
       continue;
     }
-    const kv = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+    const kv = /^([A-Za-z0-9_-]+):(.*)$/.exec(line);
     if (!kv) {
       i++;
       continue;
     }
     const key = kv[1]!;
-    const rawVal = kv[2]!.trim();
+    const rawVal = stripInlineComment(kv[2]!);
     keys.push(key);
 
     if (rawVal === ">-" || rawVal === ">" || rawVal === "|-" || rawVal === "|") {
@@ -59,25 +59,34 @@ export function parseSkillFrontmatter(markdown: string): ParsedFrontmatter | nul
       continue;
     }
 
-    fields[key] = stripQuotes(rawVal);
+    fields[key] = decodeScalar(rawVal);
     i++;
   }
 
   return { keys, fields, body };
 }
 
-function stripQuotes(val: string): string {
-  if (
-    (val.startsWith('"') && val.endsWith('"')) ||
-    (val.startsWith("'") && val.endsWith("'"))
-  ) {
-    return val.slice(1, -1);
+function stripInlineComment(raw: string): string {
+  const first = raw.search(/[^ \t]/);
+  const opening = raw[first];
+  let quote = opening === '"' || opening === "'" ? opening : undefined;
+  for (let i = Math.max(0, first + Number(quote !== undefined)); i < raw.length; i++) {
+    const char = raw[i];
+    if (quote) {
+      if (quote === '"' && char === "\\") i++;
+      else if (quote === "'" && char === "'" && raw[i + 1] === "'") i++;
+      else if (char === quote) quote = undefined;
+    } else if (char === "#" && /[ \t]/.test(raw[i - 1] ?? "")) {
+      return raw.slice(0, i).trim();
+    }
   }
-  return val;
+  return raw.trim();
 }
 
-function yamlEscape(val: string): string {
-  return JSON.stringify(val);
+export function stringifyYamlScalar(value: string): string {
+  return JSON.stringify(value).replace(/[\u0085\u2028\u2029]/g, (char) =>
+    "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0")
+  );
 }
 
 export function stringifyCandidatesYaml(items: CandidateItem[]): string {
@@ -87,25 +96,26 @@ export function stringifyCandidatesYaml(items: CandidateItem[]): string {
     return `${lines.join("\n")}\n`;
   }
   for (const item of items) {
-    lines.push(`  - mistakeClass: ${yamlEscape(item.mistakeClass)}`);
-    lines.push(`    severity: ${yamlEscape(item.severity)}`);
+    lines.push(`  - mistakeClass: ${stringifyYamlScalar(item.mistakeClass)}`);
+    lines.push(`    severity: ${stringifyYamlScalar(item.severity)}`);
     lines.push(`    occurrences: ${item.occurrences}`);
     lines.push(`    sessionIds:`);
     if (item.sessionIds.length === 0) {
       lines[lines.length - 1] = `    sessionIds: []`;
     } else {
       for (const sid of item.sessionIds) {
-        lines.push(`      - ${yamlEscape(sid)}`);
+        lines.push(`      - ${stringifyYamlScalar(sid)}`);
       }
     }
-    lines.push(`    firstSeen: ${yamlEscape(item.firstSeen)}`);
-    lines.push(`    lastSeen: ${yamlEscape(item.lastSeen)}`);
-    lines.push(`    status: ${yamlEscape(item.status)}`);
-    lines.push(`    proposedDomain: ${yamlEscape(item.proposedDomain)}`);
-    lines.push(`    summary: ${yamlEscape(item.summary)}`);
+    lines.push(`    firstSeen: ${stringifyYamlScalar(item.firstSeen)}`);
+    lines.push(`    lastSeen: ${stringifyYamlScalar(item.lastSeen)}`);
+    lines.push(`    status: ${stringifyYamlScalar(item.status)}`);
+    lines.push(`    proposedDomain: ${stringifyYamlScalar(item.proposedDomain)}`);
+    lines.push(`    summary: ${stringifyYamlScalar(item.summary)}`);
     if (item.l3RootCause) {
-      lines.push(`    l3RootCause: ${yamlEscape(item.l3RootCause)}`);
+      lines.push(`    l3RootCause: ${stringifyYamlScalar(item.l3RootCause)}`);
     }
+    if (item.evidenceAfter) lines.push(`    evidenceAfter: ${stringifyYamlScalar(item.evidenceAfter)}`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -129,62 +139,60 @@ export function parseCandidatesYaml(raw: string): CandidateItem[] {
       proposedDomain: current.proposedDomain ?? "diagnosis",
       summary: current.summary ?? "",
       l3RootCause: current.l3RootCause,
+      ...(current.evidenceAfter ? { evidenceAfter: current.evidenceAfter } : {}),
     });
   };
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
-    if (trimmed === "candidates: []") return [];
+    const candidatesHeader = /^candidates:(.*)$/.exec(line);
+    if (candidatesHeader && stripInlineComment(candidatesHeader[1]!) === "[]") return [];
 
-    if (/^\s{2}-\s+mistakeClass:\s*(.+)$/.test(line)) {
+    const itemMatch = /^[ \t]{2}-[ \t]+([A-Za-z0-9_]+):(.*)$/.exec(line);
+    if (itemMatch) {
       flush();
+      current = {};
       inSessionIds = false;
-      const val = line.replace(/^\s{2}-\s+mistakeClass:\s*/, "");
-      current = {
-        mistakeClass: parseScalarString(val),
-        sessionIds: [],
-      };
-      continue;
     }
 
     if (!current) continue;
 
-    if (inSessionIds && /^\s{6}-\s+(.+)$/.test(line)) {
-      const val = line.replace(/^\s{6}-\s*/, "");
-      current.sessionIds!.push(parseScalarString(val));
+    const sessionMatch = inSessionIds && /^[ \t]{6}-([ \t].*)$/.exec(line);
+    if (sessionMatch) {
+      const val = stripInlineComment(sessionMatch[1]!);
+      if (val) current.sessionIds!.push(decodeScalar(val));
       continue;
     }
     inSessionIds = false;
 
-    const propMatch = /^\s{4}([A-Za-z0-9_]+):\s*(.*)$/.exec(line);
+    const propMatch = itemMatch ?? /^[ \t]{4}([A-Za-z0-9_]+):(.*)$/.exec(line);
     if (!propMatch) continue;
     const key = propMatch[1] ?? "";
-    const rawVal = propMatch[2] ?? "";
+    const rawVal = stripInlineComment(propMatch[2] ?? "");
+    const value = decodeScalar(rawVal);
     if (key === "sessionIds") {
-      if (rawVal === "[]") {
-        current.sessionIds = [];
-      } else {
-        current.sessionIds = [];
-        inSessionIds = true;
-      }
+      current.sessionIds = [];
+      inSessionIds = rawVal === "";
     } else if (key === "occurrences") {
-      current.occurrences = Number(rawVal);
+      const count = /^\d+$/.test(value) ? Number.parseInt(value, 10) : NaN;
+      current.occurrences = Number.isSafeInteger(count) ? count : 0;
     } else if (key === "severity") {
-      current.severity = parseScalarString(rawVal) === "high" ? "high" : "normal";
+      current.severity = value === "high" ? "high" : "normal";
     } else if (key === "status") {
-      const s = parseScalarString(rawVal);
-      if (s === "observing" || s === "ready" || s === "promoted" || s === "rejected") {
-        current.status = s;
+      if (value === "observing" || value === "ready" || value === "promoted" || value === "rejected") {
+        current.status = value;
       }
     } else if (
       key === "firstSeen" ||
       key === "lastSeen" ||
       key === "proposedDomain" ||
       key === "summary" ||
-      key === "l3RootCause"
+      key === "l3RootCause" ||
+      key === "evidenceAfter" ||
+      key === "mistakeClass"
     ) {
-      (current as Record<string, unknown>)[key] = parseScalarString(rawVal);
+      current[key] = value;
     }
   }
 
@@ -192,8 +200,7 @@ export function parseCandidatesYaml(raw: string): CandidateItem[] {
   return items;
 }
 
-function parseScalarString(rawVal: string): string {
-  const trimmed = rawVal.trim();
+function decodeScalar(trimmed: string): string {
   if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
     try {
       return JSON.parse(trimmed) as string;
@@ -201,5 +208,8 @@ function parseScalarString(rawVal: string): string {
       return trimmed.slice(1, -1);
     }
   }
-  return stripQuotes(trimmed);
+  if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
 }

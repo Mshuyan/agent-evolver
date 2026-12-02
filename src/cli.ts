@@ -29,7 +29,7 @@ import {
   VALID_TARGET_NAMES,
 } from "./config.js";
 import { evaluateVersionEfficacy } from "./evolve/eval.js";
-import { applyGlobalReview, inspectGlobalPack, listGlobalReviews, runEvolve, runScopedEvolve } from "./evolve/evolver.js";
+import { applyGlobalReview, inspectGlobalPack, listGlobalReviews, runEvolve, runScopedEvolve, withGlobalEvolutionLock } from "./evolve/evolver.js";
 import { lintPack } from "./pack/lint.js";
 import { rollbackPack } from "./pack/publish.js";
 import { expandTilde, resolvePaths, resolveProjectRepoPaths } from "./paths.js";
@@ -57,7 +57,10 @@ function parseArgs(argv: string[]): ParsedFlags {
   const positional: string[] = [];
   const flags: Record<string, string | boolean> = {};
   const projectBooleans = new Set(["claude-rules", "skills", "keep-config", "remove-private", "keep-default-scope"]);
-  const textOptions = new Set(["backend", "command", "limit", "patch", "review", "status", "trigger"]);
+  const freeText = new Set(["summary", "context", "reason", "patch", "set", "name", "digest", "evolver-home"]);
+  const textOptions = new Set([...freeText, "backend", "command", "limit", "review", "status", "trigger",
+    "scope", "mode", "project", "publish-mode", "to", "severity", "principle", "session-id", "source",
+    "since", "date", "runner", "set-runner", "set-fallback", "set-reviewer", "sources", "targets"]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -86,7 +89,8 @@ function parseArgs(argv: string[]): ParsedFlags {
           } else {
             flags[key] = true;
           }
-        } else if (next !== undefined && (!next.startsWith("-") || (key === "limit" && /^-\d+$/.test(next)))) {
+        } else if (textOptions.has(key) && next !== undefined &&
+            (freeText.has(key) || !next.startsWith("-") || (key === "limit" && /^-\d+$/.test(next)))) {
           flags[key] = next;
           i++;
         } else {
@@ -108,7 +112,7 @@ function printHelp(): void {
   process.stdout.write(`agent-evolver — Cross-agent self-evolution & methodology sync CLI
 
 Usage:
-  agent-evolver <command> [options]
+  agent-evolver [--evolver-home <dir>] <command> [options]
   agent-evolver --version | -v          Print the package version
 
 Commands:
@@ -125,7 +129,7 @@ Commands:
   scheduler <status|install|uninstall> [--backend auto|systemd|cron|launchd|windows-task]
   logs [--limit <n>] [--command <cmd>] [--status <status>] [--trigger <trigger>]
   review list                        List pending global pack reviews
-  review apply [--review <path>]      Approve, publish, and sync a global pack review
+  review apply [--review <path>] [--digest <sha256>]      Approve, publish, and sync a global pack review
   inspect                             Show global pack contents, reviews, candidates, and rollback tags
   audit [--since <date>] [--json]      Audit pipeline invariants without writing state
   doctor                              Inspect environment, pack lint, sync health, scheduler, and dedup
@@ -141,7 +145,7 @@ Commands:
   project disable [dir]              Disable collection and evolution for a registered project
   project list                       List registered projects and private pack status
   project status [dir]               Inspect the charter, snapshots, reviews, and scorecard
-  project apply [dir] [--review <path>]
+  project apply [dir] [--review <path>] [--digest <sha256>]
   project rollback [dir] [--to <version>] [--reason <msg>]
   project uninstall [dir] [--keep-config] [--remove-private]
   lint [pack-dir]                     Validate pack budgets, schema, SKILL frontmatter, and zero leakage
@@ -254,7 +258,7 @@ async function main(): Promise<void> {
   }
 
   const trigger = resolveRunTrigger(flags.trigger);
-  const paths = resolvePaths();
+  const paths = resolvePaths({ evolverHome: textFlag(flags, "evolver-home") });
   let config = loadConfig(paths);
   const cliEntryPath = fileURLToPath(import.meta.url);
   const runtime = () => recordRuntimeMetadata(paths, { cliEntryPath, packageVersion: readPackageVersion() });
@@ -300,7 +304,11 @@ async function main(): Promise<void> {
       }
       throw error;
     }
-    persist();
+    try {
+      persist();
+    } catch (logError) {
+      warn(["Failed to record run: " + messageOf(logError)]);
+    }
     return result;
   }
 
@@ -511,7 +519,7 @@ async function main(): Promise<void> {
         process.stdout.write(JSON.stringify({ ok: true, pendingReviews: listGlobalReviews(paths) }, null, 2) + "\n");
       } else if (sub === "apply") {
         rejectUnsupportedDryRun(flags, "review apply");
-        const result = await applyGlobalReview(config, paths, { reviewPath: textFlag(flags, "review"), trigger });
+        const result = await applyGlobalReview(config, paths, { reviewPath: textFlag(flags, "review"), expectedDigest: textFlag(flags, "digest"), trigger });
         process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       } else {
         throw new Error("Usage: agent-evolver review <list|apply> [--review <path>]");
@@ -627,7 +635,7 @@ async function main(): Promise<void> {
           case "status":
             return getProjectStatus(config, paths, dir);
           case "apply":
-            return applyProjectReview(config, paths, { dirOrId: dir, reviewPath: textFlag(flags, "review") });
+            return applyProjectReview(config, paths, { dirOrId: dir, reviewPath: textFlag(flags, "review"), expectedDigest: textFlag(flags, "digest") });
           case "rollback":
             return rollbackProject(config, paths, { dirOrId: dir, toVersion: textFlag(flags, "to"), reason: textFlag(flags, "reason") });
           case "uninstall":
@@ -714,19 +722,20 @@ async function main(): Promise<void> {
       rejectUnsupportedDryRun(flags, "rollback");
       const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
       const reason = asString(flags.reason) ?? "Manual rollback requested via CLI";
-      const result = await logRun("rollback", { version: globalVersion }, (log) => {
+      const result = await logRun("rollback", { version: globalVersion }, (log) => withGlobalEvolutionLock(paths, () => {
         const rb = rollbackPack(packDir, {
           toTag: asString(flags.to),
           reason,
           autoGitCommitTag: config.publish.autoGitCommitTag,
           autoGitPush: config.publish.autoGitPush,
+          branch: config.pack.branch,
           extraDenylist: getGlobalDenylistPatterns(config),
         });
         const synced = syncNow(config, paths, { noPull: true, cliEntryPath });
         log.status = synced.warnings?.length ? "warn" : "ok";
         log.versionAfter = rb.newVersion;
         return { rollback: rb, synced };
-      });
+      }));
       process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       return;
     }

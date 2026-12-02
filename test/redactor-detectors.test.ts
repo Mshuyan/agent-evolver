@@ -167,7 +167,7 @@ test("redactText and replacePathPrefix respect path boundaries (/home/u must not
     homeDir: "/home/u",
     workspaceRoots: ["/home/u/work"],
   });
-  assert.equal(out, "<WORKSPACE_1>/a.ts and /home/user2/b.ts");
+  assert.equal(out, "<WORKSPACE_1>/a.ts and <HOST_PATH>");
 
   assert.equal(
     replacePathPrefix("/home/user2/x /home/u/y", "/home/u", "<HOME>"),

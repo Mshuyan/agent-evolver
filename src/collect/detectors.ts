@@ -260,26 +260,48 @@ export function normalizeCommandKey(tc: ToolEvent): string {
 
 /** Tool names whose leader command is navigation/inspection, never verification. */
 const NON_VERIFY_LEADER_RE =
-  /^(ls|cat|echo|pwd|cd|mkdir|touch|rm|mv|cp|printf|head|tail|less|more|which|whoami|hostname|date|export|source|set|unset|true|false|sleep|find|grep|sed|awk|wc|sort|uniq|tar|zip|unzip|chmod|chown|ln|kill|ps|top|env)(\s|$)/;
+  /^(ls|cat|echo|write-(?:output|host)|pwd|cd|mkdir|touch|rm|mv|cp|printf|head|tail|less|more|which|whoami|hostname|date|export|source|set|unset|true|false|sleep|find|grep|sed|awk|wc|sort|uniq|tar|zip|unzip|chmod|chown|ln|kill|ps|top|env|git|curl)(\s|$)/i;
 
 const VERIFY_COMMAND_RES: RegExp[] = [
-  /\b(?:npm|yarn|pnpm|bun)\s+(?:run(?:\s+\S+)?|test|t|exec|doctor|lint|build|check|typecheck|verify|validate)\b/,
-  /\bgo\s+(?:test|vet|build)\b/,
-  /\bnode\s+--test\b/,
-  /\bpython3?\s+-m\s+(?:pytest|unittest|nose2?)\b/,
-  /\bgit\s+(?:status|diff)\b/,
-  /\b(?:cargo|mvn|gradle|gradlew|make|cmake|ninja|pytest|vitest|jest|mocha|tsc|eslint|biome|ruff|mypy|shellcheck|hadolint|rspec|phpunit|diff|curl|doctor|verify|validate)\b/,
-  /\b(?:dotnet|swift|flutter)\s+test\b/,
-  /\bterraform\s+(?:validate|plan)\b/,
-  /\bkubectl\s+diff\b/,
-  /\bpaseo\s+plugin\s+(?:reload|ls)\b/,
-  /\bsystemctl\s+--user\s+(?:status|is-active|list-timers)\b/,
-  /\bnode_modules\/\.bin\/\S+/,
+  /^(?:npm|yarn|pnpm|bun)\s+(?:run(?:-script)?\s+)?(?:test(?:s)?|t|doctor|lint|build|check|type[-_]?check|verify|validate|ci)(?=$|[\s:._-])/,
+  /^(?:(?:npm|yarn|pnpm|bun)\s+(?:exec|dlx|x)\s+(?:--\s+)?|npx\s+)(?:vitest|jest|mocha|tsc|eslint|biome|playwright\s+test)(?=\s|$)/,
+  /^go\s+(?:test|vet|build)\b/,
+  /^node\s+--test\b/,
+  /^python3?\s+-m\s+(?:pytest|unittest|nose2?)\b/,
+  /^(?:cargo|mvnw?|gradle|gradlew|make|cmake|ninja|pytest|vitest|jest|mocha|tsc|eslint|biome|ruff|mypy|shellcheck|hadolint|rspec|phpunit|diff|doctor|verify|validate)(?=\s|$)/,
+  /^(?:dotnet|swift|flutter|playwright)\s+test\b/,
+  /^terraform\s+(?:validate|plan)\b/,
+  /^kubectl\s+diff\b/,
+  /^paseo\s+plugin\s+(?:reload|ls)\b/,
+  /^systemctl\s+--user\s+(?:status|is-active|list-timers)\b/,
 ];
 
 /** Script names that denote verification work: run-tests.sh, check.sh, ... */
-const VERIFY_SCRIPT_NAME_RE = /(^|[-_.])(test|tests|spec|build|lint|check|verify|validate|ci)([-_.]|$)/;
+const VERIFY_SCRIPT_NAME_RE = /(^|[-_.])(test|tests|spec|build|lint|check|typecheck|verify|validate|ci)([-_.]|$)/;
 const SCRIPT_INTERPRETER_RE = /^(bash|sh|zsh|node|python3?|ruby|perl)$/;
+
+/** Separate shell operators only outside quoted strings and escaped text. */
+function shellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let quote: string | undefined;
+  let start = 0;
+  for (let i = 0; i < command.length; i++) {
+    const char = command[i]!;
+    if ((char === "\\" && quote !== "'" && /[\s'";|&]/.test(command[i + 1] ?? "")) ||
+        (char === "\x60" && quote !== "'")) {
+      i++;
+    } else if (quote) {
+      if (char === quote) quote = undefined;
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (/[;&|\n]/.test(char)) {
+      segments.push(command.slice(start, i));
+      start = i + 1;
+    }
+  }
+  segments.push(command.slice(start));
+  return segments;
+}
 
 /**
  * True when a shell command actually performs build/test/check/verification
@@ -287,23 +309,26 @@ const SCRIPT_INTERPRETER_RE = /^(bash|sh|zsh|node|python3?|ruby|perl)$/;
  * never qualify, even if their arguments mention "test".
  */
 export function isVerificationCommand(command: string): boolean {
-  const segments = command.split(/&&|\|\||[;|\n]/);
-  for (const rawSegment of segments) {
+  for (const rawSegment of shellSegments(command)) {
     const segment = rawSegment
       .trim()
       .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/, "")
       .replace(/^(?:sudo|time|env|nohup|exec)\s+/g, "");
-    if (!segment || NON_VERIFY_LEADER_RE.test(segment)) continue;
-    if (VERIFY_COMMAND_RES.some((re) => re.test(segment))) return true;
-
-    const tokens = segment.split(/\s+/);
-    const leader = (tokens[0]!.split("/").pop() || tokens[0]!).replace(/\.(sh|py|js|ts|rb|pl)$/, "");
+    const executable = /^(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(segment);
+    if (!executable) continue;
+    const base = (executable[1] ?? executable[2] ?? executable[3]!).split(/[/\\]/).pop()!;
+    const leader = base.replace(/\.(cmd|exe|bat|sh|py|js|ts|rb|pl)$/i, "").toLowerCase();
+    const args = segment.slice(executable[0].length);
+    const normalized = leader + args;
+    if (NON_VERIFY_LEADER_RE.test(normalized)) continue;
+    if (VERIFY_COMMAND_RES.some((re) => re.test(normalized))) return true;
     if (VERIFY_SCRIPT_NAME_RE.test(leader)) return true;
     if (SCRIPT_INTERPRETER_RE.test(leader)) {
-      const scriptArg = tokens.slice(1).find((t) => !t.startsWith("-"));
+      if (/^\s+-(?:c|e|p|m)(?:\s|$)/.test(args)) continue;
+      const scriptArg = args.trim().split(/\s+/).find((t) => !t.startsWith("-"));
       if (scriptArg) {
-        const base = (scriptArg.split("/").pop() || scriptArg).replace(/\.(sh|py|js|ts|rb|pl)$/, "");
-        if (VERIFY_SCRIPT_NAME_RE.test(base)) return true;
+        const script = (scriptArg.split(/[/\\]/).pop() || scriptArg).replace(/\.(sh|py|js|ts|rb|pl)$/, "");
+        if (VERIFY_SCRIPT_NAME_RE.test(script) || VERIFY_COMMAND_RES.some((re) => re.test(script))) return true;
       }
     }
   }
