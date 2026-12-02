@@ -201,6 +201,9 @@ function parseClaudeJsonlFile(
       turns.push({
         index: turns.length,
         role,
+        origin: role === "user" && (obj.isMeta === true || typeof obj.sourceToolUseID === "string")
+          ? (/^Base directory for this skill:/i.test(text) ? "skill" : "system")
+          : undefined,
         timestamp: ts || startedAt || new Date(0).toISOString(),
         text,
         toolCalls,

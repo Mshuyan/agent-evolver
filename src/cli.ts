@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectSessionsAndIncidents } from "./collect/collector.js";
+import { runPipelineAudit } from "./commands/audit.js";
 import { runDoctor } from "./commands/doctor.js";
 import {
   applyProjectReview,
@@ -126,6 +127,7 @@ Commands:
   review list                        List pending global pack reviews
   review apply [--review <path>]      Approve, publish, and sync a global pack review
   inspect                             Show global pack contents, reviews, candidates, and rollback tags
+  audit [--since <date>] [--json]      Audit pipeline invariants without writing state
   doctor                              Inspect environment, pack lint, sync health, scheduler, and dedup
   uninstall [--keep-config]           Remove managed rules, skills, hooks, and scheduler timers
   collect [--since <ISO-date>]        Collect incremental redacted incidents and stitch Task Arcs
@@ -512,6 +514,15 @@ async function main(): Promise<void> {
 
     case "inspect": {
       process.stdout.write(JSON.stringify(inspectGlobalPack(config, paths), null, 2) + "\n");
+      return;
+    }
+
+    case "audit": {
+      const report = await runPipelineAudit(config, paths, {
+        since: asString(flags.since), date: asString(flags.date),
+      });
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+      if (!report.ok) process.exitCode = 1;
       return;
     }
 

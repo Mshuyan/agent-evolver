@@ -2,8 +2,10 @@ export interface RedactOptions {
   homeDir: string;
   workspaceRoots?: string[];
   denylistPatterns?: string[];
-  /** Project redaction supplies its own fallback for unknown home/host paths. */
-  redactHostMounts?: boolean;
+  preserveProjectRoot?: string;
+  unknownMountLabel?: "<HOST_PATH>" | "<HOME>";
+  maskUnknownHomes?: boolean;
+  truncateMode?: "focus" | "head";
   maxLen?: number;
   /**
    * Optional focus for window truncation: a RegExp or a literal keyword.
@@ -46,15 +48,54 @@ const DEFAULT_FOCUS_RE =
 /** Characters that may legitimately terminate a filesystem path prefix. */
 const PATH_BOUNDARY_RE = /[/\\\s"')\],;:]/;
 
-const HOST_MOUNT_PATH_RES = [
-  /\/mnt\/host-[a-z](?:\/[^\s"'\x60<>()[\]{},;]+)+/g,
-  /\/mnt\/[a-z]\/Users\/[^\s"'\x60<>()[\]{},;]+/g,
-  /[A-Za-z]:[\\/]Users[\\/][^\s"'\x60<>()[\]{},;]+/gi,
-];
+const HOST_MOUNT_RE = /[/\\]+mnt[/\\]+host-[a-z](?=[/\\\s"'<>()[\]{},;:]|$)(?:[/\\]+[^\s"'\x60<>()[\]{},;]*)?|[/\\]+mnt[/\\]+[a-z][/\\]+Users[/\\]+[^\s"'\x60<>()[\]{},;]+/gi;
+const UNKNOWN_WINDOWS_HOME_RE = /[a-z]:[/\\]+Users[/\\]+[^/\\\s"'\x60<>()[\]{},;:]+/gi;
+const UNKNOWN_POSIX_HOME_RE = /[/\\]+(?:home|Users)[/\\]+[^/\\\s"'\x60<>()[\]{},;:]+/gi;
+const PATH_START = "(?<![\\w./\\\\-])";
+const PATH_TERMINATORS = String.raw`\s"\x60'()\[\]{},;:<>`;
+const PATH_END = "(?=$|[" + PATH_TERMINATORS + "])";
+const PATH_END_OR_SEPARATOR = "(?=$|[/\\\\ " + PATH_TERMINATORS + "])";
+const slashPath = (value: string) => value.replace(/[/\\]+/g, "/").replace(/\/+$/, "");
+
+function pathPrefixPattern(prefix: string, suffix: string): RegExp {
+  const escaped = slashPath(prefix).split("/").map((part) =>
+    part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[/\\\\]+");
+  const flags = process.platform === "win32" || /^[a-z]:/i.test(prefix) ? "gi" : "g";
+  return new RegExp(PATH_START + escaped + suffix, flags);
+}
+
+export function replaceKnownPath(input: string, prefix: string, label: string): string {
+  return slashPath(prefix)
+    ? input.replace(pathPrefixPattern(prefix, PATH_END_OR_SEPARATOR), label)
+    : input;
+}
+
+function projectRelativePaths(input: string, projectRoot: string, workspaceRoots: string[]) {
+  const root = slashPath(projectRoot);
+  if (!root) return { input, workspaceRoots };
+  const key = (value: string) =>
+    process.platform === "win32" || /^[a-z]:/i.test(root) ? value.toLowerCase() : value;
+  return {
+    input: input.replace(pathPrefixPattern(root, "[/\\\\]+"), "").replace(pathPrefixPattern(root, PATH_END), "."),
+    workspaceRoots: workspaceRoots.map(slashPath).filter((candidate) => key(candidate) !== key(root))
+      .map((candidate) => key(candidate).startsWith(key(root) + "/") ? candidate.slice(root.length + 1) : candidate),
+  };
+}
+
+export function containsHostMountPath(input: string): boolean {
+  return input.search(HOST_MOUNT_RE) !== -1;
+}
+
+export function redactProjectText(input: string, projectRoot: string, opts: RedactOptions): string {
+  return redactText(input, { ...opts, preserveProjectRoot: projectRoot, unknownMountLabel: "<HOME>", maskUnknownHomes: true });
+}
 
 export function redactText(input: string, opts: RedactOptions): string {
   if (!input) return "";
-  let out = input;
+  const relative = opts.preserveProjectRoot
+    ? projectRelativePaths(input, opts.preserveProjectRoot, opts.workspaceRoots ?? [])
+    : { input, workspaceRoots: opts.workspaceRoots ?? [] };
+  let out = relative.input;
 
   // 1. Secrets & credentials first, with deterministic per-call numbering.
   //    Identical secret values reuse the same number; numbering follows
@@ -86,29 +127,22 @@ export function redactText(input: string, opts: RedactOptions): string {
 
   // 3. Known workspace roots (longest first to avoid partial match shadowing).
   //    Boundary-aware: `/home/u` must not clobber `/home/user2`.
-  const roots = [...new Set((opts.workspaceRoots ?? []).filter(Boolean))].sort(
+  const roots = [...new Set(relative.workspaceRoots.filter(Boolean))].sort(
     (a, b) => b.length - a.length
   );
   roots.forEach((root, idx) => {
     const label = `<WORKSPACE_${idx + 1}>`;
-    out = replacePathPrefix(out, root, label);
-    const winStyle = root.replace(/\//g, "\\");
-    if (winStyle !== root) {
-      out = replacePathPrefix(out, winStyle, label);
-    }
+    out = replaceKnownPath(out, root, label);
   });
 
-  // 4. Home directory path (boundary-aware as well)
-  if (opts.homeDir) {
-    for (const home of new Set([opts.homeDir, opts.homeDir.replace(/\\/g, "/"), opts.homeDir.replace(/\//g, "\\")])) {
-      out = replacePathPrefix(out, home, "<HOME>");
-    }
-  }
-
-  // Known prefixes keep their more useful labels. Mask only remaining host paths.
-  if (opts.redactHostMounts !== false) {
-    for (const re of HOST_MOUNT_PATH_RES) out = out.replace(re, "<HOST_PATH>");
-  }
+  // Known home prefixes retain useful suffixes. Unknown mount paths do not.
+  out = replaceKnownPath(out, opts.homeDir, "<HOME>");
+  const mountLabel = opts.unknownMountLabel ?? "<HOST_PATH>";
+  out = out.replace(HOST_MOUNT_RE, mountLabel);
+  const windowsHomes = opts.maskUnknownHomes ? UNKNOWN_WINDOWS_HOME_RE :
+    new RegExp(UNKNOWN_WINDOWS_HOME_RE.source + String.raw`[^\s"'\x60<>()[\]{},;]*`, "gi");
+  out = out.replace(windowsHomes, opts.maskUnknownHomes ? "<HOME>" : mountLabel);
+  if (opts.maskUnknownHomes) out = out.replace(UNKNOWN_POSIX_HOME_RE, "<HOME>");
 
   // 5. Network & personal identifiers
   out = out.replace(EMAIL_RE, "<EMAIL>");
@@ -117,7 +151,9 @@ export function redactText(input: string, opts: RedactOptions): string {
   out = replaceIpv4ProtectingVersions(out);
 
   const maxLen = opts.maxLen ?? 1200;
-  return truncateWindow(out, maxLen, opts.focusPattern);
+  return opts.truncateMode === "head"
+    ? out.slice(0, Math.max(0, maxLen)).trimEnd()
+    : truncateWindow(out, maxLen, opts.focusPattern);
 }
 
 /**
@@ -125,7 +161,7 @@ export function redactText(input: string, opts: RedactOptions): string {
  * (global flag enforced); anything else is a case-insensitive literal.
  * Invalid regex syntax degrades to a literal match of the whole entry.
  */
-function compileDenylistPattern(pattern: string): RegExp {
+export function compileDenylistPattern(pattern: string): RegExp {
   const slashForm = /^\/(.+)\/([a-z]*)$/s.exec(pattern);
   if (slashForm) {
     try {

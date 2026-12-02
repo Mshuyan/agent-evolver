@@ -26,8 +26,9 @@ import { collectDshSessions } from "./adapters/dsh.js";
 import { collectOpenCodeSessions } from "./adapters/opencode.js";
 import { loadPaseoAgentIndex } from "./adapters/shared.js";
 import { attributeVersion, loadDeployments } from "./attribution.js";
-import { detectFrictionSignals, inferMistakeClass } from "./detectors.js";
-import { redactText, truncateWindow, type RedactOptions } from "./redactor.js";
+import { detectFrictionSignals, extractSkillReads, inferMistakeClass } from "./detectors.js";
+import { canonicalizeSession, isInternalEvolverSession } from "./normalize.js";
+import { redactProjectText, redactText, type RedactOptions } from "./redactor.js";
 import { stitchTaskArcs } from "./stitcher.js";
 
 export interface CollectOptions {
@@ -108,45 +109,32 @@ export function matchEnabledProject(
   return best;
 }
 
-/** Keep paths under this project useful without retaining its absolute root. */
-export function redactProjectText(input: string, projectRoot: string, opts: RedactOptions): string {
-  const root = slashPath(projectRoot);
-  const esc = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const rootPattern = root.split("/").map(esc).join("[/\\\\]");
-  const flags = process.platform === "win32" || /^[a-z]:/i.test(root) ? "gi" : "g";
-  const boundary = "(?=$|[\\s\"`'()\\[\\]{},;:<>])";
-  const start = "(?<![\\w./\\\\-])";
-  const prefix = new RegExp(`${start}${rootPattern}[/\\\\]+`, flags);
-  const standalone = new RegExp(`${start}${rootPattern}${boundary}`, flags);
-  let out = root ? input.replace(prefix, "").replace(standalone, ".") : input;
+export { redactProjectText } from "./redactor.js";
 
-  // Match home paths in either slash style before the fallback for unfamiliar
-  // home/host mounts. Known workspace roots retain their workspace labels.
-  const workspaceRoots = (opts.workspaceRoots ?? [])
-    .filter((candidate) => projectPathKey(candidate) !== projectPathKey(projectRoot))
-    .map((candidate) => {
-      const other = slashPath(candidate);
-      // A nested workspace's absolute prefix has already been shortened by
-      // the replacement above. Match the remaining nested prefix as well.
-      return root && isPathWithinProject(other, root) ? other.slice(root.length + 1) : other;
-    });
-  out = redactText(out, { ...opts, workspaceRoots, redactHostMounts: false, maxLen: Infinity });
-  const home = slashPath(opts.homeDir);
-  if (home) {
-    const homePattern = home.split("/").map(esc).join("[/\\\\]");
-    const homeFlags = process.platform === "win32" || /^[a-z]:/i.test(home) ? "gi" : "g";
-    out = out.replace(new RegExp(`${start}${homePattern}(?=[/\\\\])|${start}${homePattern}${boundary}`, homeFlags), "<HOME>");
-  }
-  out = out.replace(/(?<![\w./\\-])(?:\/mnt\/host-[a-z](?:\/[^\s"'\x60),;:]+)?|\/home\/[^/\s"'\x60]+|\/Users\/[^/\s"'\x60]+|[a-z]:[/\\]Users[/\\][^/\\\s"'\x60]+)(?=$|[/\\\s"'\x60),;:])/gi, "<HOME>");
-  return truncateWindow(out, opts.maxLen ?? 1200, opts.focusPattern);
+function resolveSignalOwnership(
+  sig: FrictionSignal,
+  owners: NormalizedSession[],
+  arc: NormalizedArc,
+  fallbackOccurredAt: string,
+  timezone: string,
+) {
+  const ownerSession = owners.find((session) => session.frictionSignals.includes(sig)) ?? owners[0];
+  const occurredAt = (ownerSession
+    ? [ownerSession.turns.find((turn) => turn.index === sig.turnIndex)?.timestamp, ownerSession.endedAt, ownerSession.startedAt]
+    : [arc.endedAt, arc.startedAt]
+  ).find((time): time is string => Boolean(time && Number.isFinite(Date.parse(time)))) ?? fallbackOccurredAt;
+  return {
+    cwd: ownerSession ? ownerSession.cwd : arc.cwd,
+    effectiveVersion: ownerSession ? ownerSession.effectiveVersion : arc.effectiveVersion,
+    occurredAt,
+    date: formatDateInTimezone(new Date(occurredAt), timezone),
+    sources: ownerSession ? [ownerSession.source] : arc.sources,
+    sessionIds: ownerSession ? [...new Set(owners.map((session) => session.sessionId))] : arc.sessionIds,
+  };
 }
 
-function explicitProjectOverride(session: NormalizedSession, turnIndex: number): string | undefined {
-  const index = session.turns.findIndex((turn) => turn.index === turnIndex);
-  if (index < 0) return undefined;
-  const pattern = /\b(PP-[A-Z]+-\d{2})\b/;
-  const assistant = session.turns.slice(0, index).findLast((turn) => turn.role === "assistant");
-  return pattern.exec(session.turns[index]!.text)?.[1] ?? pattern.exec(assistant?.text ?? "")?.[1];
+function incidentExcerptOptions(sig: FrictionSignal): Pick<RedactOptions, "truncateMode"> {
+  return sig.type === "USER_CORRECTION" || sig.type === "SESSION_REVIEW_SAMPLE" ? { truncateMode: "head" } : {};
 }
 
 function inferSignalClass(signal: FrictionSignal): string | undefined {
@@ -232,8 +220,13 @@ export async function collectSessionsAndIncidents(
     } else if (source === "codex") {
       batch = collectCodexSessions(paths.codexSessionsDir, workingWatermarks, adapterOpts);
     }
-    bySource[source] = batch.length;
-    allSessions.push(...batch);
+    bySource[source] = 0;
+    for (const raw of batch) {
+      const session = canonicalizeSession(raw, extractSkillReads);
+      if (isInternalEvolverSession(session)) continue;
+      allSessions.push(session);
+      bySource[session.source] = (bySource[session.source] ?? 0) + 1;
+    }
   }
 
   const deployments = loadDeployments(paths.deploymentsFile);
@@ -283,9 +276,6 @@ export async function collectSessionsAndIncidents(
     workspaceRoots: globalWorkspaceRoots,
     denylistPatterns: getGlobalDenylistPatterns(config),
   };
-  const redactGlobal = (text: string, focusPattern?: string) =>
-    redactText(text, { ...globalRedactOpts, focusPattern });
-
   const candidates: RedactedIncident[] = [];
   const projectState = new Map<string, {
     privatePaths: ReturnType<typeof resolveProjectPrivatePaths>;
@@ -297,20 +287,12 @@ export async function collectSessionsAndIncidents(
   const nowIso = new Date().toISOString();
 
   for (const arc of arcs) {
-    const project = match(arc.cwd);
-    const arcOccurredAt = [arc.endedAt, arc.startedAt].find((time) => Number.isFinite(Date.parse(time))) ?? nowIso;
-
     for (const sig of arc.frictionSignals) {
       const isSample = sig.type === "SESSION_REVIEW_SAMPLE";
       const owners = arc.sessions.filter((session) => session.frictionSignals.some((signal) =>
         signal === sig || (!isSample && signal.type === sig.type && signal.evidenceExcerpt === sig.evidenceExcerpt)));
-      const ownerSession = owners[0];
-      const ownerEndedAt = ownerSession?.endedAt ?? arcOccurredAt;
-      const turnTime = ownerSession?.turns[sig.turnIndex]?.timestamp || ownerEndedAt;
-      const occurredAt = [turnTime, ownerEndedAt].find((time) => Number.isFinite(Date.parse(time))) ?? arcOccurredAt;
-      const dateStr = formatDateInTimezone(new Date(occurredAt), config.schedule.timezone);
-      const sources = [...new Set(owners.map((session) => session.source))];
-      const sessionIds = [...new Set(owners.map((session) => session.sessionId))];
+      const { cwd, effectiveVersion, occurredAt, date, sources, sessionIds } =
+        resolveSignalOwnership(sig, owners, arc, nowIso, config.schedule.timezone);
       const sampleIdentity = isSample ? ":" + sessionIds.join(",") : "";
       const id = crypto
         .createHash("sha256")
@@ -320,21 +302,21 @@ export async function collectSessionsAndIncidents(
 
       candidates.push({
         id,
-        date: dateStr,
+        date,
         arcId: arc.arcId,
-        sources: sources.length > 0 ? sources : arc.sources,
+        sources,
         sessionIds,
-        effectiveVersion: ownerSession?.effectiveVersion ?? arc.effectiveVersion,
+        effectiveVersion,
         signalType: sig.type,
         severity: sig.severity,
-        summary: redactGlobal(sig.summary),
-        contextExcerpt: redactGlobal(sig.evidenceExcerpt, sig.type === "USER_CORRECTION" ? "" : undefined),
+        summary: redactText(sig.summary, globalRedactOpts),
+        contextExcerpt: redactText(sig.evidenceExcerpt, { ...globalRedactOpts, ...incidentExcerptOptions(sig) }),
         suspectedOverridePrincipleId: sig.suspectedOverridePrincipleId,
         createdAt: nowIso,
         occurredAt,
         inferredMistakeClass: inferSignalClass(sig),
         scope: "global",
-        projectId: project?.id ?? null,
+        projectId: match(cwd)?.id ?? null,
         projectRoot: null,
       });
     }
@@ -348,7 +330,7 @@ export async function collectSessionsAndIncidents(
       projectSessions.set(owner, sessions);
     }
     for (const [owner, sessions] of projectSessions) {
-      collectProjectIncidents(owner, sessions, arc, arcOccurredAt);
+      collectProjectIncidents(owner, sessions, arc);
     }
   }
 
@@ -356,7 +338,6 @@ export async function collectSessionsAndIncidents(
     project: ProjectEvolutionEntry,
     sessions: NormalizedSession[],
     arc: NormalizedArc,
-    occurredAt: string
   ): void {
     let state = projectState.get(project.id);
     if (!state) {
@@ -381,41 +362,36 @@ export async function collectSessionsAndIncidents(
       };
       projectState.set(project.id, state);
     }
-    const effectiveVersion =
-      attributeVersion(arc.startedAt, state.deployments) ?? state.manifest?.packVersion ?? null;
     const projectPrinciples = state.manifest?.principles;
     for (const session of sessions) {
+      const effectiveVersion =
+        attributeVersion(session.startedAt, state.deployments) ?? state.manifest?.packVersion ?? null;
       const signals: FrictionSignal[] = projectPrinciples?.length
         ? detectFrictionSignals(session, projectPrinciples)
         : session.frictionSignals.filter((signal) => arc.frictionSignals.includes(signal));
       for (const sig of signals) {
-        const overrideId = sig.type === "USER_CORRECTION" && !sig.suspectedOverridePrincipleId?.startsWith("PP-")
-          ? explicitProjectOverride(session, sig.turnIndex) ?? sig.suspectedOverridePrincipleId
-          : sig.suspectedOverridePrincipleId;
-        const turnTime = session.turns.find((turn) => turn.index === sig.turnIndex)?.timestamp;
-        const signalTime = [turnTime, session.endedAt, occurredAt].find(
-          (value): value is string => Boolean(value && Number.isFinite(Date.parse(value)))
-        )!;
+        const { occurredAt, date, sources, sessionIds } =
+          resolveSignalOwnership(sig, [session], arc, nowIso, config.schedule.timezone);
         const id = crypto.createHash("sha256")
           .update(`${project.id}:${arc.arcId}:${session.sessionId}:${sig.type}:${sig.turnIndex}:${sig.summary}`)
           .digest("hex").slice(0, 16);
         state.candidates.push({
           id,
-          date: formatDateInTimezone(new Date(signalTime), config.schedule.timezone),
+          date,
           arcId: arc.arcId,
-          sources: [session.source],
-          sessionIds: [session.sessionId],
+          sources,
+          sessionIds,
           effectiveVersion,
           signalType: sig.type,
           severity: sig.severity,
           summary: redactProjectText(sig.summary, project.rootPath, state.redactOpts),
           contextExcerpt: redactProjectText(sig.evidenceExcerpt, project.rootPath, {
             ...state.redactOpts,
-            focusPattern: sig.type === "USER_CORRECTION" ? "" : undefined,
+            ...incidentExcerptOptions(sig),
           }),
-          suspectedOverridePrincipleId: overrideId,
+          suspectedOverridePrincipleId: sig.suspectedOverridePrincipleId,
           createdAt: nowIso,
-          occurredAt: signalTime,
+          occurredAt,
           inferredMistakeClass: inferSignalClass(sig),
           scope: "project",
           projectId: project.id,

@@ -6,6 +6,7 @@ import type {
   SourceName,
 } from "../types.js";
 import { gitResolveRepoRoot } from "../utils/git.js";
+import { cleanUserText, isHumanUserTurn, stripPromptWrappers } from "./normalize.js";
 
 type LinkReason = NormalizedArc["linkReason"];
 
@@ -54,7 +55,8 @@ const CJK_STOP_BIGRAMS = new Set([
  */
 function topicKeywords(session: NormalizedSession): Set<string> {
   const text = session.turns
-    .map((t) => t.text)
+    .flatMap((t) => isHumanUserTurn(t) ? [cleanUserText(t)] :
+      t.role === "assistant" ? [stripPromptWrappers(t.text)] : [])
     .join("\n")
     .slice(0, 50_000)
     .toLowerCase();

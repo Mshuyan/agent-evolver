@@ -8,20 +8,66 @@ export interface RunnerExecutionOptions {
   execCli?: typeof execCliSync;
 }
 
+function runnerEffort(spec: RunnerSpec): string | undefined {
+  const value = spec.effort?.trim();
+  return value && !/^(auto|default)$/i.test(value) ? value : undefined;
+}
+
+export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string) {
+  const effort = runnerEffort(spec);
+  const cli = (command: string, args: string[], stdinArgs?: string[]) =>
+    ({ command, args, windowsPrompt: { text: prompt, stdinArgs } });
+
+  if (spec.adapter === "claude-cli") {
+    const args = ["--output-format", "text", "--no-session-persistence", "--tools", "", "--disable-slash-commands"];
+    if (spec.model && spec.model !== "default") {
+      args.push("--model", spec.model);
+    }
+    if (effort) args.push("--effort", effort);
+    return cli("claude", ["-p", prompt, ...args], ["-p", ...args]);
+  }
+
+  if (spec.adapter === "antigravity-cli") {
+    const args = ["-p", prompt, "--output-format", "text", "--disable-slash-commands"];
+    if (spec.model && spec.model !== "default") {
+      args.push("--model", spec.model);
+    }
+    if (effort) args.push("--effort", effort);
+    return cli("agy", args);
+  }
+
+  if (spec.adapter === "opencode-cli") {
+    const args = ["run"];
+    if (spec.model && spec.model !== "default") {
+      args.push("--model", spec.model);
+    }
+    if (effort) args.push("--variant", effort);
+    return cli("opencode", [...args, prompt], args);
+  }
+
+  if (spec.adapter === "dsh-cli") {
+    return cli("dsh", ["headless", prompt], ["headless", "-"]);
+  }
+
+  if (spec.adapter === "codex-cli") {
+    const args = ["exec"];
+    if (spec.model && spec.model !== "default") {
+      args.push("-m", spec.model);
+    }
+    if (effort) args.push("-c", "model_reasoning_effort=" + JSON.stringify(effort));
+    return cli("codex", [...args, prompt], [...args, "-"]);
+  }
+
+  return null;
+}
+
 export async function invokeRunner(
   spec: RunnerSpec,
   prompt: string,
   opts?: RunnerExecutionOptions
 ): Promise<string> {
-  const configuredEffort = spec.effort?.trim();
-  const effort = configuredEffort && !/^(auto|default)$/i.test(configuredEffort) ? configuredEffort : undefined;
+  const effort = runnerEffort(spec);
   const timeoutMs = Math.max(5, spec.timeoutSeconds || 600) * 1000;
-  const runCli = (cmd: string, args: string[], stdinArgs?: string[]) => (opts?.execCli ?? execCliSync)(cmd, args, {
-    timeout: timeoutMs,
-    maxBuffer: 16 * 1024 * 1024,
-    windowsPrompt: { text: prompt, stdinArgs },
-  });
-
   if (spec.adapter === "mock") {
     if (opts?.mockHandler) {
       return opts.mockHandler(prompt);
@@ -32,44 +78,13 @@ export async function invokeRunner(
     throw new Error("Mock runner requires either mockHandler or valid mockResponsePath");
   }
 
-  if (spec.adapter === "claude-cli") {
-    const args = ["--output-format", "text"];
-    if (spec.model && spec.model !== "default") {
-      args.push("--model", spec.model);
-    }
-    if (effort) args.push("--effort", effort);
-    return runCli("claude", ["-p", prompt, ...args], ["-p", ...args]);
-  }
-
-  if (spec.adapter === "antigravity-cli") {
-    const args = ["-p", prompt, "--output-format", "text"];
-    if (spec.model && spec.model !== "default") {
-      args.push("--model", spec.model);
-    }
-    if (effort) args.push("--effort", effort);
-    return runCli("agy", args);
-  }
-
-  if (spec.adapter === "opencode-cli") {
-    const args = ["run"];
-    if (spec.model && spec.model !== "default") {
-      args.push("--model", spec.model);
-    }
-    if (effort) args.push("--variant", effort);
-    return runCli("opencode", [...args, prompt], args);
-  }
-
-  if (spec.adapter === "dsh-cli") {
-    return runCli("dsh", ["headless", prompt]);
-  }
-
-  if (spec.adapter === "codex-cli") {
-    const args = ["exec"];
-    if (spec.model && spec.model !== "default") {
-      args.push("-m", spec.model);
-    }
-    if (effort) args.push("-c", "model_reasoning_effort=" + JSON.stringify(effort));
-    return runCli("codex", [...args, prompt], [...args, "-"]);
+  const cli = buildRunnerCliInvocation(spec, prompt);
+  if (cli) {
+    return (opts?.execCli ?? execCliSync)(cli.command, cli.args, {
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsPrompt: cli.windowsPrompt,
+    });
   }
 
   if (spec.adapter === "openai-compatible") {

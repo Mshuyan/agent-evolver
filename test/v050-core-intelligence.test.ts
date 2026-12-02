@@ -133,23 +133,21 @@ function evolve(f: ReturnType<typeof fixture>, handler: (prompt: string) => Evol
 
 test("v0.5 forwards effort to each supported adapter and omits defaults and DSH", async (t) => {
   const specs = [
-    ["claude-cli", "claude", ["-p", "fixture", "--output-format", "text", "--effort", "high"]],
-    ["antigravity-cli", "agy", ["-p", "fixture", "--output-format", "text", "--effort", "high"]],
-    ["opencode-cli", "opencode", ["run", "--variant", "high", "fixture"]],
-    ["codex-cli", "codex", ["exec", "-c", 'model_reasoning_effort="high"', "fixture"]],
-    ["dsh-cli", "dsh", ["headless", "fixture"]],
+    ["claude-cli", "claude", ["-p", "fixture", "--output-format", "text", "--no-session-persistence", "--tools", "", "--disable-slash-commands", "--effort", "high"],
+      ["-p", "--output-format", "text", "--no-session-persistence", "--tools", "", "--disable-slash-commands", "--effort", "high"]],
+    ["antigravity-cli", "agy", ["-p", "fixture", "--output-format", "text", "--disable-slash-commands", "--effort", "high"], undefined],
+    ["opencode-cli", "opencode", ["run", "--variant", "high", "fixture"], ["run", "--variant", "high"]],
+    ["codex-cli", "codex", ["exec", "-c", 'model_reasoning_effort="high"', "fixture"], ["exec", "-c", 'model_reasoning_effort="high"', "-"]],
+    ["dsh-cli", "dsh", ["headless", "fixture"], ["headless", "-"]],
   ] as const;
-  for (const [adapter, expectedCommand, expectedArgs] of specs) {
+  for (const [adapter, expectedCommand, expectedArgs, expectedStdinArgs] of specs) {
     let calls = 0;
     assert.equal(await invokeRunner({ adapter, model: "default", timeoutSeconds: 5, effort: "high" }, "fixture", {
       execCli(command, args, opts) {
         calls++;
         assert.equal(command, expectedCommand);
         assert.deepEqual(args, expectedArgs);
-        if (adapter === "claude-cli" || adapter === "opencode-cli" || adapter === "codex-cli") {
-          assert.ok(opts?.windowsPrompt?.stdinArgs?.includes(adapter === "codex-cli" ? "-c" :
-            adapter === "claude-cli" ? "--effort" : "--variant"));
-        }
+        assert.deepEqual(opts?.windowsPrompt?.stdinArgs, expectedStdinArgs);
         return "captured";
       },
     }), "captured");
@@ -298,7 +296,7 @@ test("v0.5 normal one-session addition is stripped before staging even when it c
   let invocations = 0;
   const result = await evolve(f, (prompt) => {
     invocations++;
-    assert.match(prompt, /"id": "sample-x"/);
+    assert.match(prompt, /"id":\s*"sample-x"/);
     assert.match(prompt, /evidenceIncidentIds/);
     return proposal({ l0ToL3Findings: [finding(["sample-x"])], principleChanges: [{ ...newCard, actionText: "长".repeat(200) }] });
   });

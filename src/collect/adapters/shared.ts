@@ -14,6 +14,22 @@ export function normalizeTimestamp(raw: unknown): string {
   return new Date(0).toISOString();
 }
 
+const INTERNAL_TEXT_TYPES = new Set(["thinking", "reasoning", "redacted_thinking"]);
+
+export function unquoteJsonString(raw: string): string {
+  let value = raw.trim();
+  for (let pass = 0; pass < 2 && value.startsWith('"') && value.endsWith('"'); pass++) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (typeof parsed !== "string") break;
+      value = parsed.trim();
+    } catch {
+      break;
+    }
+  }
+  return value;
+}
+
 export function extractText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -23,6 +39,7 @@ export function extractText(content: unknown): string {
         parts.push(item);
       } else if (item && typeof item === "object") {
         const obj = item as Record<string, unknown>;
+        if (typeof obj.type === "string" && INTERNAL_TEXT_TYPES.has(obj.type)) continue;
         if (typeof obj.text === "string") parts.push(obj.text);
         else if (typeof obj.content === "string") parts.push(obj.content);
       }
@@ -31,6 +48,7 @@ export function extractText(content: unknown): string {
   }
   if (content && typeof content === "object") {
     const obj = content as Record<string, unknown>;
+    if (typeof obj.type === "string" && INTERNAL_TEXT_TYPES.has(obj.type)) return "";
     if (typeof obj.text === "string") return obj.text;
     if (typeof obj.content === "string") return obj.content;
   }
@@ -43,7 +61,7 @@ const PATCH_FILE_RE = /\*\*\* (?:Update|Add|Delete) File: (.+)/g;
 function extractPatchPaths(text: string): string[] {
   const out: string[] = [];
   for (const m of text.matchAll(PATCH_FILE_RE)) {
-    const p = m[1]?.trim();
+    const p = m[1] && unquoteJsonString(m[1]);
     if (p) out.push(p);
   }
   return out;
@@ -52,7 +70,7 @@ function extractPatchPaths(text: string): string[] {
 export function extractFilePathsFromArgs(args: unknown): string[] {
   // apply_patch arguments may be the raw patch text itself.
   if (typeof args === "string") {
-    return [...new Set(extractPatchPaths(args))];
+    return [...new Set(extractPatchPaths(unquoteJsonString(args)))];
   }
   if (!args || typeof args !== "object") return [];
   const obj = args as Record<string, unknown>;
@@ -68,13 +86,13 @@ export function extractFilePathsFromArgs(args: unknown): string[] {
     "dir_path",
   ]) {
     const v = obj[key];
-    if (typeof v === "string" && v.trim()) out.push(v.trim());
+    if (typeof v === "string" && v.trim()) out.push(unquoteJsonString(v));
   }
   for (const arrKey of ["paths", "files", "filePaths"]) {
     const arr = obj[arrKey];
     if (Array.isArray(arr)) {
       for (const item of arr) {
-        if (typeof item === "string" && item.trim()) out.push(item.trim());
+        if (typeof item === "string" && item.trim()) out.push(unquoteJsonString(item));
       }
     }
   }
@@ -82,10 +100,10 @@ export function extractFilePathsFromArgs(args: unknown): string[] {
   for (const key of ["patch", "input", "command"]) {
     const v = obj[key];
     if (typeof v === "string" && v.includes("*** ")) {
-      out.push(...extractPatchPaths(v));
+      out.push(...extractPatchPaths(unquoteJsonString(v)));
     }
   }
-  return [...new Set(out)];
+  return [...new Set(out.filter(Boolean))];
 }
 
 export function extractCommandFromArgs(args: unknown): string | undefined {
@@ -93,7 +111,7 @@ export function extractCommandFromArgs(args: unknown): string | undefined {
   const obj = args as Record<string, unknown>;
   for (const key of ["command", "CommandLine", "cmd"]) {
     const v = obj[key];
-    if (typeof v === "string" && v.trim()) return v.trim();
+    if (typeof v === "string" && v.trim()) return unquoteJsonString(v) || undefined;
   }
   return undefined;
 }

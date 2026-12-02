@@ -118,16 +118,16 @@ test("all five runner adapters preserve short arguments and use supported Window
   const short = 'fixture "prompt" & words';
   const long = "示例 \"text\" & data\r\n".repeat(750); // Longer than cmd.exe permits.
   const adapters = [
-    ["claude-cli", ["-p", short, "--output-format", "text", "--model", "fixture", "--effort", "high"], ["-p", "--output-format", "text", "--model", "fixture", "--effort", "high"]],
-    ["antigravity-cli", ["-p", short, "--output-format", "text", "--model", "fixture", "--effort", "high"], null],
+    ["claude-cli", ["-p", short, "--output-format", "text", "--no-session-persistence", "--tools", "", "--disable-slash-commands", "--model", "fixture", "--effort", "high"], ["-p", "--output-format", "text", "--no-session-persistence", "--tools", "", "--disable-slash-commands", "--model", "fixture", "--effort", "high"]],
+    ["antigravity-cli", ["-p", short, "--output-format", "text", "--disable-slash-commands", "--model", "fixture", "--effort", "high"], null],
     ["opencode-cli", ["run", "--model", "fixture", "--variant", "high", short], ["run", "--model", "fixture", "--variant", "high"]],
-    ["dsh-cli", ["headless", short], null],
+    ["dsh-cli", ["headless", short], ["headless", "-"]],
     ["codex-cli", ["exec", "-m", "fixture", "-c", 'model_reasoning_effort="high"', short], ["exec", "-m", "fixture", "-c", 'model_reasoning_effort="high"', "-"]],
   ] as const;
   for (const [adapter, shortArgs, stdinArgs] of adapters) {
     const spec: RunnerSpec = { adapter, model: "fixture", timeoutSeconds: 10, effort: "high" };
     assert.deepEqual(JSON.parse(await invokeRunner(spec, short)), { args: shortArgs, input: null });
-    const useStdin = process.platform === "win32" && stdinArgs !== null;
+    const useStdin = stdinArgs !== null;
     assert.deepEqual(JSON.parse(await invokeRunner(spec, long)), {
       args: useStdin ? stdinArgs : shortArgs.map((arg) => arg === short ? long : arg),
       input: useStdin ? long : null,

@@ -103,8 +103,42 @@ export function quoteWindowsCmdArg(arg: string): string {
 }
 
 export interface ExecCliSyncOptions extends ExecFileSyncOptions, ExecutableOptions {
-  /** Use these stdin arguments for a Windows batch shim or a long Windows prompt. */
+  /** Use these stdin arguments for a batch shim, long prompt, or option-like prompt. */
   windowsPrompt?: { text: string; stdinArgs?: string[] };
+}
+
+/**
+ * Plan the actual transport without executing it. The audit and the runner
+ * use exactly the same argument quoting, stdin routing and Windows limits.
+ */
+export function planCliInvocation(
+  executable: string,
+  args: string[],
+  windowsPrompt?: ExecCliSyncOptions["windowsPrompt"],
+  platform = process.platform,
+): { command: string; args: string[]; viaShell: boolean; input?: string } {
+  const { command, prefixArgs, viaShell } = unwrapWindowsCmdShim(executable);
+  let input: string | undefined;
+  if (windowsPrompt?.stdinArgs &&
+      (viaShell || windowsPrompt.text.length > 6000 || windowsPrompt.text.startsWith("-"))) {
+    args = windowsPrompt.stdinArgs;
+    input = windowsPrompt.text;
+  }
+
+  if (viaShell) {
+    const script = prefixArgs.at(-1)!;
+    if (/[\0\r\n]/.test(script)) throw new Error("Invalid Windows batch path");
+    const line = [script.replace(CMD_META, "^$&"), ...args.map(quoteWindowsCmdArg)].join(" ");
+    // cmd.exe has a smaller limit than CreateProcess. Fail before any truncation.
+    if (line.length > 8000) throw new Error("Arguments exceed the Windows batch command-line limit");
+    return { command, args: [...prefixArgs.slice(0, -1), '"' + line + '"'], viaShell, input };
+  }
+  const fullArgs = [...prefixArgs, ...args];
+  if (platform === "win32" &&
+      [command, ...fullArgs].map(quoteWindowsNativeArg).join(" ").length >= 32767) {
+    throw new Error("Arguments exceed the Windows native command-line limit");
+  }
+  return { command, args: fullArgs, viaShell, input };
 }
 
 export function execCliSync(cmd: string, args: string[], opts?: ExecCliSyncOptions): string {
@@ -116,29 +150,13 @@ export function execCliSync(cmd: string, args: string[], opts?: ExecCliSyncOptio
     pathExt: pathExt ?? envValue(env, "PATHEXT", platform),
   });
   if (!executable) throw new Error("Executable not found: " + cmd);
-  const { command, prefixArgs, viaShell } = unwrapWindowsCmdShim(executable);
-  if (platform === "win32" && windowsPrompt?.stdinArgs &&
-      (viaShell || windowsPrompt.text.length > 6000)) {
-    args = windowsPrompt.stdinArgs;
-    execOpts.input = windowsPrompt.text;
+  const plan = planCliInvocation(executable, args, windowsPrompt, platform);
+  if (plan.input !== undefined) {
+    execOpts.input = plan.input;
     execOpts.stdio = ["pipe", "pipe", "pipe"];
   }
-
   const fileOptions: ExecFileSyncOptionsWithStringEncoding & { windowsVerbatimArguments: boolean } = {
-    windowsHide: true, ...execOpts, encoding: "utf8", shell: false, windowsVerbatimArguments: viaShell,
+    windowsHide: true, ...execOpts, encoding: "utf8", shell: false, windowsVerbatimArguments: plan.viaShell,
   };
-  if (viaShell) {
-    const script = prefixArgs.at(-1)!;
-    if (/[\0\r\n]/.test(script)) throw new Error("Invalid Windows batch path");
-    const line = [script.replace(CMD_META, "^$&"), ...args.map(quoteWindowsCmdArg)].join(" ");
-    // cmd.exe has a smaller limit than CreateProcess. Fail before any truncation.
-    if (line.length > 8000) throw new Error(cmd + " arguments exceed the Windows batch command-line limit");
-    return execFileSync(command, [...prefixArgs.slice(0, -1), '"' + line + '"'], fileOptions);
-  }
-  const fullArgs = [...prefixArgs, ...args];
-  if (platform === "win32" &&
-      [command, ...fullArgs].map(quoteWindowsNativeArg).join(" ").length >= 32767) {
-    throw new Error(cmd + " arguments exceed the Windows native command-line limit");
-  }
-  return execFileSync(command, fullArgs, fileOptions);
+  return execFileSync(plan.command, plan.args, fileOptions);
 }

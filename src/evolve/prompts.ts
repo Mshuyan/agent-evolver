@@ -10,6 +10,7 @@ import type {
   ReviewerFeedback,
   VersionScorecard,
 } from "../types.js";
+import { INTERNAL_EVOLVER_MARKER } from "../collect/normalize.js";
 
 export interface PromptContext {
   mode: "daily" | "weekly";
@@ -230,8 +231,134 @@ export function formatIncidentSelectionSummary(incidents: RedactedIncident[], se
   return `总计 ${incidents.length} 条，按优先级选取 ${selectedCount} 条。类型分布（全量） ${types || "无"}`;
 }
 
+export const MAX_EVOLUTION_PROMPT_CHARS = 22_000;
+
+export function compactCandidatesForPrompt(candidates: CandidateItem[], maxItems = 25): CandidateItem[] {
+  return [...candidates].sort((a, b) =>
+    Number(b.status === "ready") - Number(a.status === "ready") ||
+    Number(b.status === "observing") - Number(a.status === "observing") ||
+    b.lastSeen.localeCompare(a.lastSeen)
+  ).slice(0, Math.max(0, maxItems));
+}
+
+const isProtectedIncident = (incident: RedactedIncident) =>
+  incident.signalType === "MANUAL_RECORD" || incident.signalType === "USER_CORRECTION";
+
+function compactIncident(incident: RedactedIncident, excerptLimit: number) {
+  const { id, signalType, severity, occurredAt, createdAt, sessionIds, sources,
+    suspectedOverridePrincipleId, inferredMistakeClass, summary, contextExcerpt } = incident;
+  return { id, signalType, severity, occurredAt: occurredAt ?? createdAt, sessionIds, sources,
+    suspectedOverridePrincipleId, inferredMistakeClass, summary, contextExcerpt: contextExcerpt.slice(0, excerptLimit) };
+}
+
+type PromptIncident = ReturnType<typeof compactIncident>;
+
+export function fitIncidentsToPromptBudget(
+  incidents: RedactedIncident[],
+  basePromptLength: number,
+  maxPromptChars = MAX_EVOLUTION_PROMPT_CHARS,
+): PromptIncident[] {
+  const selected = selectPrioritizedIncidents(incidents);
+  const rankedProtected = selectPrioritizedIncidents(incidents.filter(isProtectedIncident), Infinity);
+  // Quotas spread low-priority evidence across types. Under pressure, keep
+  // higher-priority evidence ahead of that quota, including a correction
+  // when the default selection was filled entirely by manual records.
+  const fits = (items: PromptIncident[]) => basePromptLength + JSON.stringify(items).length <= maxPromptChars;
+  const hasCorrection = (items: RedactedIncident[]) => items.some((item) => item.signalType === "USER_CORRECTION");
+  const needsCorrection = hasCorrection(rankedProtected);
+  const full = selected.map((incident) => compactIncident(incident, 420));
+  if (fits(full) && (!needsCorrection || hasCorrection(selected))) return full;
+
+  const prioritized = [...rankedProtected.slice(0, 30), ...selected.filter((item) => !isProtectedIncident(item))].slice(0, 30);
+  if (needsCorrection && !hasCorrection(prioritized)) {
+    prioritized[prioritized.length - 1] = rankedProtected.find((item) => item.signalType === "USER_CORRECTION")!;
+  }
+  for (const limit of [420, 260, 160]) {
+    const compact = prioritized.map((incident) => compactIncident(incident, limit));
+    if (fits(compact)) return compact;
+  }
+  const minimal = prioritized.map((incident) => compactIncident(incident, 160));
+  while (minimal.length && !fits(minimal)) {
+    const redundant = minimal.findLastIndex((item, index) =>
+      !isProtectedIncident(prioritized[index]!) ||
+      minimal.findIndex((other) => other.signalType === item.signalType) !== index
+    );
+    if (redundant >= 0) {
+      minimal.splice(redundant, 1);
+      prioritized.splice(redundant, 1);
+    } else if (minimal.some((item) => item.contextExcerpt)) {
+      for (const item of minimal) item.contextExcerpt = "";
+    } else {
+      minimal.pop();
+      prioritized.pop();
+    }
+  }
+  return minimal;
+}
+
+const clipPromptText = (value: string, limit: number) =>
+  value.length <= limit ? value : value.slice(0, Math.max(0, limit - 1)) + "…";
+
+/** Compact valid JSON without slicing its delimiters or escape sequences. */
+function boundedPromptJson(value: unknown, limit: number): string {
+  const full = JSON.stringify(value);
+  if (full.length <= limit) return full;
+  if (typeof value === "string") {
+    let end = Math.min(value.length, limit);
+    while (end > 0) {
+      const clipped = JSON.stringify(clipPromptText(value, end));
+      if (clipped.length <= limit) return clipped;
+      end -= Math.max(1, Math.ceil((clipped.length - limit) / 2));
+    }
+    return '""';
+  }
+  if (!value || typeof value !== "object") return "null";
+  const array = Array.isArray(value);
+  const entries = Object.entries(value);
+  const parts: string[] = [];
+  let room = limit - 2;
+  for (const [key, item] of entries) {
+    if (item === undefined) continue;
+    const prefix = array ? "" : JSON.stringify(key) + ":";
+    const available = room - prefix.length - Number(parts.length > 0);
+    if (available < 8) break;
+    // Share room with the remaining fields/items instead of letting one
+    // oversized string consume the whole section.
+    const childLimit = Math.min(available, Math.max(64, Math.floor(limit / Math.min(entries.length, 8))));
+    const child = boundedPromptJson(item, childLimit);
+    if (child.length > available) break;
+    room = available - child.length;
+    parts.push(prefix + child);
+  }
+  return (array ? "[" : "{") + parts.join(",") + (array ? "]" : "}");
+}
+
+export function buildBudgetedEvolutionPrompt(
+  incidents: RedactedIncident[],
+  render: (selected: PromptIncident[], data: {
+    text: (value: string) => string;
+    json: (value: unknown) => string;
+  }) => string,
+): string {
+  const reserved = Math.min(5_000, JSON.stringify(
+    selectPrioritizedIncidents(incidents.filter(isProtectedIncident)).map((item) => compactIncident(item, 160)),
+  ).length);
+  for (const limit of [Infinity, 4_000, 2_000, 1_000, 500, 160]) {
+    const data = {
+      text: (value: string) => clipPromptText(value, limit),
+      json: (value: unknown) => boundedPromptJson(value, limit),
+    };
+    const base = render([], data);
+    if (base.length + reserved + 32 > MAX_EVOLUTION_PROMPT_CHARS && limit !== 160) continue;
+    // The allowance also covers the changing count in the rendered heading.
+    const selected = fitIncidentsToPromptBudget(incidents, base.length - 2, MAX_EVOLUTION_PROMPT_CHARS - 32);
+    const prompt = render(selected, data);
+    if (prompt.length <= MAX_EVOLUTION_PROMPT_CHARS) return prompt;
+  }
+  throw new Error("Evolution prompt's fixed content exceeds the character budget");
+}
+
 export function buildEvolutionPrompt(ctx: PromptContext): string {
-  const prioritizedIncidents = selectPrioritizedIncidents(ctx.incidents);
   const modeGuidance =
     ctx.mode === "weekly"
       ? "本次为【每周全局整合重构】：重点吸收近 7 天评分卡与候选池，执行原则合并去重、精简超预算条目、将过细操作下沉到 SKILL.md，禁止无脑追加。"
@@ -239,7 +366,10 @@ export function buildEvolutionPrompt(ctx: PromptContext): string {
 
   const weeklyContext = ctx.mode === "weekly" ? `\n${renderWeeklyContext(ctx)}\n` : "";
 
-  return `你正在执行跨智能体方法论自我进化任务（Single-Model Two-Pass Protocol）。
+  const candidates = compactCandidatesForPrompt(ctx.candidates);
+  return buildBudgetedEvolutionPrompt(ctx.incidents, (prioritizedIncidents, data) =>
+    `你正在执行跨智能体方法论自我进化任务（Single-Model Two-Pass Protocol）。
+${INTERNAL_EVOLVER_MARKER}
 ${modeGuidance}
 
 ## 严格隐私与质量红线
@@ -247,7 +377,7 @@ ${modeGuidance}
 2. 核心宪章 CORE.md 预算硬上限：中文字符 <= ${ctx.manifest.coreBudget.maxChineseChars} 字，原则总数 <= ${ctx.manifest.coreBudget.maxPrinciples} 条，每条必须包含 触发/动作/反模式/自检。
 3. 技能 SKILL.md 只允许扩展或优化操作步骤，不得修改标准 name/description 规范。
 4. 晋升门槛由代码确定性强制：normal 失误必须有 >= 2 个独立 session 复现，high 严重度允许 >= 1 个独立 session；不满足门槛的 promote_principle 提案会被自动驳回为孵化观察。
-${weeklyContext}
+${data.text(weeklyContext)}
 ## Pass 1：L0→L3 深度归因与方法论重构草案
 请阅读以下脱敏输入后完成：
 - 每条发现用 evidenceIncidentIds 引用下方证据的真实 id。SESSION_REVIEW_SAMPLE 是定性抽样，只有确认具体失误时才用作发现的证据。
@@ -262,28 +392,28 @@ ${weeklyContext}
 
 ## 当前 CORE.md
 \`\`\`markdown
-${ctx.coreMarkdown}
+${data.text(ctx.coreMarkdown)}
 \`\`\`
 
 ## 当前 manifest.json
 \`\`\`json
-${JSON.stringify(ctx.manifest, null, 2)}
+${data.json(ctx.manifest)}
 \`\`\`
 
 ## 今日版本效果评分卡
 \`\`\`json
-${JSON.stringify(ctx.scorecard, null, 2)}
+${data.json(ctx.scorecard)}
 \`\`\`
 
 ## 本地候选孵化池 (candidates.yaml)
 \`\`\`json
-${JSON.stringify(ctx.candidates, null, 2)}
+${data.json(candidates)}
 \`\`\`
 
 ## 本期脱敏摩擦/事故证据 (${prioritizedIncidents.length} 条)
 ${formatIncidentSelectionSummary(ctx.incidents, prioritizedIncidents.length)}
 \`\`\`json
-${JSON.stringify(prioritizedIncidents, null, 2)}
+${JSON.stringify(prioritizedIncidents)}
 \`\`\`
 
 ## 输出要求
@@ -351,7 +481,7 @@ ${JSON.stringify(prioritizedIncidents, null, 2)}
 - "demote"：必须同时给出 demoteToSkill 与 demotedGuidance，操作细则完整迁入 Skill 后才从 CORE 移除。
 - "merge"：合并同类原则，用 replacesIds 列出被吸收的原则 ID。
 - "hardenSuggestions"：针对评分卡中 harden 裁决或反复失效（>=3 次且 >=2 个独立 session）的失误类，提出钩子/lint/脚本/CI 确定性机制，而不是继续追加文字规则。
-`;
+`);
 }
 
 function normalizeSelfCritique(
@@ -419,7 +549,7 @@ export interface LintRepairContext {
 
 export function buildLintRepairPrompt(ctx: LintRepairContext): string {
   return [
-    "# Lint repair — " + ctx.mode + " / " + ctx.date,
+    "# Lint repair — " + ctx.mode + " / " + ctx.date + "\n" + INTERNAL_EVOLVER_MARKER,
     "仅修正下列 lint 问题。压缩超预算卡片、移除泄露词、替换冗长小节、补齐 触发/动作/反模式/自检。保留变更对象、操作、证据与版本意图，不添加无关变更。仅返回完整合法 JSON 提案。",
     "## Lint issues\n" + JSON.stringify(ctx.lintIssues),
     "## Original proposal\n" + JSON.stringify(ctx.originalProposal),
@@ -465,6 +595,7 @@ export interface ReviewerPromptContext {
  */
 export function buildReviewerPrompt(ctx: ReviewerPromptContext): string {
   return `你是一名独立对抗审校员（Reviewer），与提案生成模型完全隔离。你的职责是对即将发版的方法论包变更做红队审查：宁可错杀（fail-closed），不可放过泄露、过拟合或指导丢失。
+${INTERNAL_EVOLVER_MARKER}
 
 ## 审查输入
 

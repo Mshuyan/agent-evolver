@@ -209,7 +209,11 @@ export interface ToolEvent {
   timestamp?: string;
 }
 
+export type TurnOrigin = "human" | "subagent" | "skill" | "system";
+export type ToolKind = "code_edit" | "doc_edit" | "bookkeeping" | "verify" | "exec" | "other";
+
 export interface NormalizedTurn {
+  origin?: TurnOrigin;
   index: number;
   role: "user" | "assistant" | "system";
   timestamp: string;

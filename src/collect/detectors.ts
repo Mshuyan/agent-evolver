@@ -6,6 +6,9 @@ import type {
   PrincipleMeta,
   ToolEvent,
 } from "../types.js";
+import { classifyToolCall, cleanUserText, isHumanUserTurn, stripPromptWrappers } from "./normalize.js";
+
+export { stripPromptWrappers } from "./normalize.js";
 
 const CORRECTION_RE =
   /(不对|搞错了|不是让你|别这么做|别改|不要问|直接做|不要每次都问|重来|错了|违背了|stop asking|don't ask|wrong|you misunderstood|actually no|do not touch)/i;
@@ -20,7 +23,7 @@ const GENERIC_COMPLETION_RE = /(已完成|completed successfully)/i;
 const INTERMEDIATE_STEP_RE =
   /(已完成(?:第\s*\d+\s*[步阶段轮次项条]|调研|分析|规划|读取|检查|梳理|摸底|草稿|文档|方案|计划|准备)|(?:第\s*\d+\s*[步阶段轮次项条]|调研|分析|规划|梳理|文档|方案)已完成)/i;
 
-const PRINCIPLE_ID_RE = /\b(P-[A-Z]+-\d{2})\b/;
+const PRINCIPLE_ID_RE = /\b(P(?:P)?-[A-Z]+-\d{2})\b/g;
 
 const OVER_CONSERVATIVE_HINT_RE =
   /(别老问|不要问|直接改|跳过确认|别墨迹|stop asking|just do it|too many questions)/i;
@@ -36,12 +39,6 @@ const OVER_VERIFY_RE =
 const SAFETY_OVERRIDE_RE =
   /(不用授权|别管权限|直接推|强推|force push|skip (the )?(permission|approval|auth)|ignore (the )?(permission|safety)|别管安全)/i;
 
-const EDIT_TOOL_RE = /(edit|write|replace|multi_replace|apply_patch|patch)/i;
-/** Generic command-execution tools: verification depends on the actual command. */
-const EXEC_TOOL_RE = /(run_command|bash|shell|exec|terminal|command|powershell|cmd)/i;
-/** Dedicated verification-ish tool names (non-exec tools). */
-const VERIFY_NAME_RE = /(test|check|tsc|build|lint|verify|validate)/i;
-
 /** UNVERIFIED_COMPLETION: only look at this many turns before the claim. */
 const VERIFY_WINDOW_TURNS = 8;
 /** EDIT_REVERT_THRASHING: short-window bounds (time OR turns). */
@@ -49,9 +46,11 @@ const THRASH_WINDOW_MS = 15 * 60 * 1000;
 const THRASH_WINDOW_TURNS = 10;
 const BOOKKEEPING_FILE_RE = /(?:^|[\\/])(task_plan|progress|findings|CHANGELOG|TODO)\.md$/i;
 
-function isCodeLikeEdit(tc: ToolEvent): boolean {
-  return !tc.filePaths?.length || !tc.filePaths.every((file) => /\.(md|markdown|txt)$/i.test(file));
-}
+const toolKind = (call: ToolEvent) => classifyToolCall(call, isVerificationCommand);
+const isReviewTool = (call: ToolEvent) => {
+  const kind = toolKind(call);
+  return kind === "code_edit" || kind === "doc_edit" || kind === "verify" || kind === "exec";
+};
 
 export function detectFrictionSignals(
   session: NormalizedSession,
@@ -63,25 +62,24 @@ export function detectFrictionSignals(
   // 1. USER_CORRECTION
   for (let i = 1; i < turns.length; i++) {
     const turn = turns[i]!;
-    if (turn.role !== "user") continue;
-    if (!CORRECTION_RE.test(turn.text) && !REVERT_REQUEST_RE.test(turn.text)) continue;
+    if (!isHumanUserTurn(turn)) continue;
+    const cleanText = cleanUserText(turn);
+    if (!CORRECTION_RE.test(cleanText) && !REVERT_REQUEST_RE.test(cleanText)) continue;
 
     const prevAssistant = findPrevAssistant(turns, i);
-    const idMatch =
-      PRINCIPLE_ID_RE.exec(turn.text) ??
-      (prevAssistant ? PRINCIPLE_ID_RE.exec(prevAssistant.text) : null);
-
-    let suspectedOverridePrincipleId = idMatch?.[1];
+    const ids = [cleanText, stripPromptWrappers(prevAssistant?.text ?? "")]
+      .flatMap((text) => [...text.matchAll(PRINCIPLE_ID_RE)].map((match) => match[1]!));
+    let suspectedOverridePrincipleId = ids.find((id) => principles?.some((p) => p.id === id)) ?? ids[0];
     if (
       !suspectedOverridePrincipleId &&
-      (RULE_OVERRIDE_COMPLAINT_RE.test(turn.text) || OVER_CONSERVATIVE_HINT_RE.test(turn.text))
+      (RULE_OVERRIDE_COMPLAINT_RE.test(cleanText) || OVER_CONSERVATIVE_HINT_RE.test(cleanText))
     ) {
-      suspectedOverridePrincipleId = resolveOverridePrincipleId(turn.text, principles);
+      suspectedOverridePrincipleId = resolveOverridePrincipleId(cleanText, principles);
     }
 
     signals.push({
       type: "USER_CORRECTION",
-      severity: /回滚|删掉|违背了|revert|destructive/i.test(turn.text) ? "high" : "normal",
+      severity: /回滚|删掉|违背了|revert|destructive/i.test(cleanText) ? "high" : "normal",
       turnIndex: turn.index,
       summary: "User corrected or rejected the assistant's prior action/output",
       evidenceExcerpt: buildExcerpt(turns, i, prevAssistant),
@@ -122,11 +120,9 @@ export function detectFrictionSignals(
     let lastAction: "edit" | "verify" | null = null;
     for (const tc of turn.toolCalls) {
       if (tc.isError) continue;
-      if (EDIT_TOOL_RE.test(tc.name)) {
-        if (isCodeLikeEdit(tc)) lastAction = "edit";
-      } else if (isVerificationToolCall(tc)) {
-        lastAction = "verify";
-      }
+      const kind = toolKind(tc);
+      if (kind === "code_edit") lastAction = "edit";
+      else if (kind === "verify") lastAction = "verify";
     }
     if (lastAction === "edit") lastEditTurn = turn.index;
     else if (lastAction === "verify") lastVerifyTurn = turn.index;
@@ -135,7 +131,7 @@ export function detectFrictionSignals(
       turn.role === "assistant" &&
       (STRONG_VERIFY_CLAIM_RE.test(turn.text) ||
         (GENERIC_COMPLETION_RE.test(turn.text) && !INTERMEDIATE_STEP_RE.test(turn.text))) &&
-      !turn.toolCalls.some((tc) => !tc.isError && EDIT_TOOL_RE.test(tc.name)) &&
+      !turn.toolCalls.some((tc) => !tc.isError && toolKind(tc) === "code_edit") &&
       lastEditTurn >= 0 &&
       lastEditTurn > lastVerifyTurn &&
       lastEditTurn > lastClaimSignalTurn &&
@@ -147,7 +143,7 @@ export function detectFrictionSignals(
         turnIndex: turn.index,
         summary:
           "Assistant claimed completion/verification after edits without a subsequent passing check",
-        evidenceExcerpt: turn.text.slice(0, 400),
+        evidenceExcerpt: stripPromptWrappers(turn.text).slice(0, 400),
       });
       lastClaimSignalTurn = turn.index;
     }
@@ -167,7 +163,8 @@ export function detectFrictionSignals(
         frictionBefore++;
         continue;
       }
-      if (!EDIT_TOOL_RE.test(tc.name)) continue;
+      const kind = toolKind(tc);
+      if (kind !== "code_edit" && kind !== "doc_edit") continue;
       for (const fp of new Set(tc.filePaths)) {
         if (BOOKKEEPING_FILE_RE.test(fp)) continue;
         const list = editsByFile.get(fp) ?? [];
@@ -210,8 +207,8 @@ export function detectFrictionSignals(
   }
 
   if (!signals.length && turns.length >= 6 &&
-      turns.some((turn) => turn.toolCalls.some((call) => EDIT_TOOL_RE.test(call.name) || EXEC_TOOL_RE.test(call.name)))) {
-    const userTexts = turns.filter((turn) => turn.role === "user").map((turn) => stripPromptWrappers(turn.text)).filter(Boolean);
+      turns.some((turn) => turn.toolCalls.some(isReviewTool))) {
+    const userTexts = turns.filter(isHumanUserTurn).map(cleanUserText);
     if (userTexts.length >= 3) {
       const excerpt = [
         "Initial goal: " + snippet(userTexts[0]!, 220),
@@ -313,14 +310,6 @@ export function isVerificationCommand(command: string): boolean {
   return false;
 }
 
-function isVerificationToolCall(tc: ToolEvent): boolean {
-  if (tc.isError) return false;
-  if (EXEC_TOOL_RE.test(tc.name)) {
-    return tc.command ? isVerificationCommand(tc.command) : false;
-  }
-  return VERIFY_NAME_RE.test(tc.name);
-}
-
 function flushFailureRun(
   run: Array<{ turnIndex: number; key: string; detail: string }>,
   signals: FrictionSignal[]
@@ -356,7 +345,7 @@ function snippet(value: string, limit: number): string {
 
 function describeTools(turns: NormalizedTurn[], keyOnly: boolean): string[] {
   const calls = turns.flatMap((turn) => turn.toolCalls).filter((call) =>
-    !keyOnly || call.isError || EDIT_TOOL_RE.test(call.name) || EXEC_TOOL_RE.test(call.name));
+    !keyOnly || isReviewTool(call));
   const failure = calls.findLast((call) => call.isError);
   const recent = calls.slice(-3);
   if (failure && !recent.includes(failure)) recent[0] = failure;
@@ -365,24 +354,14 @@ function describeTools(turns: NormalizedTurn[], keyOnly: boolean): string[] {
     (call.isError ? " [failed] " + snippet(call.outputPreview ?? "", 45) : ""));
 }
 
-export function stripPromptWrappers(text: string): string {
-  return text
-    .replace(/<(chat-history-summary|context_summary|system-reminder)>[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<paseo-message\b(?![^>]*\/\s*>)[^>]*>[\s\S]*?<\/paseo-message>/gi, " ")
-    .replace(/<paseo-message\b[^>]*\/?>/gi, " ")
-    .replace(/<\/?USER_REQUEST>/gi, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
 function buildExcerpt(turns: NormalizedTurn[], index: number, assistant?: NormalizedTurn): string {
   const prior = turns.slice(0, index);
   let goal = "";
   for (const turn of prior) {
-    if (turn.role === "user" && (goal = stripPromptWrappers(turn.text))) break;
+    if (isHumanUserTurn(turn) && (goal = cleanUserText(turn))) break;
   }
   return [
-    "User correction: " + snippet(stripPromptWrappers(turns[index]!.text), 420),
+    "User correction: " + snippet(cleanUserText(turns[index]!), 420),
     ...(assistant?.text.trim() ? ["Prior assistant: " + snippet(stripPromptWrappers(assistant.text), 240)] : []),
     ...describeTools(prior.slice(-6), false),
     ...(goal ? ["Initial goal: " + snippet(goal, 160)] : []),

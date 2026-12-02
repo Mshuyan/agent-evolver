@@ -88,7 +88,7 @@ function parseCodexRollout(
   const hasResponseItemMessage = objs.some((o) => {
     if (o.type !== "response_item") return false;
     const p = o.payload as Record<string, unknown> | undefined;
-    return p?.type === "message";
+    return p?.type === "message" && (p.role === "user" || p.role === "assistant");
   });
 
   const agentIdMap = agentIdToSessionIdFromIndex(paseoIndex);
@@ -118,7 +118,8 @@ function parseCodexRollout(
     } else if (type === "response_item") {
       const pType = typeof payload.type === "string" ? payload.type : "";
       if (pType === "message") {
-        const role = payload.role === "user" ? "user" : "assistant";
+        const role = payload.role;
+        if (role !== "user" && role !== "assistant") continue;
         const text = extractText(payload.content);
         for (const r of extractReferencedSessionIds(text, sessionId, agentIdMap)) refIds.add(r);
         if (text) {
@@ -164,7 +165,9 @@ function parseCodexRollout(
       } else if (pType === "function_call_output") {
         const callId = typeof payload.call_id === "string" ? payload.call_id : undefined;
         const output = typeof payload.output === "string" ? payload.output : extractText(payload.output);
-        const isErr = /exit code [1-9]|error:|failed/i.test(output);
+        const isErr = !/(?:exit code|exited with code)[:\s]+0\b/i.test(output) &&
+          (/(?:exit code|exited with code)[:\s]+[1-9]\d*/i.test(output) ||
+            /^(?:Error|FATAL|Traceback|Command failed|Permission denied):(?![ \t]*none[ \t]*$)/im.test(output));
         const existing = callId ? callById.get(callId) : undefined;
         if (existing) {
           if (isErr) existing.isError = true;

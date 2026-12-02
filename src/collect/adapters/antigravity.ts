@@ -221,7 +221,7 @@ function parseAntigravityTranscript(
     if (type === "USER_INPUT") {
       const content = typeof obj.content === "string" ? obj.content.trim() : "";
       if (!inferredCwd) {
-        const cwdHint = /(?:Working Directory|工作区|workspace)[:\s]+(\/[^\s\n]+)/i.exec(
+        const cwdHint = /(?:Working Directory|工作区|workspace)[:\s]+((?:\/|[A-Za-z]:[\\/])[^\s\n]+)/i.exec(
           content
         );
         if (cwdHint?.[1]) inferredCwd = cwdHint[1];
