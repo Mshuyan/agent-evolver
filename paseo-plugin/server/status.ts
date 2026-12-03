@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import { parseRetroName } from "./retro-names.ts";
 import path from "node:path";
 import { type EvolverProjectOverview, type EvolverStatusResult, runLogEntrySchema, scheduleSchema } from "../shared/contracts.ts";
 import { errorMessage, isRecord, asString, asStringArray, capText, isFile, readJsonSafe, readTextSafe, readManifest, readLooseConfig, resolveLocalRepo, readRegisteredProjects, normalizeProjectPath, projectManifestPath, listDateFiles, type LooseProject } from "./bridge-fs.ts";
@@ -85,13 +86,22 @@ function extractRetroSummary(text: string): string {
   return "";
 }
 
-function readRecentRetros(retrosDir: string, limit: number): Array<{ date: string; summary: string }> {
-  const out: Array<{ date: string; summary: string }> = [];
-  for (const name of listDateFiles(retrosDir, ".md")) {
+function readRecentRetros(retrosDir: string, limit: number): Array<{ date: string; mode?: "daily" | "weekly"; summary: string }> {
+  const out: ReturnType<typeof readRecentRetros> = [];
+  let names: string[];
+  try { names = fs.readdirSync(retrosDir, { withFileTypes: true }).filter((entry) => entry.isFile()).map(({ name }) => name); }
+  catch { return out; }
+  const modeOrder = { weekly: 2, daily: 1, legacy: 0 };
+  const retros = names.flatMap((name) => {
+    const retro = parseRetroName(name);
+    return retro ? [{ name, ...retro }] : [];
+  }).sort((a, b) => b.date.localeCompare(a.date) ||
+    modeOrder[b.mode ?? "legacy"] - modeOrder[a.mode ?? "legacy"]);
+  for (const { name, ...retro } of retros) {
     if (out.length >= limit) break;
     const text = readTextSafe(path.join(retrosDir, name));
     if (text === null) continue;
-    out.push({ date: name.slice(0, -".md".length), summary: extractRetroSummary(text) });
+    out.push({ ...retro, summary: extractRetroSummary(text) });
   }
   return out;
 }

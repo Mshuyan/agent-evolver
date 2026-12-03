@@ -21,6 +21,7 @@ import type {
 import { readJson, readJsonl, writeJsonAtomic } from "../utils/fs.js";
 import { compareSemverStrings, gitListSemverTags, isGitRepo, parseSemverTuple } from "../utils/git.js";
 import { addDaysToDateString, formatDateInTimezone, isValidDateString } from "../utils/time.js";
+import { parseRetroName } from "./retros.js";
 
 const MS_PER_DAY = 24 * 3600 * 1000;
 
@@ -121,25 +122,24 @@ export function loadRecentRetros(
   retrosDir: string,
   refDateStr: string,
   lookbackDays: number
-): Array<{ date: string; summary: string }> {
+): Array<{ date: string; mode?: "daily" | "weekly"; summary: string }> {
   if (!fs.existsSync(retrosDir) || !isValidDateString(refDateStr)) return [];
   const endMs = Date.parse(`${refDateStr}T23:59:59.999Z`);
   const startMs = endMs - Math.max(1, lookbackDays) * MS_PER_DAY;
 
-  const out: Array<{ date: string; summary: string }> = [];
-  for (const name of fs.readdirSync(retrosDir).sort()) {
-    if (!name.endsWith(".md")) continue;
-    const datePart = name.replace(/\.md$/, "");
-    if (!isValidDateString(datePart)) continue;
-    const ms = Date.parse(`${datePart}T12:00:00.000Z`);
+  const out: Array<{ date: string; mode?: "daily" | "weekly"; summary: string }> = [];
+  for (const entry of fs.readdirSync(retrosDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const retro = entry.isFile() ? parseRetroName(entry.name) : undefined;
+    if (!retro) continue;
+    const ms = Date.parse(`${retro.date}T12:00:00.000Z`);
     if (!Number.isFinite(ms) || ms < startMs || ms > endMs) continue;
     let text: string;
     try {
-      text = fs.readFileSync(path.join(retrosDir, name), "utf8");
+      text = fs.readFileSync(path.join(retrosDir, entry.name), "utf8");
     } catch {
       continue;
     }
-    out.push({ date: datePart, summary: extractRetroSummary(text) });
+    out.push({ ...retro, summary: extractRetroSummary(text) });
   }
   return out.sort((a, b) => a.date.localeCompare(b.date));
 }

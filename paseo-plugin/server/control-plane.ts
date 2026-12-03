@@ -10,6 +10,7 @@ import {
 } from "../shared/contracts.ts";
 import { cliFlag, resolveDataHome, runCliJson } from "./cli-process.ts";
 import type { EvolverBridgeOptions, PaseoApi } from "./types.ts";
+import { parseRetroName } from "./retro-names.ts";
 
 type ConfigGet = z.infer<typeof evolverConfigGetRpc.output>;
 type ConfigSave = z.infer<typeof evolverConfigSaveRpc.output>;
@@ -181,12 +182,11 @@ export async function saveEvolverConfig(input: z.infer<typeof evolverConfigSaveR
 export async function inspectEvolverMethodology(opts: EvolverBridgeOptions = {}): Promise<EvolverInspectResult> {
   try {
     const result = inspectCliResultSchema.parse(await runCliJson(["inspect"], opts));
-    // Wave 6A returns summaries only. Read full reports for exactly those dates.
+    // Read the exact source for new mode-qualified and legacy summaries.
     const retrosDir = result.recentRetros.length ? await resolveRetrosDirectory(opts) : null;
     const recentRetros = result.recentRetros.map((retro) => ({
       ...retro,
-      markdown: retrosDir && /^\d{4}-\d{2}-\d{2}$/.test(retro.date)
-        ? boundedText(path.join(retrosDir, retro.date + ".md")) : null,
+      markdown: retroMarkdown(retrosDir, retro),
     }));
     return { ...result, recentRetros, error: null };
   } catch (error) {
@@ -207,6 +207,12 @@ async function resolveRetrosDirectory(opts: EvolverBridgeOptions): Promise<strin
   } catch {
     return null;
   }
+}
+
+function retroMarkdown(dir: string | null, retro: { date: string; mode?: "daily" | "weekly" }): string | null {
+  const name = retro.date + (retro.mode ? "-" + retro.mode : "") + ".md";
+  const parsed = parseRetroName(name);
+  return dir && parsed?.date === retro.date && parsed.mode === retro.mode ? boundedText(path.join(dir, name)) : null;
 }
 
 export async function applyEvolverGlobalReview(
@@ -324,21 +330,62 @@ export async function manageEvolverScheduler(input: z.infer<typeof evolverSchedu
   }
 }
 
+async function fetchLogsBatch(
+  input: Omit<z.infer<typeof evolverLogsRpc.input>, "commands">,
+  opts: EvolverBridgeOptions,
+): Promise<Logs> {
+  const args = ["logs"];
+  optionalFlag(args, "--limit", input.limit);
+  optionalFlag(args, "--command", input.command);
+  optionalFlag(args, "--status", input.status);
+  optionalFlag(args, "--trigger", input.trigger);
+  const result = await cliRecord(args, opts);
+  if (!Array.isArray(result.entries)) throw new Error("核心未返回运行日志列表");
+  const entries = result.entries.flatMap((value: unknown) => {
+    const item = runLogEntrySchema.safeParse(value);
+    return item.success ? [item.data] : [];
+  });
+  const skippedMalformed = result.entries.length - entries.length;
+  return evolverLogsRpc.output.parse({ ...result, entries, ...(skippedMalformed ? { skippedMalformed } : {}), error: null });
+}
+
 export async function getEvolverLogs(input: z.infer<typeof evolverLogsRpc.input>, opts: EvolverBridgeOptions = {}): Promise<Logs> {
   try {
-    const args = ["logs"];
-    optionalFlag(args, "--limit", input.limit);
-    optionalFlag(args, "--command", input.command);
-    optionalFlag(args, "--status", input.status);
-    optionalFlag(args, "--trigger", input.trigger);
-    const result = await cliRecord(args, opts);
-    if (!Array.isArray(result.entries)) throw new Error("核心未返回运行日志列表");
-    const entries = result.entries.flatMap((value: unknown) => {
-      const item = runLogEntrySchema.safeParse(value);
-      return item.success ? [item.data] : [];
-    });
-    const skippedMalformed = result.entries.length - entries.length;
-    return evolverLogsRpc.output.parse({ ...result, entries, ...(skippedMalformed ? { skippedMalformed } : {}), error: null });
+    if (input.command !== undefined) {
+      if (input.commands && !input.commands.includes(input.command)) {
+        return { ok: true, logFile: null, total: 0, entries: [], error: null };
+      }
+      return await fetchLogsBatch(input, opts);
+    }
+    if (input.commands !== undefined) {
+      const list = [...new Set(input.commands)];
+      if (!list.length) return { ok: true, logFile: null, total: 0, entries: [], error: null };
+      if (list.length === 1) return await fetchLogsBatch({ ...input, command: list[0] }, opts);
+      const batches = await Promise.all(list.map((command) => fetchLogsBatch({ ...input, command }, opts)));
+      const seen = new Set<string>();
+      const merged = batches.flatMap((batch) => batch.entries).filter((entry) => {
+        if (seen.has(entry.id)) return false;
+        seen.add(entry.id);
+        return true;
+      });
+      merged.sort((a, b) => {
+        const diff = Date.parse(b.startedAt) - Date.parse(a.startedAt);
+        return Number.isFinite(diff) && diff !== 0
+          ? diff
+          : b.startedAt.localeCompare(a.startedAt) || b.finishedAt.localeCompare(a.finishedAt) || b.id.localeCompare(a.id);
+      });
+      const limit = Math.min(200, Math.max(1, input.limit ?? 50));
+      const skippedMalformed = batches.reduce((sum, batch) => sum + (batch.skippedMalformed ?? 0), 0);
+      return evolverLogsRpc.output.parse({
+        ok: true,
+        logFile: batches.find((batch) => batch.logFile)?.logFile ?? null,
+        total: batches.reduce((sum, batch) => sum + batch.total, 0),
+        entries: merged.slice(0, limit),
+        ...(skippedMalformed ? { skippedMalformed } : {}),
+        error: null,
+      });
+    }
+    return await fetchLogsBatch(input, opts);
   } catch (error) {
     return { ok: false, logFile: null, total: 0, entries: [], error: msg(error) };
   }

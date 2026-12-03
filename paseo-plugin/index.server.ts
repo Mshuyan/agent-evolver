@@ -8,6 +8,7 @@ import {
   getEvolverStatus,
   previewCollectDryRun,
   recordMistake,
+  scheduleStartupUpdateCheck,
   syncMethodology,
   getEvolverConfig,
   saveEvolverConfig,
@@ -43,6 +44,9 @@ import {
   evolverCoreUninstallRpc,
 } from "./shared/contracts.ts";
 import { DEFAULT_EVOLVER_SETTINGS, evolverSettings, type EvolverSettingsValues } from "./shared/settings.ts";
+import { evolverReportsRpc } from "./shared/reports.ts";
+import { advanceReportState, listEvolverReports, manageEvolverReports, readReportState } from "./server/reports.ts";
+import { startReportPolling } from "./server/report-notifications.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(evolverSettings);
@@ -71,6 +75,25 @@ export default function contribute(server: PluginServerContext) {
     }
   }
 
+  // "Check on app start": once per daemon/plugin load, throttled by core's sync TTL.
+  const cancelStartupCheck = scheduleStartupUpdateCheck({
+    readOptions: async () => {
+      const { cliPath, evolverHome } = await requireValues();
+      return { cliPath, evolverHome };
+    },
+  });
+  const stopReportPolling = typeof server.notifications?.send === "function" ? startReportPolling(async () => {
+    const { cliPath, evolverHome, reportNotify } = await requireValues();
+    const opts = { cliPath, evolverHome };
+    return {
+      policy: reportNotify,
+      list: () => listEvolverReports({ ...opts, timeoutMs: 15_000 }),
+      readState: () => readReportState(opts),
+      advance: (patch, initial) => advanceReportState(opts, patch, initial),
+      send: (input) => server.notifications.send(input),
+    };
+  }) : () => {};
+
   const unhook = server.addHook("agent.open.before", async ({ request }) => {
     if (disposed) return;
     const values = await readValues();
@@ -90,17 +113,9 @@ export default function contribute(server: PluginServerContext) {
     return getEvolverStatus({ cliPath: values.cliPath, evolverHome: values.evolverHome, includeScheduler: input.includeScheduler });
   });
 
-  server.handle(evolverSyncRpc, async (input, { paseo }) => {
+  server.handle(evolverSyncRpc, async (input) => {
     const values = await requireValues();
-    return syncMethodology(
-      {
-        force: input.force,
-        pushHosts: input.pushHosts ?? values.pushOnlineHosts,
-        cliPath: values.cliPath,
-        evolverHome: values.evolverHome,
-      },
-      paseo,
-    );
+    return syncMethodology({ force: input.force, cliPath: values.cliPath, evolverHome: values.evolverHome });
   });
 
   server.handle(evolverRecordMistakeRpc, async (input) => {
@@ -122,6 +137,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(evolverSchedulerRpc, async (input) => manageEvolverScheduler(input,
     await (input.action === "status" ? readValues() : requireValues())));
   server.handle(evolverLogsRpc, async (input) => getEvolverLogs(input, await readValues()));
+  server.handle(evolverReportsRpc, async (input) => manageEvolverReports(input, await (input.action === "list" ? readValues() : requireValues())));
   server.handle(evolverProjectRpc, async (input) => manageEvolverProject(input,
     await (input.action === "list" || input.action === "status" ? readValues() : requireValues())));
   server.handle(evolverInspectRpc, async () => inspectEvolverMethodology(await readValues()));
@@ -138,6 +154,8 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     disposed = true;
+    cancelStartupCheck();
+    stopReportPolling();
     lifecycleAbort.abort();
     evolution.dispose();
     unhook();

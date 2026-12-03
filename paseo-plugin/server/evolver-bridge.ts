@@ -14,7 +14,7 @@ export type { EvolverBridgeOptions, PaseoApi, SyncMethodologyOptions } from "./t
 export { installOrUpdateCore, uninstallCoreFromPlugin, type EvolverCoreLifecycleOptions } from "./core-lifecycle.ts";
 export { getEvolverStatus } from "./status.ts";
 export { lookupMethodology } from "./lookup.ts";
-export { syncMethodology } from "./remote-sync.ts";
+export { scheduleStartupUpdateCheck, syncMethodology } from "./remote-sync.ts";
 
 /** Record a manual mistake into today's evolution pool through the CLI. */
 export async function recordMistake(

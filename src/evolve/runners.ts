@@ -6,6 +6,8 @@ import { acceptLintRepair, buildLintRepairPrompt, parseEvolutionProposal, parseR
 export interface RunnerExecutionOptions {
   mockHandler?: (prompt: string) => string;
   execCli?: typeof execCliSync;
+  /** A disposable working directory for runners consuming untrusted pack text. */
+  isolatedCwd?: string;
 }
 
 function runnerEffort(spec: RunnerSpec): string | undefined {
@@ -13,7 +15,7 @@ function runnerEffort(spec: RunnerSpec): string | undefined {
   return value && !/^(auto|default)$/i.test(value) ? value : undefined;
 }
 
-export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string) {
+export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string, isolated = false) {
   const effort = runnerEffort(spec);
   const cli = (command: string, args: string[], stdinArgs?: string[]) =>
     ({ command, args, windowsPrompt: { text: prompt, stdinArgs } });
@@ -51,6 +53,7 @@ export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string) {
 
   if (spec.adapter === "codex-cli") {
     const args = ["exec"];
+    if (isolated) args.push("--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config");
     if (spec.model && spec.model !== "default") {
       args.push("-m", spec.model);
     }
@@ -78,12 +81,13 @@ export async function invokeRunner(
     throw new Error("Mock runner requires either mockHandler or valid mockResponsePath");
   }
 
-  const cli = buildRunnerCliInvocation(spec, prompt);
+  const cli = buildRunnerCliInvocation(spec, prompt, opts?.isolatedCwd !== undefined);
   if (cli) {
     return (opts?.execCli ?? execCliSync)(cli.command, cli.args, {
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
       windowsPrompt: cli.windowsPrompt,
+      ...(opts?.isolatedCwd === undefined ? {} : { cwd: opts.isolatedCwd }),
     });
   }
 
@@ -157,6 +161,12 @@ export interface FallbackRunResult<T> {
  * (e.g. the model emitted invalid JSON). Without `parseAndValidate` the
  * behavior is unchanged: raw output plus fallback bookkeeping.
  */
+const failedFallbackAttempts = new WeakMap<Error, boolean>();
+
+export function fallbackAttemptedOnFailure(error: unknown): boolean | undefined {
+  return error instanceof Error ? failedFallbackAttempts.get(error) : undefined;
+}
+
 export async function runWithOptionalFallback<T = unknown>(
   runnerConfig: { primary: RunnerSpec; fallback: RunnerSpec | null },
   prompt: string,
@@ -183,9 +193,15 @@ export async function runWithOptionalFallback<T = unknown>(
     return await attempt(runnerConfig.primary, false);
   } catch (primaryErr) {
     if (!runnerConfig.fallback) {
+      if (primaryErr instanceof Error) failedFallbackAttempts.set(primaryErr, false);
       throw primaryErr;
     }
-    return await attempt(runnerConfig.fallback, true);
+    try {
+      return await attempt(runnerConfig.fallback, true);
+    } catch (fallbackErr) {
+      if (fallbackErr instanceof Error) failedFallbackAttempts.set(fallbackErr, true);
+      throw fallbackErr;
+    }
   }
 }
 

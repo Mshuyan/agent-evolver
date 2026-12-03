@@ -22,7 +22,7 @@ export function parseArgs(argv: string[]): ParsedFlags {
   const freeText = new Set(["summary", "context", "reason", "patch", "set", "name", "digest", "evolver-home"]);
   const textOptions = new Set([...freeText, "backend", "command", "limit", "review", "status", "trigger",
     "scope", "mode", "project", "publish-mode", "to", "severity", "principle", "session-id", "source",
-    "since", "date", "runner", "set-runner", "set-fallback", "set-reviewer", "sources", "targets", "pack"]);
+    "since", "date", "runner", "set-runner", "set-fallback", "set-reviewer", "sources", "targets", "pack", "id"]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -92,8 +92,11 @@ Commands:
             [--no-scheduler]          (installs the OS scheduler by default)
   sync [--if-stale] [--no-pull]       Sync CORE.md and skills to enabled targets
        [--project <dir>] [--quiet] [--force] [--dry-run]
+  recovery list [--json]             List local rule pack recovery snapshots
+  recovery restore <id>              Replay a saved rule pack and sync it
   scheduler <status|install|uninstall> [--backend auto|systemd|cron|launchd|windows-task]
   logs [--limit <n>] [--command <cmd>] [--status <status>] [--trigger <trigger>]
+  report [--list | --id <id>] [--limit <n>] [--json]  View evolution reports (last 30 days)
   review list                        List pending global pack reviews
   review apply [--review <path>] [--digest <sha256>]      Approve, publish, and sync a global pack review
   inspect                             Show global pack contents, reviews, candidates, and rollback tags

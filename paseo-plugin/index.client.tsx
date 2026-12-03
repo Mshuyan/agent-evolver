@@ -1,6 +1,8 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { EvolverSettingsScreen } from "./client/settings-screen";
 import { evolverSyncRpc } from "./shared/contracts.ts";
+import { reportIdSchema } from "./shared/reports.ts";
+import { requestReportOpen } from "./client/report-navigation.ts";
 
 const settingsId = "agent-evolver";
 
@@ -28,7 +30,14 @@ export default function contribute(client: PluginClientContext) {
     },
   });
 
+  const removeNotificationOpen = client.onNotificationOpen(({ event, openSettings }) => {
+    const report = reportIdSchema.safeParse(event.data?.reportId);
+    if (report.success) requestReportOpen(report.data);
+    openSettings(settingsId);
+  });
+
   return () => {
+    removeNotificationOpen();
     removeCommand();
     removeSettings();
   };

@@ -1,132 +1,289 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { Modal, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect } from "@getpaseo/plugin/client/ui";
+import { Modal, SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
-import { Pressable, Text, View } from "react-native";
-import { evolverLogsRpc, evolverSchedulerRpc, runCommands, runStatuses, runTriggers, type RunLogEntry, type Schedule } from "../../shared/contracts.ts";
-import { choice, Confirm, formatTime, JsonText, message, queryRoot, Result, useAction, type Theme } from "./common.tsx";
+import { useState, type ReactNode } from "react";
+import {
+  evolverConfigSaveRpc, evolverLogsRpc, evolverSchedulerRpc, runStatuses, runTriggers, type RunLogEntry, type Schedule,
+} from "../../shared/contracts.ts";
+import { ActionRow, InputRow, SelectRow, ActionButton, Confirm, describeCron, formatTime, JsonText, message, queryRoot, Result, SaveButton, useAction, type Theme } from "./common.tsx";
 
-const scheduleFields = [
-  ["timezone", "时区", "例如 Asia/Shanghai"],
-  ["syncCron", "同步频率", "例如 0 */6 * * *"],
-  ["dailyEvolveCron", "日常进化频率", "例如 0 3 * * *"],
-  ["weeklyEvolveCron", "每周进化频率", "例如 0 4 * * 0"],
-] as const;
+const backendLabels = {
+  systemd: "systemd",
+  cron: "cron",
+  launchd: "launchd",
+  "windows-task": "Windows 任务计划",
+  none: "未启用",
+} as const;
 
-function ScheduleEditor({ initial, disabled, save }: { initial: Schedule; disabled: boolean; save(schedule: Schedule): void }) {
-  const [draft, setDraft] = useState(initial);
-  return <>
-    {scheduleFields.map(([key, label, hint]) => <SettingsInput key={key} label={label} hint={hint} initialValue={initial[key]} disabled={disabled}
-      onChangeText={(value) => setDraft((old) => ({ ...old, [key]: value }))} />)}
-    <SettingsAction label="保存频率并安装或重载系统定时任务" actionLabel="保存并重载定时任务"
-      disabled={disabled || Object.values(draft).some((item) => !item.trim())}
-      onPress={() => save({
-        timezone: draft.timezone.trim(), syncCron: draft.syncCron.trim(),
-        dailyEvolveCron: draft.dailyEvolveCron.trim(), weeklyEvolveCron: draft.weeklyEvolveCron.trim(),
-      })} />
-  </>;
-}
+const commandLabels: Record<RunLogEntry["command"], string> = {
+  sync: "更新",
+  collect: "采集",
+  eval: "评估",
+  evolve: "进化",
+  rollback: "回滚",
+  subscribe: "更换来源",
+  scheduler: "定时任务",
+  project: "项目",
+  review: "审批",
+};
 
-function SchedulerPanel({ host, cliReady }: { host: string; cliReady: boolean }) {
+const triggerLabels: Record<RunLogEntry["trigger"], string> = {
+  scheduler: "定时",
+  paseo: "Paseo",
+  cli: "命令行",
+  hook: "打开会话",
+};
+
+const statusLabels = { ok: "成功", warn: "警告", error: "失败", skipped: "跳过" } as const;
+const scopeLabels = { global: "全局", project: "项目", all: "全局与项目" } as const;
+const duration = (ms: number) => ms >= 1000 ? (ms / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 }) + " 秒" : ms + " 毫秒";
+
+type ScheduleKey = keyof Schedule;
+type ScheduleField = { key: ScheduleKey; label: string; hint(value: string): string };
+type ScheduleDraft = Partial<Record<ScheduleKey, string>>;
+
+/** The OS scheduler is one unit: these fields all ride on the same install, timezone and pause switch. */
+const evolveFields: readonly ScheduleField[] = [
+  { key: "dailyEvolveCron", label: "每日进化", hint: describeCron },
+  { key: "weeklyEvolveCron", label: "每周进化", hint: describeCron },
+];
+const updateFields: readonly ScheduleField[] = [
+  { key: "syncCron", label: "检查频率", hint: (value) => describeCron(value) + " · 订阅了规则仓库时拉取新版本并部署" },
+];
+const timezoneFields: readonly ScheduleField[] = [
+  { key: "timezone", label: "时区", hint: () => "例如 Asia/Shanghai，自动进化和定时检查更新共用" },
+];
+
+const pick = (schedule: Schedule, fields: readonly ScheduleField[]): ScheduleDraft =>
+  Object.fromEntries(fields.map((field) => [field.key, schedule[field.key]])) as ScheduleDraft;
+
+function useScheduler(host: string, cliReady: boolean) {
   const rpc = useRpc(evolverSchedulerRpc);
-  const [confirm, setConfirm] = useState(false);
   const status = useQuery({
     queryKey: [...queryRoot(host), "scheduler"],
     queryFn: () => rpc({ action: "status" }),
     enabled: cliReady,
   });
-  const mutation = useAction(rpc, { host, after: (data) => { if (data.ok) setConfirm(false); } });
-  const health = status.data;
-  const effective = health?.schedule ?? mutation.data?.schedule;
-  const disabled = !cliReady || mutation.isPending;
-  return <>
-    <SettingsSection title="定时任务健康与控制">
-      <SettingsCard>
-        <SettingsRow label="系统调度器" hint={health?.ok ? health.backend : status.isFetching ? "正在检测…" : "未知"} />
-        <SettingsRow label="健康状态" hint={health?.ok ? health.backend === "none" ? "未安装" : health.schedulerOk ? "正常" : "需要检查" : "未知"}
-          error={health?.error ?? (status.error ? message(status.error) : null)} />
-        {health?.details.map((detail, i) => <SettingsRow key={i} label="检测结果" hint={detail} />)}
-        <SettingsAction label="重新检测系统调度器" actionLabel="刷新" onPress={() => { void status.refetch(); }} disabled={disabled || status.isFetching} />
-        <SettingsAction label="停止定时触发，保留已保存配置" actionLabel="卸载/暂停定时任务" disabled={disabled} onPress={() => setConfirm(true)} />
-        {mutation.isPending && <SettingsRow label="正在调整系统定时任务…" />}
-        {mutation.data && <>
-          <Result label={mutation.data.ok ? mutation.variables?.action === "uninstall"
-            ? (mutation.data.backend === "none" ? "已卸载定时任务" : "仍检测到定时任务")
-            : (mutation.data.schedulerOk ? "定时任务已重载" : "已安装，健康检查未通过") : "定时任务操作未完成"}
-            error={mutation.data.error} />
-          {mutation.data.warnings.map((warning, i) => <SettingsRow key={i} label="调度器提示" hint={warning} />)}
-          {mutation.data.details.map((detail, i) => <SettingsRow key={i} label="检测结果" hint={detail} />)}
-        </>}
-      </SettingsCard>
-    </SettingsSection>
-    <SettingsSection title="定时配置">
-      <SettingsCard>
-        {effective
-          ? <ScheduleEditor key={JSON.stringify(effective)} initial={effective} disabled={disabled} save={(schedule) => mutation.mutate({ action: "install", schedule })} />
-          : <SettingsRow label={cliReady ? "等待核心返回当前定时配置" : "尚未找到独立核心"} />}
-      </SettingsCard>
-    </SettingsSection>
-    {confirm && <Confirm title="确认卸载或暂停定时任务" note="移除系统里的进化定时任务。配置和历史会保留，可以随时重新安装。"
-      busy={mutation.isPending} onClose={() => setConfirm(false)} onConfirm={() => mutation.mutate({ action: "uninstall" })} />}
-  </>;
+  const mutation = useAction(rpc, { host });
+  return { status, mutation };
 }
 
-const statuses = { ok: "成功", warn: "警告", error: "失败", skipped: "跳过" } as const;
-const duration = (ms: number) => ms >= 1000 ? (ms / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 }) + " 秒" : ms + " 毫秒";
+/**
+ * Draft state for a group of schedule fields. Saving reloads the OS tasks only while they are installed;
+ * when paused it just stores the times, so editing a time never silently re-enables automation.
+ */
+function useScheduleDraft(initial: Schedule, fields: readonly ScheduleField[], host: string, cliReady: boolean) {
+  const { status, mutation } = useScheduler(host, cliReady);
+  const saveConfig = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存，启用定时任务后生效" });
+  const [draft, setDraft] = useState(() => pick(initial, fields));
+  const health = status.data;
+  const installed = Boolean(health?.ok && health.backend !== "none");
+  const trimmed = Object.fromEntries(fields.map((field) => [field.key, (draft[field.key] ?? "").trim()])) as ScheduleDraft;
+  return {
+    status, mutation, health, installed, draft, trimmed,
+    busy: mutation.isPending || saveConfig.isPending,
+    dirty: JSON.stringify(trimmed) !== JSON.stringify(pick(initial, fields)),
+    valid: Object.values(trimmed).every(Boolean),
+    error: mutation.data?.error ?? saveConfig.data?.error ?? null,
+    edit: (key: ScheduleKey, value: string) => setDraft((old) => ({ ...old, [key]: value })),
+    save: () => installed
+      ? mutation.mutate({ action: "install", schedule: trimmed })
+      : saveConfig.mutate({ patch: { schedule: trimmed } }),
+  };
+}
 
-function LogsPanel({ host, cliReady, theme }: { host: string; cliReady: boolean; theme: Theme }) {
-  const rpc = useRpc(evolverLogsRpc);
-  const [command, setCommand] = useState<RunLogEntry["command"] | "">("");
-  const [status, setStatus] = useState<RunLogEntry["status"] | "">("");
-  const [trigger, setTrigger] = useState<RunLogEntry["trigger"] | "">("");
-  const [active, setActive] = useState<RunLogEntry | null>(null);
-  const logs = useQuery({
-    queryKey: [...queryRoot(host), "logs", command, status, trigger],
-    queryFn: () => rpc({ limit: 50, command: command || undefined, status: status || undefined, trigger: trigger || undefined }),
-    enabled: cliReady,
-  });
-  const colors = theme.colors;
-  return <SettingsSection title="运行日志">
+/** Waits for the scheduler status (which carries the saved times) before mounting the form. */
+function WithSchedule({ title, host, cliReady, theme, children }: {
+  title: string; host: string; cliReady: boolean; theme: Theme; children(schedule: Schedule): ReactNode;
+}) {
+  const { status } = useScheduler(host, cliReady);
+  const schedule = status.data?.schedule;
+  if (schedule) return <>{children(schedule)}</>;
+  return <SettingsSection title={title}>
     <SettingsCard>
-      <SettingsSelect<typeof command> label="命令" value={command} options={[{ label: "全部", value: "" }, ...choice(runCommands)]} onValueChange={setCommand} disabled={!cliReady} />
-      <SettingsSelect<typeof status> label="状态" value={status} options={[{ label: "全部状态", value: "" }, ...runStatuses.map((value) => ({ label: statuses[value], value }))]} onValueChange={setStatus} disabled={!cliReady} />
-      <SettingsSelect<typeof trigger> label="触发来源" value={trigger} options={[{ label: "全部来源", value: "" }, ...choice(runTriggers)]} onValueChange={setTrigger} disabled={!cliReady} />
-      <SettingsAction label="从当前核心加载最新运行记录" actionLabel={logs.isFetching ? "读取中…" : "刷新"} onPress={() => { void logs.refetch(); }} disabled={!cliReady || logs.isFetching} />
-      {!cliReady && <SettingsRow label="尚未找到独立核心" />}
-      {(logs.data?.error || logs.error) && <SettingsRow label="未能读取运行日志" error={logs.data?.error ?? message(logs.error)} />}
-      {logs.data?.ok && <SettingsRow label={logs.data.total === 0 ? "没有符合条件的记录" : "显示 " + logs.data.entries.length + " / " + logs.data.total + " 条"} />}
+      <SettingsRow label={status.isFetching ? "读取中…" : "无法读取定时设置"}
+        error={status.data?.error ?? (status.error ? message(status.error) : null)} />
+      {!status.isFetching && <ActionRow label="重新读取" actionLabel="重试" onPress={() => { void status.refetch(); }} theme={theme} />}
     </SettingsCard>
-    {logs.data?.entries.map((entry) => {
-      const accent = entry.status === "ok" ? colors.statusSuccess
-        : entry.status === "warn" || entry.status === "error" ? colors.statusWarning : colors.foregroundMuted;
-      return <Pressable key={entry.id} accessibilityRole="button" accessibilityLabel={"查看运行详情 " + entry.command + " " + entry.summary}
-        onPress={() => setActive(entry)}
-        style={({ pressed }) => ({ borderWidth: 1, borderColor: colors.border, borderRadius: 10, padding: 11, gap: 5, backgroundColor: pressed ? colors.surface1 : colors.surface0 })}>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-          <Text style={{ color: colors.foreground, fontWeight: "600" }}>{entry.command}{entry.action ? " · " + entry.action : ""}</Text>
-          <Text style={{ color: accent, borderWidth: 1, borderColor: accent, borderRadius: 5, paddingHorizontal: 5, fontSize: 12 }}>{statuses[entry.status]}</Text>
-          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{entry.trigger} · {duration(entry.durationMs)} · {formatTime(entry.startedAt)}</Text>
-        </View>
-        <Text style={{ color: colors.foreground }} numberOfLines={2}>{entry.summary}</Text>
-      </Pressable>;
-    })}
-    {active && <Modal title="运行详情" open onOpenChange={(open) => { if (!open) setActive(null); }}>
-      <Modal.Content>
-        <SettingsCard>
-          <SettingsRow label={active.command + (active.action ? " · " + active.action : "")} hint={statuses[active.status] + " · " + active.trigger + " · " + duration(active.durationMs)} />
-          <SettingsRow label="开始和结束" hint={formatTime(active.startedAt) + " → " + formatTime(active.finishedAt)} />
-          {active.scope && <SettingsRow label="进化范围" hint={active.scope} />}
-          <SettingsRow label="版本变化" hint={(active.versionBefore ?? "—") + " → " + (active.versionAfter ?? "—")} />
-          <SettingsRow label="脱敏摘要" />
-          <Text selectable style={{ color: colors.foreground, padding: 12 }}>{active.summary}</Text>
-          {active.error && <SettingsRow label="脱敏错误" error={active.error} />}
-          {active.details && <><SettingsRow label="结构化详情" /><JsonText value={active.details} theme={theme} /></>}
-        </SettingsCard>
-      </Modal.Content>
-    </Modal>}
   </SettingsSection>;
 }
 
-export function ScheduleLogs({ host, theme, cliReady }: { host: string; theme: Theme; cliReady: boolean }) {
-  return <><SchedulerPanel host={host} cliReady={cliReady} /><LogsPanel host={host} theme={theme} cliReady={cliReady} /></>;
+function TimesForm({ title, fields, initial, host, cliReady, theme }: {
+  title: string; fields: readonly ScheduleField[]; initial: Schedule; host: string; cliReady: boolean; theme: Theme;
+}) {
+  const form = useScheduleDraft(initial, fields, host, cliReady);
+  return <SettingsSection title={title}
+    trailing={<SaveButton dirty={form.dirty} busy={form.busy} disabled={!form.valid} theme={theme} onSave={form.save} />}>
+    <SettingsCard>
+      {fields.map((field) => <InputRow key={field.key} label={field.label}
+        hint={field.hint(form.draft[field.key] ?? "")} initialValue={initial[field.key]} disabled={form.busy}
+        inputWidth={132} onChangeText={(value) => form.edit(field.key, value)} theme={theme} />)}
+      {form.health?.ok && !form.installed && <SettingsRow label="定时任务已暂停"
+        hint="以上时间暂不生效，可在「核心与维护 → 定时任务」启用" />}
+      {form.error && <Result label="操作未完成" error={form.error} />}
+    </SettingsCard>
+  </SettingsSection>;
+}
+
+function scheduleSection(title: string, fields: readonly ScheduleField[]) {
+  return function ScheduleSection({ host, cliReady, theme }: { host: string; cliReady: boolean; theme: Theme }) {
+    return <WithSchedule title={title} host={host} cliReady={cliReady} theme={theme}>
+      {(schedule) => <TimesForm key={JSON.stringify(pick(schedule, fields))} title={title} fields={fields}
+        initial={schedule} host={host} cliReady={cliReady} theme={theme} />}
+    </WithSchedule>;
+  };
+}
+
+/** 扫描与进化：when evolution runs. */
+export const EvolveScheduleSection = scheduleSection("自动进化", evolveFields);
+/** 获取与应用：how often to pull the subscribed rules repo. */
+export const UpdateScheduleSection = scheduleSection("定时检查更新", updateFields);
+
+function SchedulerForm({ initial, host, cliReady, theme }: { initial: Schedule; host: string; cliReady: boolean; theme: Theme }) {
+  const form = useScheduleDraft(initial, timezoneFields, host, cliReady);
+  const [confirmPause, setConfirmPause] = useState(false);
+  const { health, status, mutation, busy } = form;
+  const stateText = !health?.ok ? (status.isFetching ? "检测中…" : "未知")
+    : health.backend === "none" ? "已暂停，自动进化和定时检查更新都不会运行"
+    : backendLabels[health.backend] + (health.schedulerOk ? " · 运行正常" : " · 需要检查");
+
+  return <SettingsSection title="定时任务"
+    trailing={<SaveButton dirty={form.dirty} busy={busy} disabled={!form.valid} theme={theme} onSave={form.save} />}>
+    <SettingsCard>
+      <SettingsRow label="状态" hint={stateText} error={health?.error ?? (status.error ? message(status.error) : null)} />
+      {timezoneFields.map((field) => <InputRow key={field.key} label={field.label}
+        hint={field.hint(form.draft[field.key] ?? "")} initialValue={initial[field.key]} disabled={form.busy}
+        inputWidth={148} onChangeText={(value) => form.edit(field.key, value)} theme={theme} />)}
+      {form.installed
+        ? <ActionRow label="暂停全部定时任务" hint="移除系统定时任务，时间设置保留" actionLabel="暂停"
+            disabled={busy} onPress={() => setConfirmPause(true)} theme={theme} />
+        : <ActionRow label="启用定时任务" hint="按「扫描与进化」「获取与应用」里设定的时间运行"
+            actionLabel={busy ? "启用中…" : "启用"} disabled={busy || !form.valid || !health?.ok}
+            onPress={() => mutation.mutate({ action: "install", schedule: form.trimmed })} theme={theme} />}
+      {form.error && <Result label="操作未完成" error={form.error} />}
+      {mutation.data?.warnings.map((warning, i) => <SettingsRow key={i} label="提示" hint={warning} />)}
+      {health?.ok && !health.schedulerOk && health.details.map((detail, i) => <SettingsRow key={i} label="检测" hint={detail} />)}
+    </SettingsCard>
+    {confirmPause && <Confirm
+      title="暂停全部定时任务"
+      note="将移除系统里的自动进化和定时检查更新任务，时间设置和历史保留，之后可随时重新启用。"
+      confirmLabel="暂停"
+      danger
+      theme={theme}
+      busy={busy}
+      onClose={() => setConfirmPause(false)}
+      onConfirm={() => mutation.mutate({ action: "uninstall" }, { onSuccess: (data) => { if (data.ok) setConfirmPause(false); } })} />}
+  </SettingsSection>;
+}
+
+/** 核心与维护：the shared on/off switch and timezone for every scheduled task. */
+export function SchedulerSection({ host, cliReady, theme }: { host: string; cliReady: boolean; theme: Theme }) {
+  return <WithSchedule title="定时任务" host={host} cliReady={cliReady} theme={theme}>
+    {(schedule) => <SchedulerForm key={schedule.timezone} initial={schedule} host={host} cliReady={cliReady} theme={theme} />}
+  </WithSchedule>;
+}
+
+function useRuns(host: string, commands: readonly RunLogEntry["command"][], filters: {
+  limit: number; command?: RunLogEntry["command"]; status?: RunLogEntry["status"]; trigger?: RunLogEntry["trigger"];
+}, enabled: boolean) {
+  const rpc = useRpc(evolverLogsRpc);
+  return useQuery({
+    queryKey: [...queryRoot(host), "logs", commands.join(","), filters.limit, filters.command ?? "", filters.status ?? "", filters.trigger ?? ""],
+    queryFn: () => rpc({
+      limit: filters.limit,
+      command: filters.command ?? (commands.length === 1 ? commands[0] : undefined),
+      commands: !filters.command && commands.length > 1 ? [...commands] : undefined,
+      status: filters.status,
+      trigger: filters.trigger,
+    }),
+    enabled,
+  });
+}
+
+function RunRow({ entry, onOpen, theme }: { entry: RunLogEntry; onOpen(): void; theme: Theme }) {
+  return <ActionRow
+    label={commandLabels[entry.command] + (entry.action ? " · " + entry.action : "") + " · " + statusLabels[entry.status]}
+    hint={formatTime(entry.startedAt) + " · " + triggerLabels[entry.trigger] + " · " + entry.summary}
+    actionLabel="详情"
+    onPress={onOpen} theme={theme} />;
+}
+
+function RunDetail({ entry, theme, onClose }: { entry: RunLogEntry; theme: Theme; onClose(): void }) {
+  return <Modal title="运行详情" open onOpenChange={(open) => { if (!open) onClose(); }}>
+    <Modal.Content>
+      <SettingsCard>
+        <SettingsRow label={commandLabels[entry.command] + (entry.action ? " · " + entry.action : "")}
+          hint={statusLabels[entry.status] + " · " + triggerLabels[entry.trigger] + " · " + duration(entry.durationMs)} />
+        <SettingsRow label="时间" hint={formatTime(entry.startedAt) + " → " + formatTime(entry.finishedAt)} />
+        {entry.scope && <SettingsRow label="范围" hint={scopeLabels[entry.scope]} />}
+        <SettingsRow label="版本" hint={(entry.versionBefore ?? "—") + " → " + (entry.versionAfter ?? "—")} />
+        <SettingsRow label="摘要" hint={entry.summary} />
+        {entry.error && <SettingsRow label="错误" error={entry.error} />}
+      </SettingsCard>
+      {entry.details && <SettingsCard><JsonText value={entry.details} theme={theme} /></SettingsCard>}
+    </Modal.Content>
+  </Modal>;
+}
+
+type CommandFilter = RunLogEntry["command"] | "";
+type StatusFilter = RunLogEntry["status"] | "";
+type TriggerFilter = RunLogEntry["trigger"] | "";
+
+function AllRuns({ host, commands, theme, onClose }: {
+  host: string; commands: readonly RunLogEntry["command"][]; theme: Theme; onClose(): void;
+}) {
+  const [command, setCommand] = useState<CommandFilter>("");
+  const [status, setStatus] = useState<StatusFilter>("");
+  const [trigger, setTrigger] = useState<TriggerFilter>("");
+  const [active, setActive] = useState<RunLogEntry | null>(null);
+  const logs = useRuns(host, commands, {
+    limit: 50, command: command || undefined, status: status || undefined, trigger: trigger || undefined,
+  }, true);
+
+  return <Modal title="运行记录" open onOpenChange={(open) => { if (!open) onClose(); }}>
+    <Modal.Content>
+      <SettingsCard>
+        {commands.length > 1 && <SelectRow<CommandFilter> label="类型" value={command}
+          options={[{ label: "全部", value: "" }, ...commands.map((value) => ({ label: commandLabels[value], value }))]}
+          onValueChange={setCommand} theme={theme} />}
+        <SelectRow<StatusFilter> label="结果" value={status}
+          options={[{ label: "全部", value: "" }, ...runStatuses.map((value) => ({ label: statusLabels[value], value }))]}
+          onValueChange={setStatus} theme={theme} />
+        <SelectRow<TriggerFilter> label="触发方式" value={trigger}
+          options={[{ label: "全部", value: "" }, ...runTriggers.map((value) => ({ label: triggerLabels[value], value }))]}
+          onValueChange={setTrigger} theme={theme} />
+      </SettingsCard>
+      <SettingsCard>
+        {logs.isFetching && <SettingsRow label="读取中…" />}
+        {(logs.data?.error || logs.error) && <SettingsRow label="读取失败" error={logs.data?.error ?? message(logs.error)} />}
+        {logs.data?.ok && logs.data.total === 0 && <SettingsRow label="没有符合条件的记录" />}
+        {logs.data?.entries.map((entry) => <RunRow key={entry.id} entry={entry} onOpen={() => setActive(entry)} theme={theme} />)}
+        {logs.data?.ok && logs.data.total > logs.data.entries.length &&
+          <SettingsRow label={"仅显示最近 " + logs.data.entries.length + " 条，共 " + logs.data.total + " 条"} />}
+      </SettingsCard>
+      {active && <RunDetail entry={active} theme={theme} onClose={() => setActive(null)} />}
+    </Modal.Content>
+  </Modal>;
+}
+
+/** The last few runs of one stage, with the full filterable history one tap away. */
+export function RecentRuns({ host, cliReady, commands, theme }: {
+  host: string; cliReady: boolean; commands: readonly RunLogEntry["command"][]; theme: Theme;
+}) {
+  const [all, setAll] = useState(false);
+  const [active, setActive] = useState<RunLogEntry | null>(null);
+  const logs = useRuns(host, commands, { limit: 5 }, cliReady);
+  if (!cliReady) return null;
+
+  return <SettingsSection title="最近运行"
+    trailing={<ActionButton size="sm" label="全部记录" onPress={() => setAll(true)} theme={theme} />}>
+    <SettingsCard>
+      {logs.isFetching && !logs.data && <SettingsRow label="读取中…" />}
+      {(logs.data?.error || logs.error) && <SettingsRow label="读取失败" error={logs.data?.error ?? message(logs.error)} />}
+      {logs.data?.ok && logs.data.total === 0 && <SettingsRow label="还没有运行记录" />}
+      {logs.data?.entries.map((entry) => <RunRow key={entry.id} entry={entry} onOpen={() => setActive(entry)} theme={theme} />)}
+    </SettingsCard>
+    {active && <RunDetail entry={active} theme={theme} onClose={() => setActive(null)} />}
+    {all && <AllRuns host={host} commands={commands} theme={theme} onClose={() => setAll(false)} />}
+  </SettingsSection>;
 }

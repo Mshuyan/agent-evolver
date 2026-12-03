@@ -5,6 +5,8 @@ import { createCliContext, type CliContext } from "./cli/context.js";
 import * as setup from "./cli/handlers/setup.js";
 import * as evolution from "./cli/handlers/evolve.js";
 import * as tools from "./cli/handlers/tools.js";
+import { recovery } from "./cli/handlers/recovery.js";
+import { recordEvolutionPreflightFailure, report } from "./cli/handlers/report.js";
 
 const cliEntryPath = fileURLToPath(import.meta.url);
 const handlers: Record<string, (context: CliContext) => void | Promise<void>> = {
@@ -12,6 +14,7 @@ const handlers: Record<string, (context: CliContext) => void | Promise<void>> = 
   config: setup.config,
   subscribe: setup.subscribe,
   sync: setup.sync,
+  recovery,
   scheduler: setup.scheduler,
   uninstall: setup.uninstall,
   collect: evolution.collect,
@@ -43,7 +46,18 @@ async function main(): Promise<void> {
     return;
   }
 
-  const context = createCliContext(cmd, parsed, cliEntryPath);
+  if (cmd === "report") {
+    report(parsed);
+    return;
+  }
+
+  let context: CliContext;
+  try {
+    context = createCliContext(cmd, parsed, cliEntryPath);
+  } catch (error) {
+    if (cmd === "evolve") recordEvolutionPreflightFailure(parsed, error);
+    throw error;
+  }
   const handler = Object.hasOwn(handlers, cmd) ? handlers[cmd] : undefined;
   if (!handler) throw new Error(`Unknown command: ${cmd}. Run 'agent-evolver --help' for usage.`);
   await handler(context);

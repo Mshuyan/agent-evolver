@@ -92,6 +92,12 @@ function prebuiltFixture(root: string, sourceName: string, program: string, vers
   return source;
 }
 
+function nextPatchVersion(version: string): string {
+  const match = /^(\d+\.\d+)\.(\d+)(?:[-+].*)?$/.exec(version);
+  assert.ok(match, "Expected a SemVer release for the installed core");
+  return match[1] + "." + (Number(match[2]) + 1);
+}
+
 test("the bundled starter pack is complete, reachable from the CLI, and lint-clean", () => {
   assert.equal(resolveStarterPackDir(), bundled);
   assert.equal(resolveStarterPackDir(cli), bundled);
@@ -532,7 +538,8 @@ test("failed upgrade restores core, install metadata, runtime and shim for throw
   const snapshots = new Map([cliEntryPath, shimPath, runtime, meta]
     .map((file) => [file, fs.readFileSync(file)] as const));
   const candidate = (name: string, outcome: string) => prebuiltFixture(f.root, name,
-    "import fs from 'node:fs';\nfs.writeFileSync(" + JSON.stringify(runtime) + ", 'candidate runtime');\n" + outcome, "0.9.1");
+    "import fs from 'node:fs';\nfs.writeFileSync(" + JSON.stringify(runtime) + ", 'candidate runtime');\n" + outcome,
+    nextPatchVersion(installed.packageVersion));
   const crash = candidate("throwing candidate", "throw new Error('candidate init failed');");
   const threw = json(f.script("install", "--source", crash, "--no-scheduler"), 1);
   assert.match(threw.error, /candidate init failed/);
@@ -583,7 +590,7 @@ test("failed Doctor after an explicit pack upgrade restores core, config, pack b
     "fs.writeFileSync(" + JSON.stringify(f.configFile) + ", '{}');",
     "fs.appendFileSync(" + JSON.stringify(deployed) + ", 'candidate deployment\\n');",
     "console.log(JSON.stringify({ok:false,doctor:{ok:false,checks:[{name:'pack-lint',status:'fail'}]}})); process.exitCode = 1;",
-  ].join("\n"));
+  ].join("\n"), installed.packageVersion);
   const failed = json(f.script("install", "--source", candidate, "--pack", brokenPack, "--no-scheduler"), 1);
   assert.equal(failed.rolledBack, true);
   assert.equal(failed.doctor.ok, false);
@@ -609,7 +616,7 @@ test("failed forced upgrade restores config bytes and removes a runtime record a
     "fs.writeFileSync(" + JSON.stringify(f.configFile) + ", '{}');",
     "fs.writeFileSync(" + JSON.stringify(runtime) + ", 'candidate runtime');",
     "console.log(JSON.stringify({ok:false,doctor:{ok:false,checks:[]}})); process.exitCode=1;",
-  ].join("\n"), "0.9.1");
+  ].join("\n"), nextPatchVersion(installed.packageVersion));
   const result = json(f.script("install", "--source", badDoctor, "--force", ...flags), 1);
   assert.equal(result.rolledBack, true);
   assert.deepEqual(fs.readFileSync(f.configFile), before);
@@ -619,7 +626,7 @@ test("failed forced upgrade restores config bytes and removes a runtime record a
 
 test("failed forced upgrade with --pack restores default pack when prior config used a custom pack", (t) => {
   const f = fixture(t);
-  json(f.script("install", "--no-scheduler", "--no-seed-pack", "--no-sync", "--no-shim"));
+  const installed = json(f.script("install", "--no-scheduler", "--no-seed-pack", "--no-sync", "--no-shim"));
   const defaultPackFile = path.join(f.pack, "CORE.md");
   fs.cpSync(bundled, f.pack, { recursive: true });
   fs.writeFileSync(defaultPackFile, "existing default pack\n");
@@ -639,7 +646,7 @@ test("failed forced upgrade with --pack restores default pack when prior config 
     "fs.writeFileSync(" + JSON.stringify(defaultPackFile) + ", 'corrupted by candidate\\n');",
     "fs.writeFileSync(" + JSON.stringify(f.configFile) + ", '{}');",
     "console.log(JSON.stringify({ok:false,doctor:{ok:false,checks:[{name:'pack-lint',status:'fail'}]}})); process.exitCode=1;",
-  ].join("\n"), "0.9.1");
+  ].join("\n"), nextPatchVersion(installed.packageVersion));
   const failed = json(f.script("install", "--source", candidate, "--force", "--pack", brokenPack, "--no-scheduler", "--no-shim"), 1);
   assert.equal(failed.rolledBack, true);
   assert.equal(fs.readFileSync(defaultPackFile, "utf8"), "existing default pack\n");

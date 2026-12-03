@@ -11,7 +11,7 @@ import {
   VALID_TARGET_NAMES,
 } from "../../config.js";
 import { checkSchedulerHealth, uninstallScheduler } from "../../sync/scheduler.js";
-import { subscribePack, syncNow } from "../../sync/syncer.js";
+import { subscribePack, syncNow, syncWithReconciliation } from "../../sync/syncer.js";
 import type { SchedulerBackend } from "../../types.js";
 import { asString, messageOf, oneOfFlag, rejectUnsupportedDryRun, textFlag, validateCsvNames } from "../args.js";
 import type { CliContext } from "../context.js";
@@ -150,18 +150,18 @@ export async function subscribe({ flags, positional, logRun, config, paths, cliE
 
 export async function sync({ flags, logRun, globalVersion, config, paths, cliEntryPath }: CliContext): Promise<void> {
   const dryRun = Boolean(flags["dry-run"]);
-  const res = await logRun("sync", { disabled: dryRun, runtime: true }, (log) => {
+  const res = await logRun("sync", { disabled: dryRun, runtime: true }, async (log) => {
     if (dryRun) {
       return { skipped: true, reason: "dry-run", pulled: false, version: globalVersion(), syncedTargets: [], incompleteTargets: [], skippedTargets: [] };
     }
-    const synced = syncNow(config, paths, {
+    const synced = await syncWithReconciliation(config, paths, {
       ifStale: Boolean(flags["if-stale"]),
       noPull: flags.pull === false,
       projectDir: asString(flags.project),
       quiet: Boolean(flags.quiet),
       force: Boolean(flags.force),
       cliEntryPath,
-    });
+    }, { push: true, reason: "sync" });
     log.status = synced.skipped ? "skipped" : synced.warnings?.length ? "warn" : "ok";
     log.summary = synced.skipped ? "Sync skipped: " + (synced.reason ?? "not needed") :
       "Synced " + synced.syncedTargets.length + " target(s)";

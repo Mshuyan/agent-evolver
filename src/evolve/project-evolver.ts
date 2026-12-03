@@ -229,6 +229,7 @@ export function buildProjectEvolutionPrompt(ctx: ProjectPromptContext): string {
         selfCritiquePass: { overfittingRisk: "low | medium | high", sideEffectRisk: "low | medium | high", leakageCheckPassed: true, notes: "依据" },
         bumpLevel: "none | patch | minor",
         changelogBullets: ["变更摘要"],
+        reportHighlights: ["用一句中文说明改了什么和为什么，最多 5 条"],
         principleChanges: [{
           action: "add | update | merge | demote | deprecate | promote", id: "PP-DOMAIN-01",
           title: "标题", domain: "domain", targetMistakeClass: "stable-mistake-class", playbook: "project-example",
@@ -293,6 +294,7 @@ export interface ProjectEvolveResult {
   date: string;
   scorecard: VersionScorecard;
   retroPath: string;
+  newIncidents?: number;
   proposal?: EvolutionProposal;
   gatedDowngrades?: EvolveResult["gatedDowngrades"];
   failedSources?: FailedSource[];
@@ -343,7 +345,7 @@ async function runProjectEvolveInner(
     config, paths, project, date, collectedArcs: collected?.arcs, dryRun: opts.dryRun,
     transientIncidents: previewIncidents,
   });
-  const retroPath = path.join(privatePaths.retrosDir, date + ".md");
+  const retroPath = path.join(privatePaths.retrosDir, date + "-" + opts.mode + ".md");
   const finish = (action: ProjectEvolveAction, details: Partial<ProjectEvolveResult> = {}, note?: string): ProjectEvolveResult => {
     if (!opts.dryRun) {
       writeFileAtomic(retroPath, [
@@ -363,7 +365,8 @@ async function runProjectEvolveInner(
         "",
       ].join("\n"));
     }
-    return { action, status: action, date, scorecard, retroPath, ...details, ...(evidenceNote ? { failedSources } : {}) };
+    return { action, status: action, date, scorecard, retroPath, ...details, ...(evidenceNote ? { failedSources } : {}),
+      ...(collected ? { newIncidents: collected.byProject?.[project.id] ?? 0 } : {}) };
   };
   if (!opts.dryRun) persistHardenSuggestions(privatePaths, scorecard, undefined, "project");
 

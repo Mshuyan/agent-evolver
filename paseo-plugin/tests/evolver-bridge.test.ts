@@ -1,19 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import ts from "typescript";
 import type { AgentToolContext, AgentToolDefinition, PluginHandlerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.ts";
 import {
   evolverConfigGetRpc, evolverConfigSaveRpc, evolverConfigSchema, evolverCoreInstallRpc, evolverCoreUninstallRpc, evolverInspectRpc, evolverLookupResultSchema,
-  evolverProjectRpc, evolverReviewApplyRpc, evolverStatusRpc, projectDetailsSchema,
+  evolverProjectRpc, evolverReviewApplyRpc, evolverStatusRpc, evolverSyncRpc, projectDetailsSchema,
 } from "../shared/contracts.ts";
-import { compareSemver, isOlderSemver } from "../shared/version.ts";
+import { compareSemver, isOlderSemver, pluginVersion } from "../shared/version.ts";
 import {
   createEvolverTools,
   EVOLVER_TOOLS_HINT,
@@ -42,12 +43,15 @@ import {
   resolveCliEntry,
   resolveEvolverHome,
   runCliJson,
+  scheduleStartupUpdateCheck,
   syncMethodology,
+  type EvolverBridgeOptions,
+  type SyncMethodologyOptions,
 } from "../server/evolver-bridge.ts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
-test("registers all 17 RPCs including core lifecycle on the server entry", () => {
+test("registers all 18 RPCs including core lifecycle and reports on the server entry", () => {
   const names: string[] = [];
   let disposed = false;
   const cleanup = contribute({
@@ -57,7 +61,7 @@ test("registers all 17 RPCs including core lifecycle on the server entry", () =>
   } as unknown as Parameters<typeof contribute>[0]);
   assert.deepEqual(names.sort(), [
     "config-get", "config-save", "core-install", "core-uninstall", "doctor", "evolve", "evolve-dry-run", "inspect", "logs", "project",
-    "record-mistake", "review-apply", "rollback", "scheduler", "status", "subscribe", "sync",
+    "record-mistake", "reports", "review-apply", "rollback", "scheduler", "status", "subscribe", "sync",
   ].map((name) => "evolver." + name));
   cleanup();
   assert.equal(disposed, true);
@@ -182,11 +186,14 @@ async function readWhenReady(file: string) {
 }
 
 test("installs and upgrades an isolated core and returns the actual starter pack, deployment and doctor receipt", { timeout: 180_000 }, async (t) => {
+  const repository = path.resolve(import.meta.dirname, "..", "..");
+  const { version: coreVersion } = JSON.parse(await readFile(path.join(repository, "package.json"), "utf8"));
+  assert.equal(pluginVersion, coreVersion);
   const f = await lifecycleFixture(t);
   const result = await installOrUpdateCore({ installScheduler: false }, f.opts);
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(evolverCoreInstallRpc.output.parse(result), result);
-  assert.equal(result.installedVersion, "0.9.0");
+  assert.equal(result.installedVersion, pluginVersion);
   assert.equal(result.packVersion, "1.0.0");
   assert.equal(result.scheduler, "skipped (--no-scheduler)");
   assert.ok(result.syncedTargets.includes("claude"));
@@ -199,18 +206,18 @@ test("installs and upgrades an isolated core and returns the actual starter pack
 
   const status = await getEvolverStatus(f.opts);
   assert.equal(status.installed, true);
-  assert.equal(status.coreVersion, "0.9.0");
+  assert.equal(status.coreVersion, pluginVersion);
   assert.equal(status.managedCorePath, result.cliPath);
   if (process.platform === "win32") {
     assert.equal(unwrapWindowsCmdShim(result.shimPath)?.entry, result.cliPath);
-    assert.equal((await getEvolverStatus({ ...f.opts, cliPath: result.shimPath })).coreVersion, "0.9.0");
+    assert.equal((await getEvolverStatus({ ...f.opts, cliPath: result.shimPath })).coreVersion, pluginVersion);
   }
   const configBefore = await readFile(f.config);
   const preserve = path.join(f.privateDir, "user-state.txt");
   await writeFile(preserve, "retain");
-  const upgrade = await installOrUpdateCore({ source: path.resolve(import.meta.dirname, "..", ".."), installScheduler: false }, f.opts);
+  const upgrade = await installOrUpdateCore({ source: repository, installScheduler: false }, f.opts);
   assert.equal(upgrade.ok, true, JSON.stringify(upgrade));
-  assert.equal(upgrade.installedVersion, "0.9.0");
+  assert.equal(upgrade.installedVersion, pluginVersion);
   assert.deepEqual(await readFile(f.config), configBefore);
   assert.equal(await readFile(preserve, "utf8"), "retain");
 });
@@ -459,9 +466,9 @@ test("sibling, explicit local and remote clone installs refuse downgrade before 
   assert.equal(first.ok, true, JSON.stringify(first));
   const pkgPath = path.join(f.opts.evolverHome, "core", "package.json");
   const metaPath = path.join(f.opts.evolverHome, "core", "install-meta.json");
-  const newer = JSON.stringify({ ...JSON.parse(await readFile(pkgPath, "utf8")), version: "0.10.0" });
+  const newer = JSON.stringify({ ...JSON.parse(await readFile(pkgPath, "utf8")), version: "0.11.0" });
   await writeFile(pkgPath, newer);
-  await writeFile(metaPath, JSON.stringify({ ...JSON.parse(await readFile(metaPath, "utf8")), packageVersion: "0.10.0" }));
+  await writeFile(metaPath, JSON.stringify({ ...JSON.parse(await readFile(metaPath, "utf8")), packageVersion: "0.11.0" }));
   const config = JSON.parse(await readFile(f.config, "utf8"));
   config.pack.syncTtlHours = 23;
   const original = Buffer.from(JSON.stringify(config, null, 4) + "\n\n");
@@ -469,20 +476,20 @@ test("sibling, explicit local and remote clone installs refuse downgrade before 
   const ran = path.join(f.root, "unexpected installer execution");
   const candidate = await fakeInstaller(path.join(f.root, "downgrade candidate"),
     "import fs from 'node:fs'; fs.writeFileSync(" + JSON.stringify(ran) + ", 'ran');");
-  await writeFile(path.join(candidate, "package.json"), '{"version":"0.9.0"}\n');
+  await writeFile(path.join(candidate, "package.json"), '{"version":"0.10.0"}\n');
   writeGitFixtureHead(candidate, "package.json", "scripts/install.mjs");
   for (const input of [{ force: true }, { source: candidate }, { source: pathToFileURL(candidate).href }]) {
     const blocked = await installOrUpdateCore({ ...input, installScheduler: false }, f.opts);
     assert.equal(blocked.ok, false);
-    assert.match(blocked.error ?? "", /0\.10\.0.*0\.9\.0.*拒绝降级.*allowDowngrade: true/);
+    assert.match(blocked.error ?? "", /0\.11\.0.*0\.10\.0.*拒绝降级.*allowDowngrade: true/);
     assert.equal(await readFile(pkgPath, "utf8"), newer);
     assert.deepEqual(await readFile(f.config), original);
     assert.equal(fs.existsSync(ran), false);
   }
   const allowed = await installOrUpdateCore({ allowDowngrade: true, installScheduler: false }, f.opts);
   assert.equal(allowed.ok, true, JSON.stringify(allowed));
-  assert.equal(allowed.installedVersion, "0.9.0");
-  assert.equal(JSON.parse(await readFile(pkgPath, "utf8")).version, "0.9.0");
+  assert.equal(allowed.installedVersion, "0.10.0");
+  assert.equal(JSON.parse(await readFile(pkgPath, "utf8")).version, "0.10.0");
   assert.deepEqual(await readFile(f.config), original);
 });
 
@@ -1179,7 +1186,7 @@ const MOCK_CLI_SOURCE = [
   "} else if (cmd === 'sync') {",
   "  if (args.includes('--fail')) { process.stderr.write('Error: mock sync failure\\n'); process.exit(1); }",
   "  process.stdout.write(JSON.stringify({",
-  "    skipped: false, pulled: false, version: '1.2.0',",
+  "    skipped: false, pulled: false, version: '1.2.0', reason: args.includes('--if-stale') ? 'if-stale' : null,",
   "    syncedTargets: ['dsh', 'claude'], warnings: ['mock warning'],",
   "    force: args.includes('--force'),",
   "  }) + '\\n');",
@@ -1324,75 +1331,9 @@ async function makeSandbox(): Promise<Sandbox> {
   return { root, home, pack, cli };
 }
 
-function hostEntry(overrides: Record<string, unknown>): Record<string, unknown> {
-  return {
-    registrationId: "reg",
-    serverId: "srv",
-    label: "Host",
-    source: { id: "s", key: "k" },
-    metadata: {},
-    enabled: true,
-    status: "online",
-    targetDescription: "host",
-    lastOnlineAt: null,
-    nextRetryAt: null,
-    error: null,
-    ...overrides,
-  };
-}
-
-interface FakePaseoOptions {
-  hosts?: Array<Record<string, unknown>>;
-  listError?: Error;
-  clientError?: (serverId: string) => Error | null;
-  captureLines?: string[];
-  noWorkspaces?: boolean;
-  created?: Array<Record<string, unknown>>;
-  killed?: string[];
-}
-
-/** Minimal fake of the verified SDK chain: hosts.list / hosts.client / workspaces.list / terminals.create. */
-function makeFakePaseo(opts: FakePaseoOptions = {}): PaseoApi {
-  return {
-    hosts: {
-      list: async () => {
-        if (opts.listError) throw opts.listError;
-        return { self: { serverId: "self", label: "本机" }, hosts: opts.hosts ?? [] };
-      },
-      client: async (serverId: string) => {
-        const err = opts.clientError?.(serverId);
-        if (err) throw err;
-        return {
-          workspaces: {
-            list: async () => ({
-              entries: opts.noWorkspaces ? [] : [{ id: "ws-remote", archivingAt: null }],
-              requestId: "r",
-              pageInfo: { hasMore: false },
-            }),
-          },
-          terminals: {
-            create: async (createOpts: Record<string, unknown>) => {
-              opts.created?.push(createOpts);
-              return {
-                id: "term-1",
-                capture: async () => ({
-                  terminalId: "term-1",
-                  lines: opts.captureLines ?? [
-                    JSON.stringify({ skipped: false, pulled: false, version: "1.2.0", syncedTargets: ["dsh"] }),
-                  ],
-                  totalLines: 1,
-                  requestId: "r",
-                }),
-                kill: async () => {
-                  opts.killed?.push("term-1");
-                },
-              };
-            },
-          },
-        };
-      },
-    },
-  } as unknown as PaseoApi;
+/** Handlers and tools must not need any Paseo SDK surface for local-only work. */
+function makeFakePaseo(): PaseoApi {
+  return {} as unknown as PaseoApi;
 }
 
 function makeToolContext(paseo: PaseoApi, agentId = "agent-1", cwd = os.tmpdir()): AgentToolContext {
@@ -1910,133 +1851,62 @@ test("syncMethodology runs local sync and reports skipped/force semantics", asyn
     assert.equal(plain.version, "1.2.0");
     assert.deepEqual(plain.syncedTargets, ["dsh", "claude"]);
     assert.deepEqual(plain.warnings, ["mock warning"]);
-    assert.equal(plain.hostReport, null);
+    assert.equal("hostReport" in plain, false, "sync never fans out to other hosts");
     assert.equal(plain.error, null);
+    assert.deepEqual(evolverSyncRpc.input.parse({ force: true, pushHosts: true }), { force: true });
 
     const forced = await runCliJson<{ force: boolean }>(["sync", "--force"], opts);
     assert.equal(forced.force, true);
+    assert.equal(plain.reason, null);
+    assert.equal((await syncMethodology({ ...opts, ifStale: true })).reason, "if-stale");
   } finally {
     await rm(sandbox.root, { recursive: true, force: true });
   }
 });
 
-test("syncMethodology pushes only to online hosts and never fails on offline hosts", async () => {
+test("startup update check runs once with the TTL throttle, honors the shared switch and cancels on dispose", async (t) => {
   const sandbox = await makeSandbox();
-  const created: Array<Record<string, unknown>> = [];
-  const killed: string[] = [];
-  try {
-    const paseo = makeFakePaseo({
-      hosts: [
-        hostEntry({ registrationId: "r1", serverId: "srv-online", label: "在线主机", status: "online" }),
-        hostEntry({ registrationId: "r2", serverId: null, label: "离线主机", status: "offline" }),
-        hostEntry({ registrationId: "r3", serverId: "srv-disabled", label: "禁用主机", status: "disabled", enabled: false }),
-      ],
-      created,
-      killed,
+  t.after(() => rm(sandbox.root, { recursive: true, force: true }));
+  const bridge = { cliPath: sandbox.cli, evolverHome: sandbox.home };
+  const runCheck = async (readOptions: () => Promise<EvolverBridgeOptions | null>, { cancelFirst = false } = {}) => {
+    const calls: SyncMethodologyOptions[] = [];
+    let finished!: () => void;
+    const done = new Promise<void>((resolve) => { finished = resolve; });
+    const cancel = scheduleStartupUpdateCheck({
+      readOptions, delayMs: 0,
+      run: async (opts) => { calls.push(opts); const result = await syncMethodology(opts); finished(); return result; },
     });
-    const result = await syncMethodology(
-      { cliPath: sandbox.cli, evolverHome: sandbox.home, force: true, pushHosts: true, pollIntervalMs: 5 },
-      paseo,
-    );
-    assert.equal(result.ok, true);
-    assert.ok(result.hostReport);
-    assert.equal(result.hostReport.supported, true);
-    assert.equal(result.hostReport.onlineCount, 1);
-    assert.equal(result.hostReport.offlineCount, 2);
-    const online = result.hostReport.hosts.find((host) => host.label === "在线主机");
-    const offline = result.hostReport.hosts.find((host) => host.label === "离线主机");
-    assert.ok(online);
-    assert.ok(offline);
-    assert.equal(online.dispatched, true);
-    assert.equal(online.ok, true);
-    assert.match(online.detail ?? "", /远端同步完成/);
-    assert.equal(offline.dispatched, false);
-    assert.equal(offline.ok, null);
-    assert.match(offline.detail ?? "", /offline/);
-    // The remote terminal ran the forced sync and was cleaned up afterwards.
-    assert.equal(created.length, 1);
-    assert.equal(created[0]!.command, "agent-evolver");
-    assert.deepEqual(created[0]!.args, ["sync", "--force"]);
-    assert.equal(created[0]!.workspaceId, "ws-remote");
-    assert.deepEqual(killed, ["term-1"]);
-  } finally {
-    await rm(sandbox.root, { recursive: true, force: true });
-  }
-});
+    if (cancelFirst) cancel();
+    await Promise.race([done, new Promise((resolve) => setTimeout(resolve, 300))]);
+    cancel();
+    return calls;
+  };
 
-test("syncMethodology reports unsupported SDK, list errors, and isolates per-host failures", async () => {
-  const sandbox = await makeSandbox();
-  try {
-    const opts = { cliPath: sandbox.cli, evolverHome: sandbox.home, pushHosts: true, pollIntervalMs: 5 };
+  const ran = await runCheck(async () => bridge);
+  assert.equal(ran.length, 1);
+  assert.equal(ran[0]!.ifStale, true, "startup check relies on the core sync TTL");
+  assert.equal(ran[0]!.timeoutMs, 15 * 60_000, "startup sync allows the same merge window as manual sync");
+  assert.equal(ran[0]!.cliPath, sandbox.cli);
+  assert.equal(ran[0]!.evolverHome, sandbox.home);
+  assert.ok(ran[0]!.signal, "the running check is cancellable");
 
-    // SDK without any hosts API: honest unsupported report, local sync stays ok.
-    const unsupported = await syncMethodology(opts, {} as unknown as PaseoApi);
-    assert.equal(unsupported.ok, true);
-    assert.ok(unsupported.hostReport);
-    assert.equal(unsupported.hostReport.supported, false);
-    assert.match(unsupported.hostReport.note ?? "", /hosts\.list/);
+  assert.equal((await runCheck(async () => bridge, { cancelFirst: true })).length, 0, "disposing before the delay skips the check");
+  assert.equal((await runCheck(async () => null)).length, 0, "invalid plugin settings skip the check");
+  assert.equal((await runCheck(async () => { throw new Error("unreadable"); })).length, 0);
+  assert.equal((await runCheck(async () => ({ ...bridge, evolverHome: path.join(sandbox.root, "missing") }))).length, 0,
+    "no core config means nothing to update");
 
-    // hosts.list rejects: reported, not thrown.
-    const listBroken = await syncMethodology(opts, makeFakePaseo({ listError: new Error("directory unavailable") }));
-    assert.equal(listBroken.ok, true);
-    assert.match(listBroken.hostReport?.note ?? "", /directory unavailable/);
-
-    // One online host fails at hosts.client, another succeeds: no interruption.
-    const mixed = await syncMethodology(
-      opts,
-      makeFakePaseo({
-        hosts: [
-          hostEntry({ registrationId: "bad", serverId: "srv-bad", label: "坏主机", status: "online" }),
-          hostEntry({ registrationId: "good", serverId: "srv-good", label: "好主机", status: "online" }),
-        ],
-        clientError: (serverId) => (serverId === "srv-bad" ? new Error("route closed") : null),
-      }),
-    );
-    assert.equal(mixed.ok, true);
-    assert.ok(mixed.hostReport);
-    assert.equal(mixed.hostReport.onlineCount, 2);
-    const bad = mixed.hostReport.hosts.find((host) => host.label === "坏主机");
-    const good = mixed.hostReport.hosts.find((host) => host.label === "好主机");
-    assert.equal(bad?.ok, false);
-    assert.match(bad?.detail ?? "", /route closed/);
-    assert.equal(good?.ok, true);
-
-    // Online host without any workspace: honest no-dispatch report.
-    const noWorkspace = await syncMethodology(
-      opts,
-      makeFakePaseo({ hosts: [hostEntry({ serverId: "srv-empty", label: "空主机" })], noWorkspaces: true }),
-    );
-    const emptyHost = noWorkspace.hostReport?.hosts[0];
-    assert.equal(emptyHost?.dispatched, false);
-    assert.match(emptyHost?.detail ?? "", /没有可用工作区/);
-
-    // Remote CLI missing on the host: error text captured from the terminal.
-    const remoteMissing = await syncMethodology(
-      opts,
-      makeFakePaseo({
-        hosts: [hostEntry({ serverId: "srv-nocli", label: "无CLI主机" })],
-        captureLines: ["sh: agent-evolver: command not found"],
-      }),
-    );
-    const noCliHost = remoteMissing.hostReport?.hosts[0];
-    assert.equal(noCliHost?.dispatched, true);
-    assert.equal(noCliHost?.ok, false);
-    assert.match(noCliHost?.detail ?? "", /command not found/);
-  } finally {
-    await rm(sandbox.root, { recursive: true, force: true });
-  }
+  const file = path.join(sandbox.home, "config.json");
+  const config = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+  await writeFile(file, JSON.stringify({ ...config, targets: { enabled: ["claude"], syncHooks: false } }), "utf8");
+  assert.equal((await runCheck(async () => bridge)).length, 0, "the 打开软件时检查更新 switch also governs Paseo start");
 });
 
 test("createEvolverTools executes callbacks and returns structured errors", async () => {
   const sandbox = await makeSandbox();
   try {
-    const paseo = makeFakePaseo({ hosts: [hostEntry({ serverId: "srv-1", label: "主机A" })] });
-    const tools = createEvolverTools({
-      cliPath: sandbox.cli,
-      evolverHome: sandbox.home,
-      pushOnlineHosts: true,
-      pollIntervalMs: 5,
-    });
+    const paseo = makeFakePaseo();
+    const tools = createEvolverTools({ cliPath: sandbox.cli, evolverHome: sandbox.home });
     assert.deepEqual(tools.map((tool) => tool.name), [
       "evolver_record_mistake",
       "evolver_methodology_lookup",
@@ -2086,18 +1956,12 @@ test("createEvolverTools executes callbacks and returns structured errors", asyn
     assert.equal(brokenLookup.isError, true);
     assert.equal(brokenLookup.structuredContent.ok, false);
 
-    // sync: pushHosts defaults to the plugin setting and reaches the fake host.
-    const synced = (await syncTool!.execute({}, context)) as {
-      structuredContent: { ok: boolean; hostReport: { onlineCount: number } | null };
-    };
+    // sync: local only; the removed broadcast argument is not part of the tool contract.
+    const synced = (await syncTool!.execute({}, context)) as { structuredContent: Record<string, unknown> };
     assert.equal(synced.structuredContent.ok, true);
-    assert.equal(synced.structuredContent.hostReport?.onlineCount, 1);
-
-    // sync: explicit pushHosts false overrides the setting.
-    const localOnly = (await syncTool!.execute({ pushHosts: false }, context)) as {
-      structuredContent: { hostReport: unknown };
-    };
-    assert.equal(localOnly.structuredContent.hostReport, null);
+    assert.equal("hostReport" in synced.structuredContent, false);
+    assert.deepEqual(syncTool!.input.parse({ pushHosts: true }), {});
+    assert.doesNotMatch(EVOLVER_TOOLS_HINT, /pushHosts|在线主机/);
   } finally {
     await rm(sandbox.root, { recursive: true, force: true });
   }
@@ -2181,74 +2045,6 @@ test("bridges option-like free text as one argument per value", async (t) => {
   assert.deepEqual(await argv(), ["rollback", "--to=-revision", "--reason=--literal reason"]);
   assert.equal((await manageEvolverProject({ action: "enable", dir: "-project", name: "--label" }, opts)).ok, true);
   assert.deepEqual(await argv(), ["project", "enable", "--project=-project", "--name=--label"]);
-});
-
-test("online hosts share the deadline including discovery, without blocking a fast host", async (t) => {
-  const opts = await makeCliFixture(t, "console.log(JSON.stringify({ skipped:false,version:'1.0.0',syncedTargets:[] }));");
-  const closed: string[] = [];
-  const result = await syncMethodology({ ...opts, pushHosts: true, timeoutMs: 650, pollIntervalMs: 1 }, {
-    hosts: {
-      list: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 400));
-        return { hosts: ["slow-a", "fast", "slow-b"].map((serverId) => hostEntry({ serverId })) };
-      },
-      client: async (id: string) => ({
-        workspaces: { list: async () => ({ entries: [{ id: "fixture" }] }) },
-        terminals: { create: async () => ({
-          capture: async () => {
-            if (id !== "fast") await new Promise((resolve) => setTimeout(resolve, 400));
-            return { lines: [JSON.stringify({ skipped: false, pulled: false, version: "1.0.0", syncedTargets: [] })] };
-          },
-          kill: async () => { closed.push(id); },
-        }) },
-      }),
-    },
-  } as unknown as PaseoApi);
-  assert.equal(result.ok, true, result.error ?? undefined);
-  assert.deepEqual(result.hostReport?.hosts.map((host) => [host.serverId, host.dispatched, host.ok]),
-    [["slow-a", true, false], ["fast", true, true], ["slow-b", true, false]]);
-  assert.match(result.hostReport?.hosts[0]?.detail ?? "", /共享时限/);
-  assert.deepEqual(closed.sort(), ["fast", "slow-a", "slow-b"]);
-});
-
-test("AbortSignal stops in-flight fan-out and reaps a terminal that arrives after cancellation", async (t) => {
-  const opts = await makeCliFixture(t, "console.log(JSON.stringify({ skipped:false,version:'1.0.0',syncedTargets:[] }));");
-  const controller = new AbortController();
-  let start!: () => void;
-  const started = new Promise<void>((resolve) => { start = resolve; });
-  let release!: () => void;
-  const released = new Promise<void>((resolve) => { release = resolve; });
-  let closed!: () => void;
-  const cleanedUp = new Promise<void>((resolve) => { closed = resolve; });
-  let captures = 0;
-  let unexpected = 0;
-  const running = syncMethodology({ ...opts, signal: controller.signal, pushHosts: true, timeoutMs: 2_000 }, {
-    hosts: {
-      list: async () => ({ hosts: ["late-terminal", "late-list"].map((serverId) => hostEntry({ serverId })) }),
-      client: async (id: string) => ({
-        workspaces: { list: async () => {
-          if (id === "late-list") await released;
-          return { entries: [{ id: "fixture" }] };
-        } },
-        terminals: { create: async () => {
-          if (id === "late-list") unexpected++;
-          start();
-          await released;
-          return { capture: async () => { captures++; return { lines: [] }; }, kill: async () => { closed(); } };
-        } },
-      }),
-    },
-  } as unknown as PaseoApi);
-  await Promise.race([started, running.then(() => assert.fail("Remote terminal was not requested"))]);
-  controller.abort();
-  const result = await running;
-  assert.equal(result.ok, true);
-  assert.deepEqual(result.hostReport?.hosts.map((host) => host.ok), [false, false]);
-  assert.ok(result.hostReport?.hosts.every((host) => host.detail?.includes("已取消")));
-  release();
-  await cleanedUp;
-  assert.equal(captures, 0);
-  assert.equal(unexpected, 0);
 });
 
 test("isolates legacy and malformed pending reviews and keeps title optional", async (t) => {
@@ -2386,21 +2182,6 @@ test("Wave 11B prefers the existing runtime Node executable and falls back when 
   assert.equal((await runCliJson<{execPath: string}>([], discovery)).execPath, process.execPath);
 });
 
-test("Wave 11B remote sync selects the last balanced JSON result, with nested fields and quoted braces", async (t) => {
-  const sandbox = await makeSandbox();
-  t.after(() => rm(sandbox.root, { recursive: true, force: true }));
-  const output = JSON.stringify({ skipped: false, version: "1.4.0", syncedTargets: ["shared-agents"],
-    warnings: ['warning { includes a "quote" and } brace'], nested: { result: { ok: true } } }, null, 2);
-  const paseo = makeFakePaseo({
-    hosts: [hostEntry({ serverId: "fixture", label: "Fixture" })],
-    captureLines: ['{"version":"0.0.0","syncedTargets":[]}', "Warning: {initial quote \"}", ...output.split("\n"), "Warning: {trailing {text}}"],
-  });
-  const result = await syncMethodology({ cliPath: sandbox.cli, evolverHome: sandbox.home, pushHosts: true,
-    pollIntervalMs: 5, timeoutMs: 2_000 }, paseo);
-  assert.equal(result.hostReport?.hosts[0]?.ok, true);
-  assert.match(result.hostReport?.hosts[0]?.detail ?? "", /1\.4\.0.*shared-agents/);
-});
-
 test("Wave 11B re-reads injected tool permissions and resolves invocation cwd and cancellation", async (t) => {
   const sandbox = await makeSandbox();
   t.after(() => rm(sandbox.root, { recursive: true, force: true }));
@@ -2413,7 +2194,7 @@ test("Wave 11B re-reads injected tool permissions and resolves invocation cwd an
   const stop = contribute({
     registerSettings: () => ({ read: async () => {
       reads++;
-      return { status: "ready", values: { cliPath, evolverHome: sandbox.home, injectTools: enabled, pushOnlineHosts: false } };
+      return { status: "ready", values: { cliPath, evolverHome: sandbox.home, injectTools: enabled } };
     } }),
     addHook: (_name: string, callback: Hook) => { hook = callback; return () => {}; },
     handle: () => {},
@@ -2454,12 +2235,19 @@ test("Wave 11B re-reads injected tool permissions and resolves invocation cwd an
 });
 
 test("Wave 11B Paseo UI guards approval identity and displays save failures without HTML", async () => {
-  const readSection = (name: string) => readFile(path.join(pluginRoot, "client", "sections", name + ".tsx"), "utf8");
+  const clientDir = path.join(pluginRoot, "client");
+  const sectionsDir = path.join(clientDir, "sections");
+  const sectionFiles = (await readdir(sectionsDir)).filter((name) => name.endsWith(".tsx"));
+  const tsxContents = await Promise.all([
+    readFile(path.join(clientDir, "settings-screen.tsx"), "utf8"),
+    ...sectionFiles.map((name) => readFile(path.join(sectionsDir, name), "utf8")),
+  ]);
+  for (const jsx of tsxContents) {
+    assert.doesNotMatch(jsx, /<(?:div|span|p|button|input|label|section|form)\b/);
+  }
+  const readSection = (name: string) => readFile(path.join(sectionsDir, name + ".tsx"), "utf8");
   const [overview, projects, settings, core] = await Promise.all(
     ["overview", "projects", "plugin-settings", "core-settings"].map(readSection));
-  for (const jsx of [overview, projects, settings, core]) {
-    assert.doesNotMatch(jsx!, /<(?:div|span|p|button|input|label|section|form)\b/);
-  }
   assert.match(overview!, /review\.contentSha256 === selectedReview\.contentSha256/);
   assert.match(overview!, /expectedDigest: selectedReview\.contentSha256/);
   assert.match(projects!, /item\.contentSha256 === review\.digest/);
@@ -2468,23 +2256,126 @@ test("Wave 11B Paseo UI guards approval identity and displays save failures with
   assert.match(settings!, /ok === false/);
   assert.match(settings!, /toast\.error\(settings\.saveError\)/);
   assert.match(settings!, /<SettingsRow[^>]*error=\{settings\.saveError\}/);
-  assert.match(core!, /仅项目（全部已启用）/);
+  assert.match(core!, /仅项目规则/);
 });
 
-test("guided lifecycle UI shows version, verification and safe uninstall choices", async () => {
-  const readSection = (file: string) => readFile(path.join(import.meta.dirname, "..", "client", "sections", file), "utf8");
-  const [overview, settings, controls] = await Promise.all([
-    readSection("overview.tsx"), readSection("plugin-settings.tsx"), readSection("core-lifecycle.tsx"),
+test("guided lifecycle and stage-based UI places action options inside confirmation modals", async () => {
+  const clientDir = path.join(pluginRoot, "client");
+  const readClient = (file: string) => readFile(path.join(clientDir, file), "utf8");
+  const [common, screen, overview, projects, settings, controls, core] = await Promise.all([
+    readClient(path.join("sections", "common.tsx")),
+    readClient("settings-screen.tsx"),
+    readClient(path.join("sections", "overview.tsx")),
+    readClient(path.join("sections", "projects.tsx")),
+    readClient(path.join("sections", "plugin-settings.tsx")),
+    readClient(path.join("sections", "core-lifecycle.tsx")),
+    readClient(path.join("sections", "core-settings.tsx")),
   ]);
-  assert.match(overview, /label="核心版本" hint=\{status\?\.coreVersion/);
-  assert.match(overview, /isOlderSemver\(status\.coreVersion, pluginVersion\)/);
-  assert.match(overview, /核心版本高于当前插件.*无需降级/);
-  assert.match(controls, /useRpc\(evolverCoreInstallRpc\)/);
-  assert.match(controls, /doctor\?\.checks\.map/);
-  assert.match(settings, /\[deleteConfig, setDeleteConfig\] = useState\(false\)/);
-  assert.match(settings, /\[deleteData, setDeleteData\] = useState\(false\)/);
-  assert.match(settings, /<Confirm title="确认卸载独立核心"/);
-  assert.match(settings, /useRpc\(evolverCoreUninstallRpc\)/);
+  for (const label of ["概览", "扫描与进化", "获取与应用", "核心与维护"]) {
+    assert.match(screen, new RegExp(`title:\\s*"${label}"`));
+  }
+  assert.doesNotMatch(screen, /title:\s*"设置"/);
+
+  // Stages are single scrolling pages: no second-level tab bars inside them.
+  assert.doesNotMatch(settings, /<TabBar\b/);
+
+  const schedule = await readClient(path.join("sections", "schedule-logs.tsx"));
+  const clientSources = [common, screen, overview, projects, settings, controls, core, schedule];
+  for (const source of clientSources) {
+    // Other devices pull from the rules repository on their own schedule; the plugin never broadcasts.
+    assert.doesNotMatch(source, /pushOnlineHosts|pushHosts|hostReport|通知其他/);
+    // Save is always visible in a section header, never inside a collapsible advanced group.
+    for (const match of source.matchAll(/<SaveButton\b/g)) {
+      assert.match(source.slice(Math.max(0, match.index! - 40), match.index!), /trailing=\{\s*$/, "SaveButton must be a section trailing action");
+    }
+    for (const group of source.matchAll(/<MoreOptions\b[\s\S]*?<\/MoreOptions>/g)) {
+      assert.doesNotMatch(group[0], /SaveButton|保存/, "advanced groups must not contain save actions");
+    }
+  }
+  assert.doesNotMatch(common, /AdvancedCollapsible|SaveBar/);
+
+  // Confirm dialogs: fields in a card, buttons in their own row outside the card.
+  const confirmBody = /export function Confirm\([\s\S]*?\n}\n/.exec(common)?.[0] ?? "";
+  assert.ok(confirmBody.indexOf("</SettingsCard>}") > 0 && confirmBody.indexOf('label="取消"') > confirmBody.indexOf("</SettingsCard>}"));
+
+  // Project card: the four actions share one row.
+  const projectRow = /<ButtonRow>([\s\S]*?)<\/ButtonRow>/.exec(projects)?.[1] ?? "";
+  assert.equal(projectRow.match(/<ActionButton\b/g)?.length, 4);
+  for (const label of ["详情", "回滚", "卸载"]) assert.match(projectRow, new RegExp(`label="${label}"`));
+  assert.match(projects, /trailing=\{<ActionButton[^>]*label="添加项目"/);
+
+  // Core lifecycle lives in one section: install/upgrade, health check, uninstall in one row.
+  const coreSection = /export function CoreSection\([\s\S]*$/.exec(controls)?.[0] ?? "";
+  const coreRow = /<ButtonRow>([\s\S]*?)<\/ButtonRow>/.exec(coreSection)?.[1] ?? "";
+  assert.match(coreRow, /安装/);
+  assert.match(coreRow, /体检/);
+  assert.match(coreRow, /卸载/);
+
+  // One-off action options live only inside their confirmation dialogs.
+  const uninstallConfirm = /\{uninstallOpen && <Confirm\b[\s\S]*?<\/Confirm>\}/.exec(controls)?.[0];
+  assert.ok(uninstallConfirm, "uninstall switches must live inside Confirm");
+  assert.match(uninstallConfirm, /value=\{deleteConfig\}/);
+  assert.match(uninstallConfirm, /value=\{deleteData\}/);
+  assert.doesNotMatch(controls.replace(uninstallConfirm, ""), /value=\{delete(?:Config|Data)\}/);
+  assert.match(controls, /\[deleteConfig, setDeleteConfig\] = useState\(false\)/);
+  assert.match(controls, /\[deleteData, setDeleteData\] = useState\(false\)/);
+  const installDialog = /function InstallDialog\([\s\S]*?<\/Confirm>;/.exec(controls)?.[0] ?? "";
+  assert.match(installDialog, /value=\{installScheduler\}/);
+  assert.doesNotMatch(controls.replace(installDialog, ""), /value=\{installScheduler\}/);
+
+  assert.match(overview, /if \(!cliReady\)/);
+  assert.match(overview, /installModeFor\(status\) === "upgrade"/);
+  assert.match(overview, /<Confirm[\s\S]*title="运行进化"/);
+  assert.match(core, /<Confirm[\s\S]*title="回滚规则版本"/);
+  assert.match(core, /<Confirm[\s\S]*title="更换规则来源"/);
+  assert.match(settings, /让对话中的 AI 使用进化工具/);
+
+  // Scheduled tasks: each stage owns its times; the shared switch and timezone live in maintenance.
+  const stageBody = (name: string) => new RegExp(`export function ${name}\\([\\s\\S]*?\\n}\\n`).exec(settings)?.[0] ?? "";
+  assert.match(stageBody("EvolveStageTab"), /<EvolveScheduleSection\b/);
+  assert.match(stageBody("ApplyStageTab"), /<UpdateScheduleSection\b/);
+  assert.match(stageBody("MaintenanceTab"), /<SchedulerSection\b/);
+  assert.match(schedule, /scheduleSection\("自动进化", evolveFields\)/);
+  assert.match(schedule, /scheduleSection\("定时检查更新", updateFields\)/);
+  assert.match(/const updateFields[\s\S]*?\];/.exec(schedule)?.[0] ?? "", /key: "syncCron"/);
+  assert.match(/const timezoneFields[\s\S]*?\];/.exec(schedule)?.[0] ?? "", /key: "timezone"/);
+  const schedulerForm = /function SchedulerForm\([\s\S]*?\n}\n/.exec(schedule)?.[0] ?? "";
+  assert.match(schedulerForm, /action: "uninstall"/);
+  assert.equal(schedule.match(/action: "uninstall"/g)?.length, 1, "only the maintenance switch pauses scheduled tasks");
+  // Editing a time while paused stores it without silently re-installing the OS tasks.
+  assert.match(schedule, /save: \(\) => installed\s*\?\s*mutation\.mutate\(\{ action: "install"[\s\S]*?: saveConfig\.mutate\(\{ patch: \{ schedule: trimmed \} \}\)/);
+  assert.match(core, /label="打开软件时检查更新"/);
+  assert.match(core, /config\.pack\.syncTtlHours/);
+});
+
+test("getEvolverLogs merges multiple stage commands without sync drowning evolve entries", async (t) => {
+  const opts = await makeCliFixture(t, "");
+  const logTrace = path.join(opts.evolverHome, "trace.log");
+  await writeFile(opts.cliPath, `
+    import fs from "node:fs";
+    const cmdFlag = process.argv.slice(2).find((a) => a.startsWith("--command="))?.slice(10) ?? "all";
+    fs.appendFileSync(${JSON.stringify(logTrace)}, cmdFlag + "\\n");
+    const byCmd = {
+      collect: [{ id: "1", startedAt: "2026-12-02T01:00:00Z", finishedAt: "2026-12-02T01:00:01Z", durationMs: 1000, command: "collect", trigger: "scheduler", status: "ok", summary: "c1" }],
+      evolve: [
+        { id: "2", startedAt: "2026-12-02T03:00:00Z", finishedAt: "2026-12-02T03:01:00Z", durationMs: 60000, command: "evolve", trigger: "scheduler", status: "ok", summary: "e1" },
+        { id: "3", startedAt: "2026-12-01T03:00:00Z", finishedAt: "2026-12-01T03:01:00Z", durationMs: 60000, command: "evolve", trigger: "paseo", status: "ok", summary: "e2" },
+      ],
+      review: [{ id: "4", startedAt: "2026-12-02T02:00:00Z", finishedAt: "2026-12-02T02:00:05Z", durationMs: 5000, command: "review", trigger: "paseo", status: "ok", summary: "r1" }],
+      sync: [{ id: "5", startedAt: "2026-12-02T04:00:00Z", finishedAt: "2026-12-02T04:00:01Z", durationMs: 500, command: "sync", trigger: "hook", status: "skipped", summary: "s1" }],
+    };
+    const entries = byCmd[cmdFlag] ?? [];
+    console.log(JSON.stringify({ ok: true, logFile: "/tmp/runs.jsonl", total: entries.length + (cmdFlag === "evolve" ? 5 : 0), entries }));
+  `);
+  const stage = await getEvolverLogs({ commands: ["collect", "evolve", "review"], limit: 3 }, opts);
+  assert.equal(stage.ok, true, stage.error ?? undefined);
+  assert.equal(stage.total, 9);
+  assert.deepEqual(stage.entries.map((entry) => entry.id), ["2", "4", "1"]);
+  const traced = (await readFile(logTrace, "utf8")).trim().split("\n").sort();
+  assert.deepEqual(traced, ["collect", "evolve", "review"]);
+  const mismatched = await getEvolverLogs({ command: "sync", commands: ["collect", "evolve"] }, opts);
+  assert.equal(mismatched.ok, true);
+  assert.deepEqual(mismatched.entries, []);
 });
 
 test("runEvolverRollback surfaces incomplete targets in summary", async (t) => {
@@ -2495,4 +2386,223 @@ test("runEvolverRollback surfaces incomplete targets in summary", async (t) => {
   assert.equal(res.ok, true);
   assert.equal(res.rolledBackTo, "v1.2.3");
   assert.match(res.summary, /部分目标未完全同步：shared-agents, claude/);
+});
+
+test("Task B report RPC lists metadata, opens the exact report, and prevents path traversal", async (t) => {
+  const { evolverReportsRpc } = await import("../shared/reports.ts");
+  const { advanceReportState, manageEvolverReports, readReportState } = await import("../server/reports.ts");
+  const sample = { id: "2026-12-03-121212-013-daily", createdAt: "2026-12-03T12:12:12.013Z", mode: "daily",
+    scope: "global", trigger: "paseo", outcome: "review_pending", headline: "有新版本待审批",
+    autoHandling: "现有规则照常生效。", needsAction: "有 1 个版本等你审批。", version: "1.0.0", important: true };
+  const opts = await makeCliFixture(t, `
+    const args = process.argv.slice(2);
+    if (args[0] !== "report" || !args.includes("--json")) process.exit(2);
+    const sample = ${JSON.stringify(sample)};
+    if (args.includes("--list") && (args.length === 3 || args.includes("--limit=1"))) console.log(JSON.stringify([sample]));
+    else if (args.includes("--id=" + sample.id)) console.log(JSON.stringify({report: sample, markdown: "# 中文报告"}));
+    else process.exit(3);
+  `);
+  for (const id of ["..\\\\config", "../config", "2026-02-30-120000-daily", "2026-12-03-999999-daily"]) {
+    assert.equal(evolverReportsRpc.input.safeParse({ action: "read", id }).success, false);
+    assert.equal((await manageEvolverReports({ action: "read", id }, opts)).ok, false);
+  }
+  assert.equal(evolverReportsRpc.input.safeParse({ action: "list", limit: 0 }).success, false);
+  const list = await manageEvolverReports({ action: "list", limit: 1 }, opts);
+  const read = await manageEvolverReports({ action: "read", id: sample.id }, opts);
+  assert.deepEqual(list, { ok: true, action: "list", reports: [sample], lastSeenReportId: null });
+  assert.deepEqual(read, { ok: true, action: "read", report: sample, markdown: "# 中文报告" });
+  const failure = { ok: false, error: "无法读取进化报告" };
+  for (const result of [list, read, failure]) assert.deepEqual(evolverReportsRpc.output.parse(result), result);
+  assert.equal(evolverReportsRpc.output.safeParse({ ok: true, action: "read", report: sample }).success, false);
+  assert.equal(evolverReportsRpc.output.safeParse({ ok: true, action: "unknown" }).success, false);
+  assert.equal(evolverReportsRpc.output.safeParse({ ok: false, error: 123 }).success, false);
+  const newer = "2026-12-03-121212-014-daily";
+  advanceReportState(opts, { lastNotifiedReportId: newer }, null);
+  advanceReportState(opts, { lastSeenReportId: "2026-12-03-121212-daily" }, null);
+  assert.deepEqual(readReportState(opts), { lastSeenReportId: sample.id, lastNotifiedReportId: newer });
+});
+
+test("all exported RPC schemas inspect empty input and output without lazy parse exceptions", async () => {
+  const modules = await Promise.all([import("../shared/contracts.ts"), import("../shared/reports.ts")]);
+  let count = 0;
+  for (const module of modules) {
+    for (const exported of Object.values(module)) {
+      if (!exported || typeof exported !== "object" || !("input" in exported) || !("output" in exported)) continue;
+      const rpc = exported as { name: string; input: { safeParse(input: unknown): unknown }; output: { safeParse(input: unknown): unknown } };
+      count++;
+      assert.doesNotThrow(() => rpc.input.safeParse({}), rpc.name + " input schema");
+      assert.doesNotThrow(() => rpc.output.safeParse({}), rpc.name + " output schema");
+    }
+  }
+  assert.equal(count, 18);
+});
+
+test("Task B polls without historical alerts, filters and groups outcomes, and preserves the cursor on rate limit", async () => {
+  const { pollReportNotifications } = await import("../server/report-notifications.ts");
+  type Meta = import("../shared/reports.ts").ReportMetadata;
+  type State = import("../shared/reports.ts").ReportState;
+  type Deps = import("../server/report-notifications.ts").ReportNotificationDeps;
+  const fixture = (offset: string, outcome: Meta["outcome"]): Meta => ({
+    id: "2026-12-03-121212-" + offset + "-daily", createdAt: "2026-12-03T12:12:12." + offset + "Z",
+    mode: "daily", scope: "global", trigger: "paseo", outcome, headline: "进化结果",
+    autoHandling: "现有规则照常生效。", needsAction: outcome === "review_pending" ? "有 1 个版本等你审批。" : null,
+    version: null, important: outcome !== "no_change",
+  });
+  const historical = fixture("001", "failed");
+  const quiet = fixture("002", "no_change");
+  const pending = fixture("003", "review_pending");
+  const published = fixture("004", "published");
+  let reports = [historical];
+  let state: State | null = null;
+  let next: Awaited<ReturnType<Deps["send"]>> = { status: "sent", notificationId: "fixture" };
+  const calls: Array<Parameters<Deps["send"]>[0]> = [];
+  const deps: Deps = {
+    policy: "important", list: async () => reports, readState: () => state,
+    advance: (patch, initial) => { state = { ...(state ?? { lastSeenReportId: null, lastNotifiedReportId: initial }), ...patch }; },
+    send: async (input) => { calls.push(input); return next; },
+  };
+  const cursor = () => state?.lastNotifiedReportId;
+  await pollReportNotifications(deps);
+  assert.equal(calls.length, 0);
+  assert.equal(cursor(), historical.id);
+  reports = [quiet, historical];
+  await pollReportNotifications(deps);
+  assert.equal(calls.length, 0);
+  assert.equal(cursor(), quiet.id);
+  reports = [pending, quiet, published, historical];
+  next = { status: "rate_limited" };
+  await pollReportNotifications(deps);
+  assert.equal(cursor(), quiet.id);
+  assert.deepEqual(calls, [{
+    title: "新的进化报告", body: "过去 2 次进化：1 次发布新版本、1 次待审批。\n进化结果。现有规则照常生效。\n进化结果。现有规则照常生效。有 1 个版本等你审批。",
+    key: published.id, data: { reportId: published.id },
+  }]);
+  next = { status: "deduplicated" };
+  await pollReportNotifications(deps);
+  assert.deepEqual(calls[1], calls[0]);
+  assert.equal(cursor(), published.id);
+  const off = fixture("005", "failed");
+  reports = [off];
+  await pollReportNotifications({ ...deps, policy: "off" });
+  assert.equal(calls.length, 2);
+  assert.equal(cursor(), off.id);
+  const all = fixture("006", "no_change");
+  reports = [all];
+  await pollReportNotifications({ ...deps, policy: "all" });
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2]?.data, { reportId: all.id });
+  const failure = { ...fixture("007", "failed"), headline: "进化失败：执行器未能完成进化",
+    autoHandling: "现有规则照常生效；下次定时进化会自动重试。" };
+  reports = [failure];
+  await pollReportNotifications(deps);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3]?.body, "进化失败：执行器未能完成进化。现有规则照常生效；下次定时进化会自动重试。");
+  assert.doesNotMatch(calls[3]!.body, /重试$|修正后|请.*重试|在 Paseo 重试/);
+});
+
+test("Task B polling uses a minute interval and does not send from a disposed tick", async () => {
+  const { startReportPolling } = await import("../server/report-notifications.ts");
+  let tick: (() => void) | undefined;
+  let unregistered = false;
+  let calls = 0;
+  let listCalls = 0;
+  let release!: (result: []) => void;
+  const list = new Promise<[]>((resolve) => { release = resolve; });
+  const dispose = startReportPolling(async () => ({
+    policy: "all", list: () => { listCalls++; return list; }, readState: () => null,
+    advance: () => { calls++; }, send: async () => { calls++; return { status: "deduplicated" }; },
+  }), (callback, interval) => {
+    assert.equal(interval, 60_000);
+    tick = callback;
+    return () => { unregistered = true; };
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(listCalls, 1);
+  tick?.();
+  dispose();
+  release([]);
+  tick?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(listCalls, 1);
+  assert.equal(calls, 0);
+  assert.equal(unregistered, true);
+});
+
+test("Task B displays report entry points and removes machine retros from the client", async () => {
+  const load = (file: string) => readFile(path.join(pluginRoot, "client", "sections", file + ".tsx"), "utf8");
+  const [overview, workflow, rules, reports, common] = await Promise.all(
+    ["overview", "plugin-settings", "methodology-modal", "reports", "common"].map(load));
+  assert.match(overview!, /title="最新进化报告"/);
+  assert.match(workflow!, /<EvolveScheduleSection[^\n]*\n\s*<ReportsSection/);
+  assert.match(reports!, /<SettingsSection title="进化报告">\s*<SettingsCard>\s*<SelectRow(?:<Policy>)? label="新报告通知"/);
+  assert.doesNotMatch(reports!, /<SettingsSection title="进化报告"\s+trailing=/);
+  assert.match(reports!, /label: "仅重要结果"/);
+  assert.match(reports!, /<FieldRow theme=\{theme\} label=\{item.headline\}/);
+  assert.match(reports!, /<View style=\{\{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 \}\}>\s*\{isNew[\s\S]*?<ActionButton label="查看" size="sm" theme=\{theme\} onPress=\{open\} \/>\s*<\/View>/);
+  assert.match(reports!, /<View style=\{\{ padding: 16 \}\}><Markdown>\{data.markdown\}<\/Markdown><\/View>/);
+  assert.match(reports!, /<Pill label="新"/);
+  assert.match(reports!, /<Markdown>/);
+  assert.match(reports!, /formatTime\(item.createdAt\), item.autoHandling, item.needsAction/);
+  assert.doesNotMatch(reports!, /actionLabel="重试"|修正后|请.*重试|在 Paseo 重试/);
+  assert.doesNotMatch(overview! + rules!, /最近复盘/);
+  const shared = ts.createSourceFile("common.tsx", common!, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const fieldRow = shared.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "FieldRow");
+  assert.ok(fieldRow, "FieldRow must be shared by all settings controls");
+  assert.doesNotMatch(fieldRow.getText(shared), /\bflexWrap\b/, "FieldRow must not wrap its control to the next line");
+  const selectRow = shared.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "SelectRow");
+  assert.ok(selectRow);
+  assert.doesNotMatch(selectRow.getText(shared), /<Modal\b/, "SelectRow must also work inside an existing modal");
+
+  const client = path.join(pluginRoot, "client");
+  const files = (await readdir(client, { recursive: true, withFileTypes: true }))
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".tsx"));
+  assert.ok(files.length > 0);
+  for (const entry of files) {
+    const file = path.join(entry.parentPath, entry.name);
+    const ast = ts.createSourceFile(file, await readFile(file, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    function inspectTrailing(node: ts.Node): void {
+      if ((ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
+          /^(?:Settings(?:Select|Row|Switch|Input|Action)|SelectRow|InputRow|ActionRow|FieldRow)$/.test(node.tagName.getText(ast))) {
+        assert.fail(path.relative(client, file) + " puts a complete settings row in trailing");
+      }
+      ts.forEachChild(node, inspectTrailing);
+    }
+    function visit(node: ts.Node): void {
+      const legacyRow = /^Settings(?:Select|Input|Action)$/;
+      if (ts.isImportSpecifier(node)) {
+        assert.doesNotMatch((node.propertyName ?? node.name).text, legacyRow, path.relative(client, file) + " imports a wrapping settings control");
+      }
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        assert.doesNotMatch(node.tagName.getText(ast).split(".").at(-1)!, legacyRow,
+          path.relative(client, file) + " renders a wrapping settings control");
+      }
+      if (ts.isJsxAttribute(node) && node.name.getText(ast) === "trailing" && node.initializer) {
+        inspectTrailing(node.initializer);
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(ast);
+  }
+});
+
+test("Task B plugin reads the exact retro for each mode and still reads the legacy file", async (t) => {
+  const date = "2026-12-03";
+  const entries = [
+    { date, summary: "旧复盘" },
+    { date, mode: "daily", summary: "日常复盘" },
+    { date, mode: "weekly", summary: "周度复盘" },
+  ];
+  const opts = await makeCliFixture(t, "console.log(" +
+    JSON.stringify(JSON.stringify({ ...fixtureInspection, recentRetros: entries })) + ");");
+  const dir = path.join(opts.evolverHome, "private", "retros");
+  await mkdir(dir, { recursive: true });
+  const document = (summary: string) => "## Analysis Summary\n\n" + summary + "\n";
+  for (const entry of entries) {
+    await writeFile(path.join(dir, entry.date + (entry.mode ? "-" + entry.mode : "") + ".md"), document(entry.summary));
+  }
+  const read = await inspectEvolverMethodology(opts);
+  assert.equal(read.ok, true);
+  assert.deepEqual(read.recentRetros, entries.map((entry) => ({ ...entry, markdown: document(entry.summary) })));
+  const status = await getEvolverStatus(opts);
+  assert.deepEqual(status.recentRetros, [...entries].reverse());
 });

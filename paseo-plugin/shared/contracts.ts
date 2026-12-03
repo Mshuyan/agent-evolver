@@ -1,31 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
-/** One remote Paseo host entry in a sync push report. */
-export const evolverHostEntrySchema = z.object({
-  label: z.string(),
-  serverId: z.string().nullable(),
-  /** Raw host status from the Paseo host directory (online/offline/error/connecting/disabled). */
-  status: z.string(),
-  online: z.boolean(),
-  /** Whether a sync dispatch was actually attempted on this host. */
-  dispatched: z.boolean(),
-  /** Dispatch outcome; null when nothing was dispatched. */
-  ok: z.boolean().nullable(),
-  detail: z.string().nullable(),
-});
-
-/** Aggregate report of the optional online-host push step. */
-export const evolverHostReportSchema = z.object({
-  /** False when the Paseo SDK exposes no host directory API. */
-  supported: z.boolean(),
-  enabled: z.boolean(),
-  onlineCount: z.number(),
-  offlineCount: z.number(),
-  hosts: z.array(evolverHostEntrySchema),
-  note: z.string().nullable(),
-});
-
 /** Compact overview of the latest daily version scorecard. */
 export const evolverScorecardOverviewSchema = z.object({
   date: z.string(),
@@ -105,7 +80,7 @@ export const projectEntrySchema = z.looseObject({
 });
 
 export const evolverConfigSchema = z.looseObject({
-  pack: z.looseObject({ remoteUrl: z.string().nullable().default(null) }).prefault({}),
+  pack: z.looseObject({ remoteUrl: z.string().nullable().default(null), syncTtlHours: z.number().positive().default(4) }).prefault({}),
   runner: z.looseObject({
     primary: runnerSchema.default(primaryDefault),
     fallback: runnerSchema.nullable().default(null),
@@ -225,6 +200,7 @@ const pendingGlobalReviewSchema = z.object({
   summary: z.string().default(""), repoDir: z.string(), reviewBranch: z.string().nullable().default(null), reviewArtifactPath: text,
   proposal: z.looseObject({
     principleChanges: readableEntries(principleChangeSchema).default([]), changelogBullets: z.array(z.string()).default([]),
+    reportHighlights: z.array(z.string()).max(5).optional(),
   }),
   scorecard: record.nullable().default(null),
   ...reviewBinding, ...reviewEvidence, baseFingerprint: z.string().optional(), reviewCommit: z.string().optional(),
@@ -243,7 +219,7 @@ export const inspectCliResultSchema = z.object({
   changelogMarkdown: z.string().nullable(), pendingReviews: readableEntries(pendingGlobalReviewSchema),
   hardenSuggestions: z.array(hardenMechanismSchema.extend({ id: z.string(), createdAt: z.string().optional() })),
   candidates: z.array(candidateSchema),
-  recentRetros: z.array(z.object({ date: z.string(), summary: z.string() })),
+  recentRetros: z.array(z.object({ date: z.string(), mode: z.enum(["daily", "weekly"]).optional(), summary: z.string() })),
   rollbackTags: z.array(z.string()),
 });
 export const evolverInspectRpc = defineRpc({
@@ -332,6 +308,7 @@ export const evolverSchedulerRpc = defineRpc({
 export const evolverLogsRpc = defineRpc({
   name: "evolver.logs", input: z.object({
     limit: z.number().int().optional(), command: z.enum(runCommands).optional(),
+    commands: z.array(z.enum(runCommands)).optional(),
     status: z.enum(runStatuses).optional(), trigger: z.enum(runTriggers).optional(),
   }).default({}),
   output: z.object({ ok: z.boolean(), logFile: z.string().nullable(), total: z.number().int(), entries: z.array(runLogEntrySchema), skippedMalformed: z.number().int().nonnegative().optional(), error }),
@@ -370,7 +347,7 @@ export const evolverStatusRpc = defineRpc({
     principleCount: z.number(),
     skillCount: z.number(),
     latestScorecard: evolverScorecardOverviewSchema.nullable(),
-    recentRetros: z.array(z.object({ date: z.string(), summary: z.string() })),
+    recentRetros: z.array(inspectCliResultSchema.shape.recentRetros.element),
     hardenSuggestionsCount: z.number(),
     defaultScope: z.string(),
     projectsCount: z.number(),
@@ -389,7 +366,6 @@ export const evolverSyncRpc = defineRpc({
   input: z
     .object({
       force: z.boolean().optional(),
-      pushHosts: z.boolean().optional(),
     })
     .default({}),
   output: z.object({
@@ -399,7 +375,6 @@ export const evolverSyncRpc = defineRpc({
     version: z.string().nullable(),
     syncedTargets: z.array(z.string()),
     warnings: z.array(z.string()),
-    hostReport: evolverHostReportSchema.nullable(),
     error: z.string().nullable(),
   }),
 });
@@ -460,8 +435,6 @@ export const evolverLookupResultSchema = z.object({
   error: z.string().nullable(),
 });
 
-export type EvolverHostEntry = z.infer<typeof evolverHostEntrySchema>;
-export type EvolverHostReport = z.infer<typeof evolverHostReportSchema>;
 export type EvolverProjectOverview = z.infer<typeof evolverProjectOverviewSchema>;
 export type EvolverStatusResult = z.infer<typeof evolverStatusRpc.output>;
 export type EvolverSyncResult = z.infer<typeof evolverSyncRpc.output>;

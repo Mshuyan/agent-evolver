@@ -7,8 +7,8 @@ import { bumpSemver, readManifest } from "../../pack/manifest.js";
 import { assertPublishBranch, fingerprintPackTree, listGlobalReviews, publishPackChanges, publishStagedPack } from "../../pack/publish.js";
 import { verifyReviewContent } from "../../pack/review-content.js";
 import { expandTilde, type EvolverPaths } from "../../paths.js";
-import { withPackWriteLock } from "../../sync/syncer.js";
-import type { EvolverConfig, HardenSuggestion, RunTrigger } from "../../types.js";
+import { reconcilePublishedPack, withPackWriteLock } from "../../sync/syncer.js";
+import type { EvolvePushResult, EvolverConfig, HardenSuggestion, RunTrigger } from "../../types.js";
 import { readJson, writeJsonAtomic } from "../../utils/fs.js";
 import { gitIndexTreeOid, gitListSemverTags, gitOwnedPackPaths, gitTagExists, gitTreeOid, isGitRepo, runGit } from "../../utils/git.js";
 import { appendRunLog, resolveRunTrigger } from "../../utils/run-log.js";
@@ -22,8 +22,8 @@ export async function applyGlobalReview(
   config: EvolverConfig,
   paths: EvolverPaths,
   opts?: { reviewPath?: string; expectedDigest?: string; trigger?: RunTrigger },
-): Promise<{ ok: true; appliedVersion: string; reviewArtifactPath: string; reviewBranch: string | null; synced: true }> {
-  return withPackWriteLock(config, paths, (sync) => {
+): Promise<{ ok: true; appliedVersion: string; reviewArtifactPath: string; reviewBranch: string | null; synced: true; push?: EvolvePushResult }> {
+  const applied = withPackWriteLock(config, paths, (sync) => {
     const pending = listGlobalReviews(paths);
     const selected = opts?.reviewPath;
     const review = selected === undefined ? pending[0] : pending.find((item) =>
@@ -106,8 +106,8 @@ export async function applyGlobalReview(
       record.publishedFingerprint = fingerprintPackTree(packDir);
       writeJsonAtomic(reviewArtifactPath, record);
     }
-    if (config.publish.autoGitPush || (alreadyPublished && config.publish.autoGitCommitTag)) {
-      publishPackChanges(packDir, { ...policy, autoGitPush: config.publish.autoGitPush });
+    if (alreadyPublished && config.publish.autoGitCommitTag) {
+      publishPackChanges(packDir, { ...policy, autoGitPush: false });
     }
     assertCompleteSync(sync({ noPull: true }));
     markCandidatesPromoted(paths.candidatesFile, promotedMistakeClasses(record.proposal));
@@ -123,8 +123,10 @@ export async function applyGlobalReview(
     } catch (error) {
       process.stderr.write("Warning: Failed to record run: " + (error as Error).message + "\n");
     }
-    return { ok: true, appliedVersion: record.version, reviewArtifactPath, reviewBranch: record.reviewBranch ?? null, synced: true };
+    return { ok: true as const, appliedVersion: record.version, reviewArtifactPath, reviewBranch: record.reviewBranch ?? null, synced: true as const };
   });
+  if (!config.publish.autoGitPush) return applied;
+  return { ...applied, push: await reconcilePublishedPack(config, paths, { push: true, reason: "review publish" }) };
 }
 
 export function inspectGlobalPack(config: EvolverConfig, paths: EvolverPaths) {

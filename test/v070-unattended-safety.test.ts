@@ -619,7 +619,7 @@ test("verification command recognition distinguishes whitespace checks and real 
 });
 
 
-test("sync and subscribe refuse to replace non-pack directories or links", (t) => {
+test("legacy sync protects unowned paths; explicit Git subscription archives a non-pack directory", (t) => {
   const { root, paths, config } = fixture(t);
   isolateGit(t, root);
   const upstream = path.join(root, "source");
@@ -630,13 +630,17 @@ test("sync and subscribe refuse to replace non-pack directories or links", (t) =
   const personal = write(path.join(local, "local.txt"), "preserve this");
   config.pack.remoteUrl = upstream;
   assert.throws(() => syncNow(config, paths), /not owned by the methodology pack/);
-  assert.throws(() => subscribePack(upstream, config, paths), /not owned by the methodology pack/);
   assert.equal(read(personal), "preserve this");
-  fs.unlinkSync(personal);
-  fs.rmdirSync(local);
-  fs.symlinkSync(upstream, local, process.platform === "win32" ? "junction" : "dir");
+  const subscribed = subscribePack(upstream, config, paths);
+  const backup = subscribed.warnings?.find((warning) => warning.includes("原目录已备份至 "))?.split("原目录已备份至 ")[1];
+  assert.ok(backup);
+  assert.equal(read(path.join(backup, "pack", "local.txt")), "preserve this");
+  assert.equal(readManifest(local).packVersion, subscribed.version);
+  const linked = path.join(root, "linked-pack");
+  config.pack.localRepo = linked;
+  fs.symlinkSync(upstream, linked, process.platform === "win32" ? "junction" : "dir");
   assert.throws(() => syncNow(config, paths), /not owned by the methodology pack/);
-  assert.ok(fs.lstatSync(local).isSymbolicLink());
+  assert.ok(fs.lstatSync(linked).isSymbolicLink());
 });
 
 function initReleaseFixture(t: TestContext, f: ReturnType<typeof fixture>) {

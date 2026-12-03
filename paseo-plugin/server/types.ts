@@ -16,7 +16,6 @@ export interface EvolverBridgeOptions {
 
 export interface SyncMethodologyOptions extends EvolverBridgeOptions {
   force?: boolean;
-  pushHosts?: boolean;
-  /** Internal polling seam for tests; production callers omit it. */
-  pollIntervalMs?: number;
+  /** Skip when the last sync is newer than `pack.syncTtlHours` (core-side throttle). */
+  ifStale?: boolean;
 }

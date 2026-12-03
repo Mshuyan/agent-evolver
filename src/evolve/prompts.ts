@@ -455,6 +455,7 @@ ${JSON.stringify(prioritizedIncidents)}
   },
   "bumpLevel": "none | patch | minor",
   "changelogBullets": ["..."],
+  "reportHighlights": ["用一句中文说明改了什么和为什么，最多 5 条"],
   "principleChanges": [
     {
       "action": "add | update | merge | demote | deprecate | promote",
@@ -577,6 +578,7 @@ export function parseEvolutionProposal(rawOutput: string): EvolutionProposal {
         ? parsed.bumpLevel
         : "none",
     changelogBullets: Array.isArray(parsed.changelogBullets) ? parsed.changelogBullets : [],
+    ...(isStringList(obj.reportHighlights) ? { reportHighlights: (obj.reportHighlights as string[]).slice(0, 5) } : {}),
     principleChanges: Array.isArray(parsed.principleChanges) ? parsed.principleChanges : [],
     skillUpdates: Array.isArray(parsed.skillUpdates) ? parsed.skillUpdates : [],
     ...(Array.isArray(parsed.hardenSuggestions)
@@ -620,6 +622,7 @@ export function acceptLintRepair(original: EvolutionProposal, repaired: Evolutio
     ...original,
     analysisSummary: repaired.analysisSummary,
     changelogBullets: repaired.changelogBullets,
+    reportHighlights: repaired.reportHighlights ?? original.reportHighlights,
     principleChanges: repaired.principleChanges,
     skillUpdates: repaired.skillUpdates,
   };
@@ -748,7 +751,7 @@ function isStringList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-function parseRunnerObject(raw: string): Record<string, unknown> {
+export function parseRunnerObject(raw: string): Record<string, unknown> {
   const text = raw.trim();
   const fenced = /```(?:json)?\s*\n([\s\S]*?)\n```/.exec(text);
   let value: unknown;

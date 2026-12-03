@@ -9,7 +9,7 @@ export interface GitRunOptions {
   cwd?: string;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
-  input?: string;
+  input?: string | Buffer;
   maxBuffer?: number;
 }
 
@@ -50,6 +50,7 @@ export interface RemoteTagRef {
   hash: string;
   tag: string;
   ref: string;
+  peeled?: string;
 }
 
 export function parseSemverTuple(tagOrVersion: string): [number, number, number] | null {
@@ -69,17 +70,22 @@ export function compareSemverStrings(a: string, b: string): number {
   return 0;
 }
 
-export function gitLsRemoteTags(remoteUrl: string, cwd?: string): RemoteTagRef[] {
-  const out = runGit(["ls-remote", "--tags", "--refs", "--", remoteUrl], { cwd, timeoutMs: 8000 });
+export function gitLsRemoteTags(remoteUrl: string, cwd?: string, peel = false): RemoteTagRef[] {
+  const out = runGit(["ls-remote", "--tags", ...(peel ? [] : ["--refs"]), "--", remoteUrl], { cwd, timeoutMs: 8000 });
   if (!out) return [];
-  const refs: RemoteTagRef[] = [];
+  const refs = new Map<string, RemoteTagRef>();
   for (const line of out.split("\n")) {
     const [hash, ref] = line.trim().split(/\s+/);
     if (!hash || !ref) continue;
+    if (ref.endsWith("^{}")) {
+      const entry = refs.get(ref.slice(0, -3));
+      if (entry) entry.peeled = hash;
+      continue;
+    }
     const tag = ref.replace(/^refs\/tags\//, "");
-    refs.push({ hash, tag, ref });
+    refs.set(ref, { hash, tag, ref });
   }
-  return refs;
+  return [...refs.values()];
 }
 
 export function gitLatestSemverTag(tags: Array<{ tag: string; hash?: string }>): {
@@ -242,6 +248,15 @@ export function resolveGitRemote(remote: string): string {
 
 /** Push only the release branch and, when supplied, its exact tag. */
 export function gitPush(repoDir: string, branch = "main", tag?: string, remote?: string | null): boolean {
+  return pushReleaseRefs(repoDir, branch, tag, remote);
+}
+
+/** Reconciliation never allows a branch update without its selected release tag. */
+export function gitPushReconciled(repoDir: string, branch: string, head: string, tag: string | undefined, remote: string): void {
+  pushReleaseRefs(repoDir, branch, tag, remote, head);
+}
+
+function pushReleaseRefs(repoDir: string, branch: string, tag?: string, remote?: string | null, head?: string): boolean {
   const destination = resolveGitRemote(remote ?? "origin");
   // URLs, SCP-style URLs, and filesystem paths are not Git remote names.
   if (!/[/:\\]/.test(destination) && !gitHasRemote(repoDir, destination)) {
@@ -253,7 +268,9 @@ export function gitPush(repoDir: string, branch = "main", tag?: string, remote?:
   const env = { ...process.env, GIT_CONFIG_COUNT: String(index + 1),
     ["GIT_CONFIG_KEY_" + index]: "push.followTags", ["GIT_CONFIG_VALUE_" + index]: "false" };
   const branchRef = "refs/heads/" + branch;
-  runGit(["push", "--", destination, branchRef + ":" + branchRef, ...(tag ? ["refs/tags/" + tag] : [])],
+  const tagRef = tag ? "refs/tags/" + tag : undefined;
+  runGit(["push", ...(head && tag ? ["--atomic"] : []), "--", destination, (head ?? branchRef) + ":" + branchRef,
+    ...(tagRef ? [tagRef + ":" + tagRef] : [])],
     { cwd: repoDir, timeoutMs: 30000, env });
   return true;
 }
@@ -523,6 +540,25 @@ export function withGitReleaseTransaction<T>(
   const opts = { cwd: repoDir };
   const head = gitHeadHash(repoDir);
   const tagExisted = gitTagExists(repoDir, tag);
+  return withGitWorkTreeTransaction(repoDir, action, [
+    () => {
+      if (!tagExisted && gitTagExists(repoDir, tag)) runGit(["update-ref", "-d", "refs/tags/" + tag], opts);
+    },
+    () => {
+      const now = gitHeadHash(repoDir);
+      if (now === head) return;
+      if (head) runGit(["update-ref", "HEAD", head, ...(now ? [now] : [])], opts);
+      else if (now) runGit(["update-ref", "-d", "HEAD", now], opts);
+    },
+  ]);
+}
+
+/** Restore exact index bytes and mirror writes on failure. Callers using an
+ * atomic ref transaction must commit it last, so refs need no compensation. */
+export function withGitWorkTreeTransaction<T>(
+  repoDir: string, action: (mirror: (stagingDir: string) => string[]) => T, undoRefs: Array<() => void> = [],
+): T {
+  const opts = { cwd: repoDir };
   const index = runGit(["rev-parse", "--path-format=absolute", "--git-path", "index"], opts);
   const indexBytes = pathEntry(index) ? fs.readFileSync(index) : undefined;
   const backup = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-release-"));
@@ -554,15 +590,7 @@ export function withGitReleaseTransaction<T>(
   } catch (failure) {
     const errors: unknown[] = [];
     const restore = (fn: () => void) => { try { fn(); } catch (error) { errors.push(error); } };
-    restore(() => {
-      if (!tagExisted && gitTagExists(repoDir, tag)) runGit(["update-ref", "-d", "refs/tags/" + tag], opts);
-    });
-    restore(() => {
-      const now = gitHeadHash(repoDir);
-      if (now === head) return;
-      if (head) runGit(["update-ref", "HEAD", head, ...(now ? [now] : [])], opts);
-      else if (now) runGit(["update-ref", "-d", "HEAD", now], opts);
-    });
+    for (const undoRef of undoRefs) restore(undoRef);
     for (const restorePath of undo.reverse()) restore(restorePath);
     restore(() => {
       if (indexBytes === undefined) {
@@ -574,7 +602,7 @@ export function withGitReleaseTransaction<T>(
     if (errors.length) throw new AggregateError([failure, ...errors], "Local pack release failed and restoration was incomplete");
     throw failure;
   } finally {
-    fs.rmSync(backup, { recursive: true, force: true });
+    try { fs.rmSync(backup, { recursive: true, force: true }); } catch { /* Cleanup cannot undo an already committed transaction. */ }
   }
 }
 

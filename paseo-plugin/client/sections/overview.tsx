@@ -1,45 +1,52 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { Modal, SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { Modal, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
 import {
-  evolverDoctorRpc, evolverEvolveDryRunRpc, evolverEvolveRpc, evolverInspectRpc, evolverReviewApplyRpc,
-  evolverRollbackRpc, evolverSyncRpc, type EvolverStatusResult, type PendingGlobalReview,
+  evolverEvolveRpc, evolverInspectRpc, evolverReviewApplyRpc, evolverSyncRpc,
+  type EvolverStatusResult, type PendingGlobalReview,
 } from "../../shared/contracts.ts";
-import { compareSemver, isOlderSemver, pluginVersion } from "../../shared/version.ts";
-import { CoreInstallControls, useCoreLifecycleBusy } from "./core-lifecycle.tsx";
-import { choice, Confirm, formatTime, JsonText, message, queryRoot, Result, useAction, type Theme } from "./common.tsx";
+import { CoreInstallPrompt, installModeFor, useCoreLifecycleBusy } from "./core-lifecycle.tsx";
+import {
+  ActionRow, SelectRow, ActionButton, ButtonRow, Confirm, formatTime, JsonText, message, MoreOptions, queryRoot, Result, useAction,
+  type Theme, type TopTab,
+} from "./common.tsx";
+import { toolLabels } from "./core-settings.tsx";
 import { MethodologyModal } from "./methodology-modal.tsx";
+import { LatestReport } from "./reports.tsx";
 
 const scopes = [
-  { value: "global", label: "全局" }, { value: "project", label: "单个项目" }, { value: "all", label: "全局与项目" },
+  { value: "global", label: "全局规则" }, { value: "project", label: "仅项目规则" }, { value: "all", label: "全局与项目" },
 ] as const;
+type RunMode = "daily" | "weekly";
+type RunScope = typeof scopes[number]["value"];
 
 const reviewActions = {
   add: "新增", update: "更新", merge: "合并", demote: "下沉", deprecate: "弃用", promote: "转正",
 };
 
-export function Overview({ host, active, status, theme, loading, error, refresh, openPlugin }: {
+const targetName = (target: string) => toolLabels[target as keyof typeof toolLabels] ?? target;
+
+export function Overview({ host, active, status, theme, loading, error, refresh, openTab, openReport }: {
   host: string; active: boolean; status?: EvolverStatusResult; theme: Theme; loading: boolean; error?: string;
-  refresh(): void; openPlugin(): void;
+  refresh(): void; openTab(tab: TopTab): void; openReport(id: string): void;
 }) {
-  const [mode, setMode] = useState<"daily" | "weekly">("daily");
-  const [scopeOverride, setScope] = useState<"global" | "project" | "all">();
+  const [mode, setMode] = useState<RunMode>("daily");
+  const [scopeOverride, setScope] = useState<RunScope>();
   const scope = scopeOverride ?? (status?.defaultScope === "project" || status?.defaultScope === "all" ? status.defaultScope : "global");
   const [projectDir, setProject] = useState("");
-  const [dryRun, setDryRun] = useState(true);
+  const [dryRun, setDryRun] = useState(false);
   const [force, setForce] = useState(false);
-  const [tag, setTag] = useState("");
-  const [reason, setReason] = useState("");
-  const [confirm, setConfirm] = useState(false);
-  const [inspectEvolution, setInspectEvolution] = useState(false);
+  const [evolveOpen, setEvolveOpen] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
   const [showMethodology, setShowMethodology] = useState(false);
   const [selectedReview, selectReview] = useState<PendingGlobalReview | null>(null);
 
-  const sync = useAction(useRpc(evolverSyncRpc), { host });
-  const preview = useAction(useRpc(evolverEvolveDryRunRpc));
-  const doctor = useAction(useRpc(evolverDoctorRpc));
+  const sync = useAction(useRpc(evolverSyncRpc), {
+    host,
+    success: (data) => data.skipped ? "已是最新" + (data.version ? " " + data.version : "")
+      : "已更新到 " + (data.version ?? "最新版本"),
+  });
   const evolveRpc = useRpc(evolverEvolveRpc);
   const cache = useQueryClient();
   const cliReady = Boolean(status?.cliPath);
@@ -51,7 +58,8 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
     enabled: cliReady && active,
   });
   const approve = useAction(useRpc(evolverReviewApplyRpc), {
-    success: (result) => result.summary,
+    host,
+    success: (result) => result.summary || "已发布",
     after: (result) => { if (result.ok) selectReview(null); },
   });
   const evolveKey = [...queryRoot(host), "evolution"];
@@ -67,155 +75,148 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
       void evolution.refetch();
     },
   });
-  const activeRun = evolution.data;
-  const completedRunId = activeRun?.pending === false ? activeRun.runId : undefined;
+  const run = evolution.data;
+  const completedRunId = run?.pending === false ? run.runId : undefined;
   useEffect(() => {
     if (!completedRunId) return;
-    for (const section of ["status", "inspect", "projects", "logs"]) {
+    for (const section of ["status", "inspect", "projects", "logs", "reports"]) {
       void cache.invalidateQueries({ queryKey: [...queryRoot(host), section] });
     }
   }, [cache, completedRunId, host]);
-  const rollback = useAction(useRpc(evolverRollbackRpc), { host, after: (data) => { if (data.ok) setConfirm(false); } });
 
-  const evolving = evolve.isPending || activeRun?.pending === true;
-  const busy = sync.isPending || preview.isPending || doctor.isPending || evolving || rollback.isPending || approve.isPending;
-  const disabled = busy || lifecycleBusy || !cliReady;
+  const evolving = evolve.isPending || run?.pending === true;
+  const disabled = sync.isPending || evolving || approve.isPending || lifecycleBusy || !cliReady;
   const projects = (status?.projects ?? []).filter((item) => item.enabled);
   const selectedProject = projects.some((item) => item.rootPath === projectDir) ? projectDir : "";
-  const tags = status?.rollbackTags ?? [];
-  const selectedTag = tags.includes(tag) ? tag : "";
-  const manualTag = tags.length ? selectedTag : tag.trim();
   const score = status?.latestScorecard;
+  const scopeLabel = scopes.find((item) => item.value === status?.defaultScope)?.label ?? "全局规则";
   const pendingReviews = inspect.data?.ok ? inspect.data.pendingReviews : [];
-  const selectedReviewCurrent = Boolean(selectedReview?.contentSha256 && pendingReviews.some((review) =>
+  const reviewCurrent = Boolean(selectedReview?.contentSha256 && pendingReviews.some((review) =>
     review.reviewArtifactPath === selectedReview.reviewArtifactPath && review.contentSha256 === selectedReview.contentSha256));
   useEffect(() => {
-    if (selectedReview && !selectedReviewCurrent) selectReview(null);
-  }, [selectedReview, selectedReviewCurrent]);
-  const refreshInspection = () => { void inspect.refetch(); };
+    if (selectedReview && !reviewCurrent) selectReview(null);
+  }, [selectedReview, reviewCurrent]);
+  const openMethodology = () => { setShowMethodology(true); if (!inspect.isFetching) void inspect.refetch(); };
+
+  if (!cliReady) {
+    return <SettingsSection title="开始使用">
+      <SettingsCard>
+        <SettingsRow label={loading ? "正在查找核心…" : "安装核心后即可使用"}
+          hint="自带一套默认规则，装好就能用。" error={error ?? status?.error} />
+        <CoreInstallPrompt host={host} status={status} disabled={!status?.ok} theme={theme} />
+        <ActionRow label="已经装过？" hint="在「核心与维护」里指定安装路径" actionLabel="前往" onPress={() => openTab("maintenance")} theme={theme} />
+      </SettingsCard>
+    </SettingsSection>;
+  }
 
   return <>
-    <SettingsSection title="核心状态">
-      <SettingsCard>
-        <SettingsRow label={cliReady ? "已找到独立核心" : loading ? "正在查找独立核心…" : "未找到独立核心"}
-          hint={status?.cliPath ?? "可在这里安装独立核心，或在插件设置中指定已有的 CLI 路径。"}
-          error={error ?? status?.error} />
-        {cliReady && <SettingsRow label="核心版本" hint={status?.coreVersion ?? "未知"} />}
-        {status?.coreVersion && compareSemver(status.coreVersion, pluginVersion) === 1 &&
-          <SettingsRow label={"核心版本高于当前插件（" + pluginVersion + "），无需降级"} />}
-        {!cliReady && <SettingsAction label="更改查找路径" actionLabel="打开插件设置" onPress={openPlugin} />}
-        {cliReady && !status?.installed && <SettingsRow label="尚未初始化" hint="可在核心配置里订阅方法论包，保存本机核心配置。" />}
-        <SettingsAction label="重新读取本机状态" actionLabel="刷新"
-          onPress={() => { refresh(); if (cliReady) refreshInspection(); }} disabled={loading || inspect.isFetching} />
-        <SettingsRow label="方法论版本" hint={status?.packVersion ?? "尚未同步"} />
-        <SettingsRow label="订阅来源" hint={status?.remoteUrl ?? "尚未订阅"} />
-        <SettingsRow label="默认进化范围" hint={scopes.find((item) => item.value === status?.defaultScope)?.label ?? "全局"} />
-        <SettingsRow label="已注册项目" hint={String(status?.projectsCount ?? 0)} />
-        <SettingsRow label="上次同步" hint={formatTime(status?.lastSyncedAt)} />
-        <SettingsRow label="已部署目标" hint={status?.deployedTargets.join("、") || "暂无记录"} />
-        <SettingsRow label="最新评分卡" hint={score ? score.date + " · " + score.totalIncidents + " 条失误 · " + (score.rollbackDecision.shouldRollback ? "建议回滚" : "无需回滚") : "暂无评分卡"} />
-        <SettingsRow label="固化建议与运行记录" hint={(status?.hardenSuggestionsCount ?? 0) + " 条建议 · " + (status?.recentRunCount ?? 0) + " 次运行"} />
-        {status?.recentRetros.map((retro) => <SettingsRow key={retro.date} label={"复盘 · " + retro.date} hint={retro.summary} />)}
-      </SettingsCard>
-      <CoreInstallControls card host={host} evolverHome={status?.evolverHome} disabled={busy || !status?.ok}
-        mode={!status?.ok ? "none" : !cliReady ? "setup" :
-          isOlderSemver(status.coreVersion, pluginVersion) ? "upgrade" : "none"} />
-    </SettingsSection>
-
-    <SettingsSection title="快捷操作">
-      <SettingsCard>
-        <SettingsAction label="查看规则、技能手册、候选和复盘" actionLabel="查看方法论与演进内容" disabled={!cliReady}
-          onPress={() => { setShowMethodology(true); if (!inspect.isFetching) refreshInspection(); }} />
-        <SettingsAction label="同步方法论到启用的目标" actionLabel={sync.isPending ? "同步中…" : "立即同步"} disabled={disabled} onPress={() => sync.mutate({})} />
-        <SettingsAction label="绕过去重并重新部署" actionLabel="强制同步" disabled={disabled} onPress={() => sync.mutate({ force: true })} />
-        <SettingsAction label="只预览会话和失误数，不写入数据" actionLabel={preview.isPending ? "正在预览…" : "预览采集"} disabled={disabled} onPress={() => preview.mutate({})} />
-        <SettingsAction label="检查核心、订阅包、部署及定时任务" actionLabel={doctor.isPending ? "体检中…" : "运行体检 (Doctor)"} disabled={disabled} onPress={() => doctor.mutate({})} />
-        {sync.data && <View>
-          <Result label="同步结果" hint={sync.data.skipped ? "已跳过 · " + (sync.data.reason ?? "无需同步") : [sync.data.version, ...sync.data.syncedTargets].filter(Boolean).join(" · ")} error={sync.data.error} />
-          {sync.data.warnings.map((warning, i) => <SettingsRow key={i} label="同步提示" hint={warning} />)}
-          {sync.data.hostReport?.note && <SettingsRow label="在线宿主派发" hint={sync.data.hostReport.note} />}
-          {sync.data.hostReport?.hosts.map((item, i) => <SettingsRow key={item.serverId ?? i} label={item.label} hint={item.detail ?? item.status} />)}
-        </View>}
-        {preview.data && <Result label="采集预览结果" hint={preview.data.ok ? preview.data.sessionsCollected + " 个会话 · " + preview.data.arcsStitched + " 个任务链 · " + preview.data.incidentsCreated + " 条失误" : undefined} error={preview.data.error} />}
-        {doctor.data && <View>
-          <Result label={doctor.data.ok ? doctor.data.reportOk ? "体检通过" : "体检发现问题" : "体检未完成"} error={doctor.data.error} />
-          {doctor.data.checks.map((check, i) => <SettingsRow key={i} label={check.name} hint={check.detail}>
-            <Text style={{ color: check.status === "fail" || check.status === "warn" ? theme.colors.statusWarning : theme.colors.foreground }}>{check.status}</Text>
-          </SettingsRow>)}
-        </View>}
-      </SettingsCard>
-    </SettingsSection>
-
-    {(pendingReviews.length > 0 || approve.data || approve.error) && <SettingsSection title="待审批的全局版本">
+    <LatestReport title="最新进化报告" host={host} active={active} theme={theme} open={openReport} />
+    {pendingReviews.length > 0 && <SettingsSection title="待审批">
       {pendingReviews.map((review) => <SettingsCard key={review.reviewArtifactPath}>
-        <SettingsRow label={"全局版本 " + review.version} hint={review.date} />
-        <SettingsRow label="变更摘要" hint={review.summary} />
+        <SettingsRow label={"新版本 " + review.version} hint={review.date + " · " + review.summary} />
         {review.proposal.principleChanges.map((change, index) => <SettingsRow key={change.id + ":" + index}
-          label={reviewActions[change.action] + " · " + change.id + (change.title ? " · " + change.title : "")}
+          label={reviewActions[change.action] + " " + change.id + (change.title ? " · " + change.title : "")}
           hint={change.actionText || undefined} />)}
-        {!review.proposal.principleChanges.length && <SettingsRow label="此版本未直接修改原则" />}
-        {!review.contentSha256 && <SettingsRow label="缺少内容摘要" hint="请用新版核心重新生成评审。" />}
-        <SettingsAction label="确认后发布此评审并同步" actionLabel="审批发布全局版本 (Apply)"
-          disabled={disabled || inspect.isFetching || Boolean(inspect.error) || !review.contentSha256}
-          onPress={() => { approve.reset(); selectReview(review); }} />
+        {!review.contentSha256 && <SettingsRow label="缺少校验信息" hint="请用新版核心重新生成后再审批。" />}
+        <ButtonRow fill={false}>
+          <ActionButton variant="primary" label="审批并发布" theme={theme}
+            disabled={disabled || inspect.isFetching || Boolean(inspect.error) || !review.contentSha256}
+            onPress={() => { approve.reset(); selectReview(review); }} />
+        </ButtonRow>
       </SettingsCard>)}
-      {(approve.data || approve.error) && <SettingsCard>
-        <Result label="全局审批结果" hint={approve.data?.summary} error={approve.data?.error ?? (approve.error ? message(approve.error) : null)} />
-      </SettingsCard>}
     </SettingsSection>}
 
-    <SettingsSection title="手动进化">
+    {installModeFor(status) === "upgrade" && <SettingsSection title="核心有新版本">
       <SettingsCard>
-        <SettingsSelect<typeof mode> label="运行模式" value={mode} options={[{ label: "日常", value: "daily" }, { label: "每周", value: "weekly" }]} onValueChange={setMode} disabled={busy} />
-        <SettingsSelect<typeof scope> label="进化范围" value={scope} options={scopes} onValueChange={setScope} disabled={busy} />
-        {scope !== "global" && <SettingsSelect label="目标项目" value={selectedProject} options={[
-          { value: "", label: scope === "all" ? "所有已启用项目" : "选择已启用项目" },
-          ...projects.map((item) => ({ value: item.rootPath, label: item.name })),
-        ]} onValueChange={setProject} disabled={busy || !projects.length} />}
-        <SettingsSwitch label="试运行" hint="不发布进化结果。模型执行仍可能耗时并产生费用。" value={dryRun} onValueChange={setDryRun} disabled={busy} />
-        <SettingsSwitch label="强制运行" hint="绕过核心的部分跳过条件。" value={force} onValueChange={setForce} disabled={busy} />
-        <SettingsAction label="由选定核心运行进化" hint="进化可能需要数分钟。" actionLabel={evolving ? "进化中…" : "开始进化"}
-          disabled={disabled || (scope === "project" && !selectedProject)}
-          onPress={() => evolve.mutate({ mode, scope, ...(scope !== "global" && selectedProject ? { projectDir: selectedProject } : {}), dryRun, force, background: true })} />
-        {activeRun?.runId && <Result label={activeRun.pending ? "进化运行中" : "进化结果"} hint={activeRun.summary} error={activeRun.error} />}
-        {evolution.error && <Result label="暂时无法查询进化状态" error={message(evolution.error)} />}
-        {activeRun?.raw && <SettingsAction label="查看核心返回的结构化结果" actionLabel="查看结果" onPress={() => setInspectEvolution(true)} />}
+        <SettingsRow label={"当前 " + (status?.coreVersion ?? "?")} hint="升级会保留设置和数据。" />
+        <CoreInstallPrompt host={host} status={status} disabled={!status?.ok} theme={theme} />
+      </SettingsCard>
+    </SettingsSection>}
+
+    {!status?.installed && <SettingsSection title="还差一步">
+      <SettingsCard>
+        <ActionRow label="还没有获取规则" hint="选择规则来源和要部署的工具" actionLabel="去设置" onPress={() => openTab("apply")} theme={theme} />
+      </SettingsCard>
+    </SettingsSection>}
+
+    <SettingsSection title="状态"
+      trailing={<ActionButton size="sm" label={loading || inspect.isFetching ? "刷新中…" : "刷新"}
+        disabled={loading || inspect.isFetching} onPress={() => { refresh(); void inspect.refetch(); }} theme={theme} />}>
+      <SettingsCard>
+        <SettingsRow label="规则版本" error={error ?? status?.error}
+          hint={(status?.packVersion ?? "尚未获取") +
+            (status?.principleCount || status?.skillCount ? " · " + status.principleCount + " 条原则 · " + status.skillCount + " 个技能" : "")} />
+        <SettingsRow label="来源" hint={status?.remoteUrl ?? "内置默认规则"} />
+        <SettingsRow label="上次更新" hint={formatTime(status?.lastSyncedAt) +
+          (status?.deployedTargets.length ? " · " + status.deployedTargets.map(targetName).join("、") : "")} />
+        <SettingsRow label="进化范围" hint={scopeLabel + (status?.projectsCount ? " · " + projects.length + "/" + status.projectsCount + " 个项目启用" : "")} />
+        <SettingsRow label="最近评分" hint={score ? score.date + " · " + score.totalIncidents + " 个失误 · " +
+          (score.rollbackDecision.shouldRollback ? "建议回滚" : "正常") : "暂无"} />
       </SettingsCard>
     </SettingsSection>
 
-    <SettingsSection title="全局版本回滚">
+    <SettingsSection title="常用操作">
       <SettingsCard>
-        {tags.length ? <SettingsSelect label="恢复标签" value={selectedTag} options={[{ label: "由核心选择上一稳定版本", value: "" }, ...choice(tags)]} onValueChange={setTag} disabled={busy} />
-          : <SettingsInput label="恢复标签" initialValue={tag} hint="可留空，由核心选择上一稳定版本。" onChangeText={setTag} disabled={busy} />}
-        <SettingsInput label="回滚原因" initialValue={reason} onChangeText={setReason} disabled={busy} />
-        <SettingsAction label="恢复历史方法论并同步" actionLabel="回滚全局版本" disabled={disabled || !reason.trim()} onPress={() => setConfirm(true)} />
-        {rollback.data && <Result label="全局回滚结果" hint={rollback.data.summary} error={rollback.data.error} />}
+        <ButtonRow>
+          <ActionButton flex variant="primary" label={evolving ? "进化中…" : "运行进化"} disabled={disabled}
+            onPress={() => { setMode("daily"); setScope(undefined); setProject(""); setDryRun(false); setForce(false); setEvolveOpen(true); }} theme={theme} />
+          <ActionButton flex label={sync.isPending ? "检查中…" : "检查更新"} disabled={disabled}
+            onPress={() => sync.mutate({})} theme={theme} />
+          <ActionButton flex label="查看规则" onPress={openMethodology} theme={theme} />
+        </ButtonRow>
+        {run?.runId && <Result label={run.pending ? "正在进化…" : "进化完成"} hint={run.summary} error={run.error} />}
+        {run?.raw && !run.pending && <ActionRow label="进化详情" actionLabel="查看" onPress={() => setShowRaw(true)} theme={theme} />}
+        {evolution.error && <Result label="无法读取进化状态" error={message(evolution.error)} />}
+        {sync.data?.error && <Result label="更新失败" error={sync.data.error} />}
+        {sync.data?.warnings.map((warning, i) => <SettingsRow key={i} label="提示" hint={warning} />)}
       </SettingsCard>
     </SettingsSection>
-    {confirm && <Confirm title="确认回滚全局版本" note={"将恢复 " + (manualTag || "上一稳定版本") + " 的内容，并同步到启用目标。原因：" + reason.trim()}
-      busy={rollback.isPending} onClose={() => setConfirm(false)} onConfirm={() => rollback.mutate({ toTag: manualTag || undefined, reason: reason.trim() })} />}
-    {inspectEvolution && <Modal title="进化结果详情" open onOpenChange={setInspectEvolution}>
-      <Modal.Content><JsonText value={activeRun?.raw} theme={theme} /></Modal.Content>
+
+
+    {evolveOpen && <Confirm
+      title="运行进化"
+      note="分析近期会话并提炼规则，通常需要几分钟，可以关闭此页。"
+      confirmLabel="开始"
+      theme={theme}
+      busy={evolve.isPending}
+      disabled={disabled || (scope === "project" && !selectedProject)}
+      onClose={() => setEvolveOpen(false)}
+      onConfirm={() => {
+        evolve.mutate({ mode, scope, ...(scope !== "global" && selectedProject ? { projectDir: selectedProject } : {}), dryRun, force, background: true });
+        setEvolveOpen(false);
+      }}>
+      <SelectRow<RunMode> label="类型" value={mode} options={[{ label: "日常（近一天）", value: "daily" }, { label: "每周（近一周）", value: "weekly" }]}
+        onValueChange={setMode} theme={theme} />
+      <SelectRow<RunScope> label="范围" value={scope} options={scopes} onValueChange={setScope} theme={theme} />
+      {scope !== "global" && <SelectRow label="项目" value={selectedProject} options={[
+        { value: "", label: scope === "all" ? "全部启用的项目" : "请选择" },
+        ...projects.map((item) => ({ value: item.rootPath, label: item.name })),
+      ]} onValueChange={setProject} disabled={!projects.length} theme={theme} />}
+      <SettingsSwitch label="只试运行" hint="只分析，不发布" value={dryRun} onValueChange={setDryRun} />
+      <MoreOptions summary={force ? "跳过前置检查：开" : "跳过前置检查：关"} theme={theme}>
+        <SettingsSwitch label="跳过前置检查" hint="证据不足时也强制运行" value={force} onValueChange={setForce} />
+      </MoreOptions>
+    </Confirm>}
+
+    {selectedReview && <Confirm title="审批并发布"
+      note={"发布 " + selectedReview.version + " 并部署到本机" + "。"}
+      confirmLabel="发布"
+      theme={theme}
+      busy={approve.isPending}
+      onClose={() => selectReview(null)}
+      disabled={disabled || inspect.isFetching || Boolean(inspect.error) || !reviewCurrent}
+      onConfirm={() => {
+        if (!reviewCurrent || !selectedReview.contentSha256) return;
+        approve.mutate({ reviewPath: selectedReview.reviewArtifactPath, expectedDigest: selectedReview.contentSha256 });
+      }}>
+      {(approve.data?.error || approve.error) && <Result label="发布失败" error={approve.data?.error ?? message(approve.error)} />}
+    </Confirm>}
+
+    {showRaw && <Modal title="进化详情" open onOpenChange={setShowRaw}>
+      <Modal.Content><SettingsCard><JsonText value={run?.raw} theme={theme} /></SettingsCard></Modal.Content>
     </Modal>}
     {showMethodology && <MethodologyModal data={inspect.data} loading={inspect.isFetching}
       error={inspect.error ? message(inspect.error) : undefined} theme={theme}
-      onClose={() => setShowMethodology(false)} refresh={refreshInspection} />}
-    {selectedReview && <Confirm title="确认审批发布全局版本"
-      note={"将发布 " + selectedReview.version + "（" + selectedReview.date + "）并同步到已启用目标。是否提交、打标签或推送，取决于核心发布配置。"}
-      busy={approve.isPending} onClose={() => selectReview(null)}
-      disabled={disabled || inspect.isFetching || Boolean(inspect.error) || !selectedReviewCurrent}
-      onConfirm={() => {
-        if (!selectedReviewCurrent || !selectedReview.contentSha256) return;
-        approve.mutate({ reviewPath: selectedReview.reviewArtifactPath, expectedDigest: selectedReview.contentSha256 }, {
-        onSettled: () => {
-          for (const section of ["status", "inspect", "logs"]) {
-            void cache.invalidateQueries({ queryKey: [...queryRoot(host), section] });
-          }
-        },
-        });
-      }}>
-      {(approve.data?.error || approve.error) && <Result label="审批未确认完成"
-        error={approve.data?.error ?? message(approve.error)} />}
-    </Confirm>}
+      onClose={() => setShowMethodology(false)} refresh={() => { void inspect.refetch(); }} />}
   </>;
 }

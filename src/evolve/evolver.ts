@@ -8,7 +8,7 @@ import { countChineseChars, lintPack } from "../pack/lint.js";
 import { readManifest } from "../pack/manifest.js";
 import { assertPublishBranch, fingerprintPackTree, publishReviewArtifact, publishStagedPack, rollbackPack } from "../pack/publish.js";
 import { expandTilde, type EvolverPaths } from "../paths.js";
-import { withPackWriteLock } from "../sync/syncer.js";
+import { reconcilePublishedPack, syncWithReconciliation, withPackWriteLock } from "../sync/syncer.js";
 import type {
   EvolveResult as CanonicalEvolveResult, CrossProjectSignal, EvolverConfig, EvolutionProposal,
   EvolutionScope, LintResult, ReviewerFeedback,
@@ -75,7 +75,11 @@ export interface EvolveResult extends Omit<CanonicalEvolveResult, "action"> {
   status: EvolveAction;
 }
 
-export type ScopedEvolveOptions = EvolveOptions & { scope?: EvolutionScope; projectDir?: string };
+export type ScopedEvolveOptions = EvolveOptions & {
+  scope?: EvolutionScope;
+  projectDir?: string;
+  onProjectResult?: (project: ScopedEvolveResult["projects"][number]) => void;
+};
 
 export interface ScopedEvolveResult {
   scope: EvolutionScope;
@@ -112,7 +116,9 @@ export async function runScopedEvolve(
   const projects: ScopedEvolveResult["projects"] = [];
   for (const target of targets) {
     const result = await runProjectEvolve(config, paths, target, { ...opts, preCollectedSummary });
-    projects.push({ projectId: target.id, projectName: target.name, rootPath: target.rootPath, result });
+    const completed = { projectId: target.id, projectName: target.name, rootPath: target.rootPath, result };
+    projects.push(completed);
+    opts.onProjectResult?.(completed);
   }
   const global = scope === "all" ? await runEvolve(config, paths, { ...opts, preCollectedSummary }) : undefined;
   const rejected = (action: EvolveAction) => action === "lint_rejected" || action === "reviewer_rejected";
@@ -132,7 +138,23 @@ export async function runEvolve(
     return runEvolveInner(config, paths, opts);
   }
   // Serialize analyses and candidate updates independently of the short pack-write lock.
-  return withGlobalEvolutionLock(paths, () => runEvolveInner(config, paths, opts));
+  return withGlobalEvolutionLock(paths, async () => {
+    const warnings: string[] = [];
+    if (config.pack.remoteUrl) {
+      // Apply the same project/pack boundary check before mutating the subscribed pack.
+      resolveGlobalRunLocation(config, paths, opts);
+      try {
+        const synced = await syncWithReconciliation(config, paths, { quiet: true },
+          { push: false, reason: "pre-evolve", mockHandler: opts.mockHandler });
+        warnings.push(...(synced.warnings ?? []));
+        assertCompleteSync(synced);
+      } catch (error) {
+        warnings.push("Pre-evolution rule refresh did not complete: " + (error as Error).message);
+      }
+    }
+    const evolved = await runEvolveInner(config, paths, opts);
+    return warnings.length ? { ...evolved, warnings: [...warnings, ...(evolved.warnings ?? [])] } : evolved;
+  });
 }
 
 export function withGlobalEvolutionLock<T>(paths: EvolverPaths, action: () => T | Promise<T>): Promise<T> {
@@ -151,20 +173,21 @@ async function runEvolveInner(
   const collectSummary = opts.preCollectedSummary ?? (opts.skipCollect ? EMPTY_COLLECT_SUMMARY :
     await collectSessionsAndIncidents(config, paths, { since: opts.since, dryRun: opts.dryRun }));
   const context = evaluateGlobalRun(config, paths, opts, location, collectSummary);
+  const reportEvidence = { newIncidents: collectSummary.incidentsCreated };
 
   const rollback = tryGlobalRollback(context);
-  if (rollback) return rollback;
+  if (rollback) return { ...rollback, ...reportEvidence };
 
   const work = readGlobalWork(context, collectSummary);
-  if (!opts.force && work.noWork) return finishWithoutGlobalWork(context);
+  if (!opts.force && work.noWork) return { ...finishWithoutGlobalWork(context), ...reportEvidence };
 
   const proposed = await proposeGlobalChanges(context, work);
   const { proposal } = proposed;
   if (proposal.bumpLevel === "none" || !(proposal.principleChanges.length || proposal.skillUpdates.length)) {
-    return finishWithoutGlobalEdits(context, proposed);
+    return { ...finishWithoutGlobalEdits(context, proposed), ...reportEvidence };
   }
 
-  return stageAndFinishGlobalEvolution(context, work, proposed);
+  return { ...await stageAndFinishGlobalEvolution(context, work, proposed), ...reportEvidence };
 }
 
 function resolveGlobalRunLocation(config: EvolverConfig, paths: EvolverPaths, opts: EvolveOptions) {
@@ -206,7 +229,7 @@ function evaluateGlobalRun(
     dryRun: opts.dryRun,
   });
 
-  const retroPath = path.join(paths.retrosDir, `${dateStr}.md`);
+  const retroPath = path.join(paths.retrosDir, `${dateStr}-${opts.mode}.md`);
 
   // Persist scorecard-derived harden suggestions early so every exit path
   // (including no_incidents / rolled_back) keeps them.
@@ -274,6 +297,7 @@ function tryGlobalRollback(context: GlobalRun): EvolveResult | undefined {
       scorecard,
       newVersion: rb.newVersion,
       rolledBackFromTag: rb.restoredFromTag,
+      rollbackRedeployed: !syncNote,
       retroPath,
     };
   }
@@ -627,18 +651,18 @@ function queueGlobalReview(context: GlobalRun, verified: VerifiedGlobalProposal,
   };
 }
 
-function publishGlobalProposal(context: GlobalRun, verified: VerifiedGlobalProposal, baseVersion: string): EvolveResult {
+async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGlobalProposal, baseVersion: string): Promise<EvolveResult> {
   const { config, paths, opts, packDir, dateStr, assertCurrentBase, retroPath, scorecard } = context;
   const { proposal, runnerUsed, usedFallback, stagingPack, nextVersion, lintRepairNote, reviewerOutcome, gateDetails } = verified;
 
   // Keep publish, deployment, and compensation serialized against pulls and review applies.
-  return withPackWriteLock(config, paths, (sync) => {
+  const published = withPackWriteLock<EvolveResult>(config, paths, (sync) => {
     assertCurrentBase();
     if (config.publish.autoGitCommitTag && isGitRepo(packDir)) assertPublishBranch(packDir, config.pack.branch);
     assertCleanPackRepo(packDir);
     const pub = publishStagedPack(packDir, stagingPack, {
       autoGitCommitTag: config.publish.autoGitCommitTag,
-      autoGitPush: config.publish.autoGitPush,
+      autoGitPush: false,
       extraDenylist: getGlobalDenylistPatterns(config),
       commitMessage: `chore(pack): evolve ${pubLabel(opts.mode)} v${nextVersion}`,
       branch: config.pack.branch,
@@ -702,6 +726,7 @@ function publishGlobalProposal(context: GlobalRun, verified: VerifiedGlobalPropo
         scorecard,
         newVersion: rb.newVersion,
         rolledBackFromTag: rb.restoredFromTag,
+        rollbackRedeployed: !compensationNote,
         lint: pub.lint,
         retroPath,
         proposal,
@@ -745,4 +770,7 @@ function publishGlobalProposal(context: GlobalRun, verified: VerifiedGlobalPropo
       reviewerOutcome,
     };
   });
+  if (published.action !== "published" || !config.publish.autoGitPush) return published;
+  const push = await reconcilePublishedPack(config, paths, { push: true, reason: "publish", mockHandler: opts.mockHandler });
+  return { ...published, newVersion: push.version ?? published.newVersion, push };
 }

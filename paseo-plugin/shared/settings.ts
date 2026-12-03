@@ -12,8 +12,7 @@ export const evolverSettingsSchema = z.object({
   evolverHome: z.string().default(""),
   /** Inject the evolver_* agent tools into top-level interactive sessions. */
   injectTools: z.boolean().default(true),
-  /** After a sync, detect online remote Paseo hosts and push sync to them. */
-  pushOnlineHosts: z.boolean().default(false),
+  reportNotify: z.enum(["important", "all", "off"]).default("important"),
 });
 
 export type EvolverSettingsValues = z.infer<typeof evolverSettingsSchema>;

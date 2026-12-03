@@ -19,6 +19,10 @@ export function readManifest(packDir: string): PackManifest {
   } catch (err) {
     throw new Error(`Cannot read pack manifest at ${manifestPath}: ${(err as Error).message}`);
   }
+  return parseManifest(raw, manifestPath);
+}
+
+export function parseManifest(raw: string, manifestPath: string): PackManifest {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);

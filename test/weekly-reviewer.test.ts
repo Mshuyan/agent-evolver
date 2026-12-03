@@ -468,7 +468,7 @@ test("weekly evolve aggregates 7-day scorecards, retros, candidates and budget i
     assert.match(captured, /字节数：\d+ \/ 12000（\d+%）/);
 
     // Today's retro file is written.
-    const retroFile = path.join(paths.retrosDir, `${today}.md`);
+    const retroFile = path.join(paths.retrosDir, `${today}-weekly.md`);
     assert.ok(fs.existsSync(retroFile));
     assert.ok(fs.readFileSync(retroFile, "utf8").includes("`no_change`"));
   } finally {
@@ -969,6 +969,8 @@ test("dry-run performs zero writes across private dir, pack repo and git state",
     assert.ok(!fs.existsSync(path.join(paths.privateDir, "evolve.lock")));
     assert.ok(!fs.existsSync(path.join(paths.evalsDir, `${today}.json`)));
     assert.ok(!fs.existsSync(path.join(paths.retrosDir, `${today}.md`)));
+    assert.ok(!fs.existsSync(path.join(paths.retrosDir, `${today}-daily.md`)));
+    assert.ok(!fs.existsSync(path.join(paths.retrosDir, `${today}-weekly.md`)));
   } finally {
     fs.rmSync(sb.tmp, { recursive: true, force: true });
   }

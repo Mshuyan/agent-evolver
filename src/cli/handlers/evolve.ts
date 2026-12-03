@@ -4,12 +4,16 @@ import { findRegisteredProject } from "../../commands/project.js";
 import { getGlobalDenylistPatterns, parseRunnerSpec } from "../../config.js";
 import { evaluateVersionEfficacy } from "../../evolve/eval.js";
 import { applyGlobalReview, inspectGlobalPack, listGlobalReviews, runEvolve, runScopedEvolve } from "../../evolve/evolver.js";
+import { describeEvolutionFailure, renderEvolutionReport, type ReportRun } from "../../evolve/report-content.js";
+import { writeReport } from "../../evolve/reports.js";
+import { pruneRetros } from "../../evolve/retros.js";
 import { lintPack } from "../../pack/lint.js";
 import { rollbackPack } from "../../pack/publish.js";
-import { expandTilde, resolveProjectRepoPaths } from "../../paths.js";
+import { expandTilde, resolveProjectPrivatePaths, resolveProjectRepoPaths } from "../../paths.js";
 import { withPackWriteLock } from "../../sync/syncer.js";
 import type { EvolutionScope } from "../../types.js";
 import { readRunLogs } from "../../utils/run-log.js";
+import { formatDateInTimezone } from "../../utils/time.js";
 import { asString, oneOfFlag, rejectUnsupportedDryRun, textFlag, validateDateFlag, versionAt } from "../args.js";
 import type { CliContext } from "../context.js";
 
@@ -59,7 +63,38 @@ export async function evaluate({ flags, logRun, config, paths }: CliContext): Pr
   process.stdout.write(`${JSON.stringify(scorecard, null, 2)}\n`);
 }
 
-export async function evolve({ flags, config, globalVersion, logRun, paths }: CliContext): Promise<void> {
+export async function evolve(context: CliContext): Promise<void> {
+  const { flags, config, paths, trigger, warn } = context;
+  const run: ReportRun = {
+    mode: flags.mode === "weekly" ? "weekly" : "daily",
+    scope: flags.scope === "all" || flags.scope === "project" || flags.scope === "global"
+      ? flags.scope : config.projects?.defaultScope ?? "global",
+    trigger, timezone: config.schedule.timezone, createdAt: new Date(), version: null, projects: [],
+  };
+  try {
+    await executeEvolve(context, run);
+  } catch (error) {
+    run.failure = describeEvolutionFailure(error);
+    throw error;
+  } finally {
+    if (!flags["dry-run"]) {
+      run.createdAt = new Date();
+      try {
+        writeReport(path.join(paths.privateDir, "reports"), renderEvolutionReport(run));
+        const today = formatDateInTimezone(run.createdAt, run.timezone);
+        pruneRetros(paths.retrosDir, today, paths.evolverHome);
+        for (const project of config.projects?.registered ?? []) {
+          pruneRetros(resolveProjectPrivatePaths(paths, project.id).retrosDir, today, paths.evolverHome);
+        }
+      } catch {
+        // Do not replace a failed run's exception or make a completed publish appear to have failed.
+        warn(["进化报告保存或清理未完成，不影响本次进化结果；下次正式进化会再次尝试保存报告。"]);
+      }
+    }
+  }
+}
+
+async function executeEvolve({ flags, config, globalVersion, logRun, paths }: CliContext, report: ReportRun): Promise<void> {
   const modeRaw = asString(flags.mode) ?? "daily";
   if (modeRaw !== "daily" && modeRaw !== "weekly") {
     throw new Error(`Invalid --mode "${modeRaw}", expected daily or weekly`);
@@ -90,26 +125,35 @@ export async function evolve({ flags, config, globalVersion, logRun, paths }: Cl
   }, async (log) => {
     if (effectiveScope === "global" && !projectDir) {
       const res = await runEvolve(config, paths, options);
+      report.global = res;
       log.summary = "Evolution: " + res.action;
       if (res.action === "lint_rejected") {
         log.status = "error";
         process.exitCode = 1;
       } else if (res.action === "reviewer_rejected") {
         log.status = "warn";
+      } else if (res.warnings?.length || res.push?.warnings.length) {
+        log.status = "warn";
       } else if (res.action === "no_incidents") {
         log.status = "skipped";
       }
       return res;
     }
-    const res = await runScopedEvolve(config, paths, { ...options, scope: effectiveScope, projectDir });
+    const res = await runScopedEvolve(config, paths, { ...options, scope: effectiveScope, projectDir,
+      onProjectResult: (project) => report.projects.push(project),
+    });
+    report.global = res.global;
     log.summary = "Evolution processed " + res.projects.length + " project(s)" +
       (res.global ? " and the global pack (" + res.global.action + ")" : "");
     if (!res.ok) {
       log.status = "error";
       process.exitCode = 1;
+    } else if (res.global?.warnings?.length || res.global?.push?.warnings.length) {
+      log.status = "warn";
     }
     return res;
   });
+  report.version = version();
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }
 

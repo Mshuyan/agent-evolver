@@ -18,7 +18,7 @@ import {
 export const EVOLVER_TOOLS_HINT = [
   "发现自身失误、返工或用户纠偏时，调用 evolver_record_mistake（summary 必填，严重失误传 severity: \"high\"，项目失误可传 scope: \"project\"）。",
   "需要核对方法论时，调用 evolver_methodology_lookup 按 ID、技能名或关键词检索全局 P-*/methodology-* 与项目 PP-*/project-*。",
-  "用户明确要求同步方法论时，调用 evolver_sync_methodology 触发确定性同步（force: true 强制；pushHosts: true 广播在线主机）。",
+  "用户明确要求同步方法论时，调用 evolver_sync_methodology 从规则仓库检查更新并部署到本机（force: true 强制重新部署）。",
 ].join("\n");
 
 export interface EvolverToolInjectionRequest {
@@ -35,11 +35,7 @@ export function shouldInjectEvolverTools(request: EvolverToolInjectionRequest): 
 }
 
 export interface EvolverToolsOptions extends EvolverBridgeOptions {
-  readSettings?: () => Promise<Pick<EvolverToolsOptions, "cliPath" | "evolverHome" | "pushOnlineHosts"> & { injectTools: boolean }>;
-  /** Settings default for the sync tool's pushHosts argument. */
-  pushOnlineHosts?: boolean;
-  /** Internal polling seam for tests; production callers omit it. */
-  pollIntervalMs?: number;
+  readSettings?: () => Promise<Pick<EvolverToolsOptions, "cliPath" | "evolverHome"> & { injectTools: boolean }>;
 }
 
 function toResult(payload: { ok: boolean }): AgentToolResult {
@@ -138,23 +134,14 @@ export function createEvolverTools(opts: EvolverToolsOptions = {}): AgentToolDef
     name: "evolver_sync_methodology",
     title: "同步方法论包",
     description:
-      "手动触发 agent-evolver sync，把最新 CORE.md 与技能部署到各启用目标；可选向在线远端 Paseo 主机广播同步。仅在用户明确要求同步时调用。",
+      "手动触发 agent-evolver sync：从规则仓库检查更新，并把最新 CORE.md 与技能部署到本机各启用目标。仅在用户明确要求同步时调用。",
     input: z.object({
-      force: z.boolean().optional().describe("true 时绕过幂等跳过强制同步"),
-      pushHosts: z.boolean().optional().describe("true 时检测并向在线远端主机推送同步，缺省跟随插件设置"),
+      force: z.boolean().optional().describe("true 时即使没有变化也重新部署"),
     }),
     async execute(input, context) {
       try {
         const bridgeOpts = await invocation(context.signal);
-        const result = await syncMethodology(
-          {
-            ...bridgeOpts,
-            force: input.force,
-            pushHosts: input.pushHosts ?? bridgeOpts.pushOnlineHosts ?? false,
-            pollIntervalMs: opts.pollIntervalMs,
-          },
-          context.paseo,
-        );
+        const result = await syncMethodology({ ...bridgeOpts, force: input.force });
         return toResult(result);
       } catch (error) {
         return errorResult(error);

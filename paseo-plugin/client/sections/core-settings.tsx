@@ -1,35 +1,69 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { SettingsAction, SettingsCard, SettingsInput, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState } from "react";
+import { SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { useState } from "react";
 import {
-  evolverConfigSaveRpc, evolverSubscribeRpc, runnerAdapterSchema, sourceNames, targetNames,
-  type EvolverConfig, type ProviderCatalog,
+  evolverConfigSaveRpc, evolverEvolveDryRunRpc, evolverRollbackRpc, evolverSubscribeRpc, evolverSyncRpc,
+  runnerAdapterSchema, sourceNames, targetNames,
+  type EvolverConfig, type EvolverStatusResult, type ProviderCatalog,
 } from "../../shared/contracts.ts";
-import { choice, Result, useAction } from "./common.tsx";
+import {
+  ActionButton, ActionRow, ButtonRow, choice, Confirm, Divided, formatTime, InputRow, MoreOptions, Result, SaveButton, SelectRow, useAction, type Theme,
+} from "./common.tsx";
 
 type Runner = EvolverConfig["runner"]["primary"];
 type Adapter = Runner["adapter"];
 type RunnerDraft = { adapter: Adapter; model: string; timeoutSeconds: string; effort: string };
+type EvolutionScope = EvolverConfig["projects"]["defaultScope"];
+type ClaudeMode = EvolverConfig["targets"]["claudeMode"];
 
-const adapters = choice(runnerAdapterSchema.options);
+const adapterLabels: Record<Adapter, string> = {
+  "claude-cli": "Claude Code",
+  "antigravity-cli": "Antigravity",
+  "opencode-cli": "OpenCode",
+  "dsh-cli": "DSH",
+  "codex-cli": "Codex",
+  "openai-compatible": "OpenAI 兼容接口",
+  mock: "模拟（测试用）",
+};
+const adapters = runnerAdapterSchema.options.map((value) => ({ value, label: adapterLabels[value] }));
 const manualModel = (adapter: Adapter) => adapter === "openai-compatible" || adapter === "mock";
 const runnerDraft = (runner: Runner): RunnerDraft => ({
   adapter: runner.adapter, model: runner.model, timeoutSeconds: String(runner.timeoutSeconds), effort: runner.effort ?? "",
 });
+const normalizeRunner = (runner: Runner | null) => runner ? {
+  adapter: runner.adapter, model: runner.model.trim(), timeoutSeconds: runner.timeoutSeconds, effort: runner.effort?.trim() || null,
+} : null;
 const runnerPatch = (draft: RunnerDraft | null) => draft ? {
-  adapter: draft.adapter, model: draft.model.trim(), timeoutSeconds: Number(draft.timeoutSeconds),
+  adapter: draft.adapter, model: draft.model.trim(), timeoutSeconds: Number(draft.timeoutSeconds.trim()),
   effort: draft.effort.trim() || null,
 } : null;
 
-const customModelOption = "__custom__";
-const automaticEffort = { value: "", label: "自动 / 不指定" };
-const standardEfforts = choice(["low", "medium", "high", "xhigh", "max"]);
-type RunnerFieldsProps = {
-  label: string; value: RunnerDraft; optional?: boolean; disabled?: boolean;
-  providerCatalog: ProviderCatalog; onChange(value: RunnerDraft): void;
+export const toolLabels: Record<(typeof targetNames)[number], string> = {
+  claude: "Claude Code",
+  antigravity: "Antigravity",
+  dsh: "DSH",
+  opencode: "OpenCode",
+  codex: "Codex",
+  "shared-agents": "共享智能体目录",
 };
 
-function RunnerFields({ label, value, optional, disabled, providerCatalog, onChange }: RunnerFieldsProps) {
+const scopeOptions = [
+  { value: "global", label: "全局规则" },
+  { value: "project", label: "仅项目规则" },
+  { value: "all", label: "全局与项目" },
+] as const;
+
+const customModelOption = "__custom__";
+const automaticEffort = { value: "", label: "自动" };
+const standardEfforts = choice(["low", "medium", "high", "xhigh", "max"]);
+const canonicalOrder = <Value extends string>(selected: readonly Value[], order: readonly Value[]) =>
+  order.filter((item) => selected.includes(item));
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+function RunnerFields({ prefix, value, showTimeout, disabled, providerCatalog, onChange, theme }: {
+  prefix: string; value: RunnerDraft; showTimeout?: boolean; disabled?: boolean; theme: Theme;
+  providerCatalog: ProviderCatalog; onChange(value: RunnerDraft): void;
+}) {
   const [editingCustom, setEditingCustom] = useState(false);
   const models = manualModel(value.adapter) ? [] : providerCatalog[value.adapter]?.models ?? [];
   const modelById = new Map(models.map((model) => [model.id, model]));
@@ -43,16 +77,14 @@ function RunnerFields({ label, value, optional, disabled, providerCatalog, onCha
     .map(({ id, label }) => ({ value: id, label })) : standardEfforts;
   const defaultEffort = efforts.find((option) => option.value === currentModel?.defaultThinkingOptionId)?.label;
   const unknownEffort = value.effort !== "" && !efforts.some((option) => option.value === value.effort);
-  const modelLabel = label + "模型";
-  const effortLabel = label + "推理强度";
 
-  return <>
-    {models.length > 0 && <SettingsSelect label={modelLabel} value={custom ? customModelOption : value.model}
+  return <Divided theme={theme}>
+    {models.length > 0 && <SelectRow label={prefix + "模型"} value={custom ? customModelOption : value.model}
       disabled={disabled} options={[
-        { value: "default", label: "默认 (default)" },
+        { value: "default", label: "默认" },
         ...[...modelById.values()].filter(({ id }) => id !== "default" && id !== customModelOption)
-          .map((model) => ({ value: model.id, label: model.label + (model.isDefault ? " (默认)" : "") })),
-        { value: customModelOption, label: "自定义模型…" },
+          .map((model) => ({ value: model.id, label: model.label + (model.isDefault ? "（默认）" : "") })),
+        { value: customModelOption, label: "自定义…" },
       ]} onValueChange={(model) => {
         if (model === customModelOption) {
           setEditingCustom(true);
@@ -61,65 +93,49 @@ function RunnerFields({ label, value, optional, disabled, providerCatalog, onCha
           setEditingCustom(false);
           if (model !== value.model) onChange({ ...value, model, effort: "" });
         }
-      }} />}
-    {(!models.length || custom) && <SettingsInput label={models.length ? label + "自定义模型名称" : modelLabel}
-      initialValue={value.model} onChangeText={(model) => {
+      }} theme={theme} />}
+    {(!models.length || custom) && <InputRow label={models.length ? prefix + "模型名称" : prefix + "模型"}
+      initialValue={value.model} error={value.model.trim() ? null : "请填写模型"} onChangeText={(model) => {
         if (models.length) setEditingCustom(true);
         onChange({ ...value, model });
-      }} disabled={disabled} />}
-    {value.adapter === "dsh-cli" ? <SettingsRow label={effortLabel}
-      hint="dsh CLI 的 headless 模式暂不透传模型或推理档位，实际使用 dsh 自身配置。" />
-      : value.adapter === "mock" ? <SettingsRow label={effortLabel} hint="模拟执行器不使用推理档位。" />
-      : <>
-        <SettingsSelect label={effortLabel} value={unknownEffort ? "" : value.effort}
-          options={[automaticEffort, ...efforts]} disabled={disabled}
-          hint={unknownEffort ? "当前已保存档位不在可选列表中，未更改时会保留。" : defaultEffort ? "目录中的默认档位为 " + defaultEffort : undefined}
-          onValueChange={(effort) => onChange({ ...value, effort })} />
-        {unknownEffort && <SettingsAction label={"已保存档位 · " + value.effort} actionLabel="清除档位"
-          disabled={disabled} onPress={() => onChange({ ...value, effort: "" })} />}
-      </>}
-    {!optional && <SettingsInput label="主执行器超时（秒）" initialValue={value.timeoutSeconds}
-      onChangeText={(timeoutSeconds) => onChange({ ...value, timeoutSeconds })} disabled={disabled} />}
-  </>;
+      }} disabled={disabled} theme={theme} stacked />}
+    {value.adapter !== "dsh-cli" && value.adapter !== "mock" && <>
+      <SelectRow label={prefix + "推理强度"} value={unknownEffort ? "" : value.effort}
+        options={[automaticEffort, ...efforts]} disabled={disabled}
+        hint={unknownEffort ? "已保存的 " + value.effort + " 不在列表中，不改动会保留" : defaultEffort ? "自动 = " + defaultEffort : undefined}
+        onValueChange={(effort) => onChange({ ...value, effort })} theme={theme} />
+    </>}
+    {showTimeout && <InputRow label={prefix + "超时（秒）"} initialValue={value.timeoutSeconds}
+      onChangeText={(timeoutSeconds) => onChange({ ...value, timeoutSeconds })} disabled={disabled} theme={theme} inputWidth={92} />}
+  </Divided>;
 }
 
-function RunnerEditor({ label, value, optional, disabled, providerCatalog, onChange }: {
-  label: string; value: RunnerDraft | null; optional?: boolean; disabled?: boolean;
+function RunnerEditor({ prefix, value, optional, showTimeout, disabled, providerCatalog, onChange, theme }: {
+  prefix: string; value: RunnerDraft | null; optional?: boolean; showTimeout?: boolean; disabled?: boolean; theme: Theme;
   providerCatalog: ProviderCatalog; onChange(value: RunnerDraft | null): void;
 }) {
-  return <>
-    <SettingsSelect label={label + "适配器"} value={value?.adapter ?? ""} disabled={disabled}
-      options={optional ? [{ value: "", label: "无" }, ...adapters] : adapters}
+  return <Divided theme={theme}>
+    <SelectRow label={prefix + "提供方"} value={value?.adapter ?? ""} disabled={disabled}
+      options={optional ? [{ value: "", label: "不使用" }, ...adapters] : adapters}
       onValueChange={(adapter) => {
         if (!adapter) onChange(null);
         else if (adapter !== value?.adapter) onChange({
           adapter, model: adapter === "openai-compatible" ? "" : "default", effort: "",
           timeoutSeconds: value?.timeoutSeconds ?? "600",
         });
-      }} />
-    {value && <RunnerFields key={value.adapter} label={label} value={value} optional={optional} disabled={disabled}
-      providerCatalog={providerCatalog} onChange={onChange} />}
-  </>;
+      }} theme={theme} />
+    {value && <RunnerFields key={value.adapter} prefix={prefix} value={value} showTimeout={showTimeout}
+      disabled={disabled} providerCatalog={providerCatalog} onChange={onChange} theme={theme} />}
+  </Divided>;
 }
 
-function Subscription({ current, host }: { current: string | null; host: string }) {
-  const [remoteUrl, setUrl] = useState(current ?? "");
-  useEffect(() => setUrl(current ?? ""), [current]);
-  const [installScheduler, setInstall] = useState(false);
-  const subscribe = useAction(useRpc(evolverSubscribeRpc), { host, success: "订阅请求已完成" });
-  const result = subscribe.data?.result;
-  return <SettingsSection title="方法论包订阅">
+export function ConfigUnavailable({ title, loading, error, refresh, theme }: {
+  title: string; loading: boolean; error: string | null; refresh(): void; theme: Theme;
+}) {
+  return <SettingsSection title={title}>
     <SettingsCard>
-      <SettingsInput key={current ?? ""} label="订阅地址或本机目录" hint="填写守护进程可以访问的仓库地址或目录。" initialValue={current ?? ""} onChangeText={setUrl} disabled={subscribe.isPending} />
-      <SettingsSwitch label="订阅后安装定时任务" value={installScheduler} onValueChange={setInstall} disabled={subscribe.isPending} />
-      <SettingsAction label="更新订阅并同步目标" actionLabel={subscribe.isPending ? "同步中…" : "重新订阅并同步"} disabled={subscribe.isPending || !remoteUrl.trim()}
-        onPress={() => subscribe.mutate({ remoteUrl: remoteUrl.trim(), installScheduler })} />
-      {subscribe.data && <Result label="订阅结果" hint={result
-        ? result.skipped ? "已跳过 · " + (result.reason ?? "无需同步") : (result.version ?? "未返回版本") + " · " + (result.syncedTargets.join("、") || "无同步目标")
-        : undefined} error={subscribe.data.error} />}
-      {result?.warnings?.map((warning, i) => <SettingsRow key={i} label="同步提示" hint={warning} />)}
-      {result && typeof result.scheduler === "object" && Array.isArray(result.scheduler.warnings) &&
-        result.scheduler.warnings.filter((item): item is string => typeof item === "string").map((item, i) => <SettingsRow key={i} label="定时任务提示" hint={item} />)}
+      <SettingsRow label={loading ? "读取设置中…" : "无法读取设置"} error={error} />
+      {!loading && <ActionRow label="重新读取" actionLabel="重试" onPress={refresh} theme={theme} />}
     </SettingsCard>
   </SettingsSection>;
 }
@@ -136,100 +152,247 @@ function parsePatterns(value: string): string[] | null {
   return raw.split(/[,\r\n]/).map((item) => item.trim()).filter(Boolean);
 }
 
-function ConfigForm({ config, host, providerCatalog }: { config: EvolverConfig; host: string; providerCatalog: ProviderCatalog }) {
+const patternText = (patterns: string[]) => patterns.length ? JSON.stringify(patterns) : "";
+
+function CollectForm({ config, host, theme }: { config: EvolverConfig; host: string; theme: Theme }) {
+  const initialSources = canonicalOrder(config.sources.enabled, sourceNames);
+  const [sources, setSources] = useState(initialSources);
+  const [scope, setScope] = useState(config.projects.defaultScope);
+  const [denylist, setDenylist] = useState(patternText(config.redaction.denylistPatterns));
+  const [globalDenylist, setGlobalDenylist] = useState(patternText(config.redaction.globalDenylistPatterns));
+  const save = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存" });
+  const preview = useAction(useRpc(evolverEvolveDryRunRpc));
+  const busy = save.isPending;
+  const denylistPatterns = parsePatterns(denylist);
+  const globalDenylistPatterns = parsePatterns(globalDenylist);
+  const valid = Boolean(denylistPatterns && globalDenylistPatterns);
+  const dirty = !same(sources, initialSources) || scope !== config.projects.defaultScope || !valid ||
+    !same(denylistPatterns, config.redaction.denylistPatterns) ||
+    !same(globalDenylistPatterns, config.redaction.globalDenylistPatterns);
+  const ruleCount = config.redaction.denylistPatterns.length + config.redaction.globalDenylistPatterns.length;
+
+  return <SettingsSection title="采集"
+    trailing={<SaveButton dirty={dirty} busy={busy} disabled={!valid} theme={theme} onSave={() => {
+      if (!denylistPatterns || !globalDenylistPatterns) return;
+      save.mutate({ patch: {
+        sources: { enabled: sources },
+        projects: { defaultScope: scope },
+        redaction: { denylistPatterns, globalDenylistPatterns },
+      } });
+    }} />}>
+    <SettingsCard>
+      {sourceNames.map((item) => <SettingsSwitch
+        key={item}
+        label={toolLabels[item]}
+        value={sources.includes(item)}
+        disabled={busy}
+        onValueChange={(enabled) => setSources((old) => sourceNames.filter((entry) => entry === item ? enabled : old.includes(entry)))} />)}
+      <SelectRow<EvolutionScope> label="进化范围" value={scope}
+        options={scopeOptions} onValueChange={setScope} disabled={busy} theme={theme} />
+      <MoreOptions title="脱敏词" summary={ruleCount ? ruleCount + " 条，仅存本机" : "未设置"} defaultOpen={!valid} theme={theme}>
+        <InputRow label="通用脱敏词" hint="全局和项目都过滤，如姓名、主机名；用逗号分隔"
+          initialValue={denylist} onChangeText={setDenylist} disabled={busy}
+          error={denylistPatterns ? null : "格式错误：需为字符串数组"} theme={theme} stacked />
+        <InputRow label="全局脱敏词" hint="只过滤全局规则，如公司业务词；用逗号分隔"
+          initialValue={globalDenylist} onChangeText={setGlobalDenylist} disabled={busy}
+          error={globalDenylistPatterns ? null : "格式错误：需为字符串数组"} theme={theme} stacked />
+      </MoreOptions>
+      <ActionRow label="预览可采集的会话" hint="只统计，不写入" actionLabel={preview.isPending ? "统计中…" : "预览"}
+        disabled={preview.isPending} onPress={() => preview.mutate({})} theme={theme} />
+      {preview.data && <Result label="可采集"
+        hint={preview.data.ok ? preview.data.sessionsCollected + " 个会话 · " + preview.data.arcsStitched + " 条任务链 · " + preview.data.incidentsCreated + " 个失误" : undefined}
+        error={preview.data.error} />}
+      {save.data?.error && <Result label="保存失败" error={save.data.error} />}
+    </SettingsCard>
+  </SettingsSection>;
+}
+
+export function CollectSection({ config, host, theme }: { config: EvolverConfig; host: string; theme: Theme }) {
+  return <CollectForm key={JSON.stringify([config.sources, config.projects.defaultScope, config.redaction])}
+    config={config} host={host} theme={theme} />;
+}
+
+function ModelForm({ config, host, providerCatalog, theme }: {
+  config: EvolverConfig; host: string; providerCatalog: ProviderCatalog; theme: Theme;
+}) {
   const [primary, setPrimary] = useState(() => runnerDraft(config.runner.primary));
   const [fallback, setFallback] = useState(() => config.runner.fallback ? runnerDraft(config.runner.fallback) : null);
   const [reviewer, setReviewer] = useState(() => config.runner.reviewer ? runnerDraft(config.runner.reviewer) : null);
-  const [sources, setSources] = useState(config.sources.enabled);
-  const [targets, setTargets] = useState(config.targets.enabled);
-  const [targetOptions, setTargetOptions] = useState({ claudeMode: config.targets.claudeMode, syncHooks: config.targets.syncHooks });
-  const [publish, setPublish] = useState({
-    mode: config.publish.mode, autoGitCommitTag: config.publish.autoGitCommitTag, autoGitPush: config.publish.autoGitPush,
-  });
-  const [defaultScope, setDefaultScope] = useState(config.projects.defaultScope);
-  const initialPatterns = config.redaction.denylistPatterns.length ? JSON.stringify(config.redaction.denylistPatterns) : "";
-  const initialGlobalPatterns = config.redaction.globalDenylistPatterns.length ? JSON.stringify(config.redaction.globalDenylistPatterns) : "";
-  const [denylist, setDenylist] = useState(initialPatterns);
-  const [globalDenylist, setGlobalDenylist] = useState(initialGlobalPatterns);
-  const save = useAction(useRpc(evolverConfigSaveRpc), { host, success: "核心配置已保存" });
+  const save = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存" });
   const busy = save.isPending;
   const timeout = Number(primary.timeoutSeconds.trim());
-  const denylistPatterns = parsePatterns(denylist);
-  const globalDenylistPatterns = parsePatterns(globalDenylist);
-  const validRunners = [primary, fallback, reviewer].every((value) => !value || value.model.trim());
-  const validTimeout = Number.isFinite(timeout) && timeout > 0;
-  return <>
-    <SettingsSection title="进化执行器">
-      <SettingsCard>
-        <RunnerEditor label="主执行器" value={primary} onChange={(value) => { if (value) setPrimary(value); }} disabled={busy} providerCatalog={providerCatalog} />
-        {!validTimeout && <SettingsRow label="执行器超时" error="请输入大于零的秒数。" />}
-        <RunnerEditor label="备用执行器" value={fallback} onChange={setFallback} optional disabled={busy} providerCatalog={providerCatalog} />
-        <RunnerEditor label="审校执行器" value={reviewer} onChange={setReviewer} optional disabled={busy} providerCatalog={providerCatalog} />
-        {!validRunners && <SettingsRow label="模型名称" error="已启用的执行器必须指定模型。" />}
-      </SettingsCard>
-    </SettingsSection>
-    <SettingsSection title="采集来源和部署目标">
-      <SettingsCard>
-        <SettingsRow label="采集来源" />
-        {sourceNames.map((item) => <SettingsSwitch key={item} label={"采集 " + item} value={sources.includes(item)} disabled={busy}
-          onValueChange={(enabled) => setSources((old) => enabled ? [...old, item] : old.filter((entry) => entry !== item))} />)}
-        <SettingsRow label="部署目标" hint="共享智能体目录只用于部署，不是会话采集来源。" />
-        {targetNames.map((item) => <SettingsSwitch key={item} label={"部署到 " + item} value={targets.includes(item)} disabled={busy}
-          onValueChange={(enabled) => setTargets((old) => enabled ? [...old, item] : old.filter((entry) => entry !== item))} />)}
-        <SettingsSelect label="Claude 部署模式" value={targetOptions.claudeMode} options={choice(["rules", "claude-md"] as const)} disabled={busy}
-          onValueChange={(claudeMode) => setTargetOptions((old) => ({ ...old, claudeMode }))} />
-        <SettingsSwitch label="同步会话钩子" value={targetOptions.syncHooks} disabled={busy}
-          onValueChange={(syncHooks) => setTargetOptions((old) => ({ ...old, syncHooks }))} />
-      </SettingsCard>
-    </SettingsSection>
-    <SettingsSection title="发布和进化范围">
-      <SettingsCard>
-        <SettingsSelect label="全局发布模式" value={publish.mode} options={[{ value: "auto", label: "自动发布" }, { value: "review", label: "先生成审校" }]} disabled={busy}
-          onValueChange={(mode) => setPublish((old) => ({ ...old, mode }))} />
-        <SettingsSwitch label="自动 Git 提交与打标签" value={publish.autoGitCommitTag} disabled={busy}
-          onValueChange={(autoGitCommitTag) => setPublish((old) => ({ ...old, autoGitCommitTag }))} />
-        <SettingsSwitch label="自动推送方法论包" hint="开启后，后续发布可将通过核心检查的内容推送到订阅仓库。" value={publish.autoGitPush} disabled={busy}
-          onValueChange={(autoGitPush) => setPublish((old) => ({ ...old, autoGitPush }))} />
-        <SettingsSelect<EvolverConfig["projects"]["defaultScope"]> label="默认进化范围" value={defaultScope} options={[{ value: "global", label: "全局" }, { value: "project", label: "仅项目（全部已启用）" }, { value: "all", label: "全局与项目" }]}
-          onValueChange={setDefaultScope} disabled={busy} />
-        <SettingsRow label="跨项目全局升格" hint="周度整合按通用性与工程思维质量判断，单项目深度总结中的通用原则也可升格。" />
-      </SettingsCard>
-    </SettingsSection>
-    <SettingsSection title="本机私有脱敏规则">
-      <SettingsCard>
-        <SettingsInput label="通用私有脱敏规则（全局 + 项目）"
-          hint="保护全局和项目方法论包中的姓名、主机名和凭据。规则仅保存在所选守护进程的本机配置，不会同步。用逗号分隔，正则含逗号时请使用 JSON 字符串数组。"
-          initialValue={initialPatterns} onChangeText={setDenylist} disabled={busy}
-          error={denylistPatterns ? null : "请输入有效的 JSON 字符串数组。"} />
-        <SettingsInput label="仅全局业务脱敏规则（不拦截项目专属词）"
-          hint="阻止业务或仓库词汇进入全局 CORE.md 和全局事件记录，这组规则不会拦截项目方法论包或项目事件记录中的专属词。规则仅保存在本机。用逗号分隔，正则含逗号时请使用 JSON 字符串数组。"
-          initialValue={initialGlobalPatterns} onChangeText={setGlobalDenylist} disabled={busy}
-          error={globalDenylistPatterns ? null : "请输入有效的 JSON 字符串数组。"} />
-        <SettingsAction label="将更改写入本机核心配置" actionLabel={busy ? "保存中…" : "保存核心配置"}
-          disabled={busy || !validRunners || !validTimeout || !denylistPatterns || !globalDenylistPatterns}
-          onPress={() => { if (denylistPatterns && globalDenylistPatterns) save.mutate({ patch: {
-            runner: { primary: runnerPatch(primary), fallback: runnerPatch(fallback), reviewer: runnerPatch(reviewer) },
-            sources: { enabled: sources }, targets: { enabled: targets, ...targetOptions }, publish,
-            projects: { defaultScope }, redaction: { denylistPatterns, globalDenylistPatterns },
-          } }); }} />
-        {save.data?.error && <Result label="保存未完成" error={save.data.error} />}
-      </SettingsCard>
-    </SettingsSection>
-  </>;
-}
+  const valid = [primary, fallback, reviewer].every((value) => !value || value.model.trim()) && Number.isFinite(timeout) && timeout > 0;
+  const runner = { primary: runnerPatch(primary), fallback: runnerPatch(fallback), reviewer: runnerPatch(reviewer) };
+  const dirty = !same(runner, {
+    primary: normalizeRunner(config.runner.primary),
+    fallback: normalizeRunner(config.runner.fallback),
+    reviewer: normalizeRunner(config.runner.reviewer),
+  });
+  const summary = "超时 " + (primary.timeoutSeconds.trim() || "?") + " 秒 · 备用" + (fallback ? adapterLabels[fallback.adapter] : "无") +
+    " · 复核" + (reviewer ? adapterLabels[reviewer.adapter] : "无");
 
-export function CoreSettings({ host, data, providerCatalog = {}, error, loading, refresh }: {
-  host: string; data: EvolverConfig | null; providerCatalog?: ProviderCatalog; error: string | null; loading: boolean; refresh(): void;
-}) {
-  if (!data) return <SettingsSection title="核心配置">
+  return <SettingsSection title="分析模型"
+    trailing={<SaveButton dirty={dirty} busy={busy} disabled={!valid} theme={theme} onSave={() => save.mutate({ patch: { runner } })} />}>
     <SettingsCard>
-      <SettingsRow label={loading ? "正在读取本机配置…" : "无法读取核心配置"} error={error} />
-      <SettingsAction label="重新读取配置" actionLabel="重试" onPress={refresh} disabled={loading} />
+      <RunnerEditor prefix="" value={primary} disabled={busy} providerCatalog={providerCatalog}
+        onChange={(value) => { if (value) setPrimary(value); }} theme={theme} />
+      <MoreOptions summary={summary} defaultOpen={!(Number.isFinite(timeout) && timeout > 0)} theme={theme}>
+        <InputRow label="超时（秒）" initialValue={primary.timeoutSeconds} disabled={busy}
+          error={Number.isFinite(timeout) && timeout > 0 ? null : "请输入大于 0 的数字"}
+          onChangeText={(timeoutSeconds) => setPrimary((old) => ({ ...old, timeoutSeconds }))} theme={theme} inputWidth={92} />
+        <RunnerEditor prefix="备用" value={fallback} optional disabled={busy} providerCatalog={providerCatalog} onChange={setFallback} theme={theme} />
+        <RunnerEditor prefix="复核" value={reviewer} optional disabled={busy} providerCatalog={providerCatalog} onChange={setReviewer} theme={theme} />
+      </MoreOptions>
+      {save.data?.error && <Result label="保存失败" error={save.data.error} />}
     </SettingsCard>
   </SettingsSection>;
-  const { runner, sources, targets, publish, projects, redaction } = data;
-  return <>
-    <Subscription current={data.pack.remoteUrl} host={host} />
-    <ConfigForm key={JSON.stringify([runner, sources, targets, publish, projects.defaultScope, redaction])} config={data} host={host} providerCatalog={providerCatalog} />
-  </>;
+}
+
+export function ModelSection({ config, host, providerCatalog, theme }: {
+  config: EvolverConfig; host: string; providerCatalog: ProviderCatalog; theme: Theme;
+}) {
+  return <ModelForm key={JSON.stringify(config.runner)} config={config} host={host} providerCatalog={providerCatalog} theme={theme} />;
+}
+
+function PublishForm({ config, host, theme }: { config: EvolverConfig; host: string; theme: Theme }) {
+  const initial = { mode: config.publish.mode, autoGitCommitTag: config.publish.autoGitCommitTag, autoGitPush: config.publish.autoGitPush };
+  const [publish, setPublish] = useState(initial);
+  const save = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存" });
+  const busy = save.isPending;
+  const dirty = !same(publish, initial);
+
+  return <SettingsSection title="发布"
+    trailing={<SaveButton dirty={dirty} busy={busy} theme={theme} onSave={() => save.mutate({ patch: { publish } })} />}>
+    <SettingsCard>
+      <SelectRow label="新规则生效方式" value={publish.mode} disabled={busy}
+        options={[{ value: "auto", label: "自动生效" }, { value: "review", label: "我审批后生效" }]}
+        onValueChange={(mode) => setPublish((old) => ({ ...old, mode }))} theme={theme} />
+      <SettingsSwitch label="推送到规则仓库" hint="其他设备从仓库获取新规则"
+        value={publish.autoGitPush} disabled={busy}
+        onValueChange={(autoGitPush) => setPublish((old) => ({ ...old, autoGitPush, autoGitCommitTag: autoGitPush || old.autoGitCommitTag }))} />
+      <SettingsSwitch label="记录版本" hint="每次发布生成版本号，可回滚；推送需要开启"
+        value={publish.autoGitCommitTag} disabled={busy}
+        onValueChange={(autoGitCommitTag) => setPublish((old) => ({ ...old, autoGitCommitTag, autoGitPush: autoGitCommitTag && old.autoGitPush }))} />
+      {save.data?.error && <Result label="保存失败" error={save.data.error} />}
+    </SettingsCard>
+  </SettingsSection>;
+}
+
+export function PublishSection({ config, host, theme }: { config: EvolverConfig; host: string; theme: Theme }) {
+  return <PublishForm key={JSON.stringify(config.publish)} config={config} host={host} theme={theme} />;
+}
+
+/** Where rules come from, which version is live, and the update actions. */
+export function SourceSection({ config, status, host, disabled, theme }: {
+  config: EvolverConfig; status?: EvolverStatusResult; host: string; disabled: boolean; theme: Theme;
+}) {
+  const current = config.pack.remoteUrl;
+  const [changeOpen, setChangeOpen] = useState(false);
+  const [remoteUrl, setUrl] = useState("");
+  const [rollbackOpen, setRollbackOpen] = useState(false);
+  const [tag, setTag] = useState("");
+  const [reason, setReason] = useState("");
+  const sync = useAction(useRpc(evolverSyncRpc), {
+    host,
+    success: (data) => data.skipped ? "已是最新" + (data.version ? " " + data.version : "")
+      : "已更新到 " + (data.version ?? "最新版本") + "，部署到 " + data.syncedTargets.length + " 个工具",
+  });
+  const subscribe = useAction(useRpc(evolverSubscribeRpc), {
+    host, success: "已更换来源并完成更新", after: (data) => { if (data.ok) setChangeOpen(false); },
+  });
+  const rollback = useAction(useRpc(evolverRollbackRpc), {
+    host, success: (data) => data.summary || "已回滚", after: (data) => { if (data.ok) setRollbackOpen(false); },
+  });
+  const busy = disabled || sync.isPending || subscribe.isPending || rollback.isPending;
+  const tags = status?.rollbackTags ?? [];
+  const selectedTag = tags.includes(tag) ? tag : "";
+  const target = tags.length ? selectedTag : tag.trim();
+  const version = status?.packVersion
+    ? status.packVersion + (status.principleCount || status.skillCount ? " · " + status.principleCount + " 条原则 · " + status.skillCount + " 个技能" : "")
+    : "尚未获取";
+
+  return <SettingsSection title="规则来源">
+    <SettingsCard>
+      <ActionRow label="来源" hint={current ?? "内置默认规则"} actionLabel="更换" disabled={busy}
+        onPress={() => { subscribe.reset(); setUrl(current ?? ""); setChangeOpen(true); }} theme={theme} />
+      <SettingsRow label="当前版本" hint={version} />
+      <SettingsRow label="上次更新" hint={formatTime(status?.lastSyncedAt)} />
+      <ButtonRow>
+        <ActionButton flex variant="primary" label={sync.isPending ? "检查中…" : "检查更新"} disabled={busy}
+          onPress={() => sync.mutate({})} theme={theme} />
+        <ActionButton flex label="重新部署" disabled={busy} onPress={() => sync.mutate({ force: true })} theme={theme} />
+        <ActionButton flex variant="danger" label="回滚" disabled={busy}
+          onPress={() => { rollback.reset(); setTag(""); setReason(""); setRollbackOpen(true); }} theme={theme} />
+      </ButtonRow>
+      {sync.data?.error && <Result label="更新失败" error={sync.data.error} />}
+      {sync.data?.warnings.map((warning, i) => <SettingsRow key={i} label="提示" hint={warning} />)}
+    </SettingsCard>
+
+    {changeOpen && <Confirm
+      title="更换规则来源"
+      note="填写 Git 仓库地址或本机目录。保存后立即从新来源更新。"
+      confirmLabel="更换并更新"
+      theme={theme}
+      busy={subscribe.isPending}
+      disabled={!remoteUrl.trim()}
+      onClose={() => setChangeOpen(false)}
+      onConfirm={() => subscribe.mutate({ remoteUrl: remoteUrl.trim(), installScheduler: false })}>
+      <InputRow label="仓库地址或目录" initialValue={current ?? ""} onChangeText={setUrl} disabled={subscribe.isPending} theme={theme} stacked />
+      {subscribe.data?.error && <Result label="更换失败" error={subscribe.data.error} />}
+    </Confirm>}
+
+    {rollbackOpen && <Confirm
+      title="回滚规则版本"
+      note={"恢复到 " + (target || "上一个稳定版本") + "，并部署到本机" + (config.publish.autoGitPush ? "，同时推送到规则仓库。" : "。")}
+      confirmLabel="回滚"
+      danger
+      theme={theme}
+      busy={rollback.isPending}
+      disabled={!reason.trim()}
+      onClose={() => setRollbackOpen(false)}
+      onConfirm={() => rollback.mutate({ toTag: target || undefined, reason: reason.trim() })}>
+      {tags.length
+        ? <SelectRow label="回滚到" value={selectedTag} options={[{ label: "上一个稳定版本", value: "" }, ...choice(tags)]}
+          onValueChange={setTag} disabled={rollback.isPending} theme={theme} />
+        : <InputRow label="回滚到" hint="留空则选上一个稳定版本" initialValue="" onChangeText={setTag} disabled={rollback.isPending} theme={theme} stacked />}
+      <InputRow label="原因" hint="必填，会写入版本记录" initialValue="" onChangeText={setReason} disabled={rollback.isPending} theme={theme} stacked />
+      {(rollback.data?.error || rollback.error) && <Result label="回滚失败" error={rollback.data?.error ?? String(rollback.error)} />}
+    </Confirm>}
+  </SettingsSection>;
+}
+
+function DeployForm({ config, host, theme }: { config: EvolverConfig; host: string; theme: Theme }) {
+  const initialTargets = canonicalOrder(config.targets.enabled, targetNames);
+  const [targets, setTargets] = useState(initialTargets);
+  const [claudeMode, setClaudeMode] = useState(config.targets.claudeMode);
+  const [syncHooks, setSyncHooks] = useState(config.targets.syncHooks);
+  const save = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存" });
+  const busy = save.isPending;
+  const dirty = !same(targets, initialTargets) || claudeMode !== config.targets.claudeMode || syncHooks !== config.targets.syncHooks;
+
+  return <SettingsSection title="部署到"
+    trailing={<SaveButton dirty={dirty} busy={busy} theme={theme}
+      onSave={() => save.mutate({ patch: { targets: { enabled: targets, claudeMode, syncHooks } } })} />}>
+    <SettingsCard>
+      {targetNames.map((item) => <SettingsSwitch
+        key={item}
+        label={toolLabels[item]}
+        hint={item === "shared-agents" ? "供其他智能体读取的通用目录" : undefined}
+        value={targets.includes(item)}
+        disabled={busy}
+        onValueChange={(enabled) => setTargets((old) => targetNames.filter((entry) => entry === item ? enabled : old.includes(entry)))} />)}
+      {targets.includes("claude") && <SelectRow<ClaudeMode> label="Claude Code 写入位置" hint="推荐独立规则文件，避免改写 CLAUDE.md"
+        value={claudeMode} disabled={busy}
+        options={[{ value: "rules", label: "独立规则文件" }, { value: "claude-md", label: "合并进 CLAUDE.md" }]}
+        onValueChange={setClaudeMode} theme={theme} />}
+      <SettingsSwitch label="打开软件时检查更新"
+        hint={"Paseo、Claude Code、Antigravity 启动时在后台检查，最多每 " + config.pack.syncTtlHours + " 小时一次"}
+        value={syncHooks} disabled={busy} onValueChange={setSyncHooks} />
+      {save.data?.error && <Result label="保存失败" error={save.data.error} />}
+    </SettingsCard>
+  </SettingsSection>;
+}
+
+export function DeploySection({ config, host, theme }: { config: EvolverConfig; host: string; theme: Theme }) {
+  return <DeployForm key={JSON.stringify(config.targets)} config={config} host={host} theme={theme} />;
 }

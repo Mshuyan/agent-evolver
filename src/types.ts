@@ -525,6 +525,8 @@ export interface EvolutionProposal {
   };
   bumpLevel: "none" | "patch" | "minor";
   changelogBullets: string[];
+  /** Optional human-facing summary, separate from the changelog. */
+  reportHighlights?: string[];
   principleChanges: ProposedPrincipleChange[];
   skillUpdates: ProposedSkillUpdate[];
   /** Proposed deterministic hardening mechanisms (hooks/lint/scripts/CI). */
@@ -551,6 +553,15 @@ export interface ReviewerFeedback {
  * other modules); all fields added here are optional for backward
  * compatibility with existing object literals.
  */
+export interface EvolvePushResult {
+  pushed: boolean;
+  status: string;
+  reason?: string;
+  version?: string;
+  aiMergedFiles: string[];
+  warnings: string[];
+}
+
 export interface EvolveResult {
   action:
     | "rolled_back"
@@ -561,8 +572,13 @@ export interface EvolveResult {
     | "no_incidents";
   date: string;
   scorecard: VersionScorecard;
+  newIncidents?: number;
   newVersion?: string;
+  push?: EvolvePushResult;
+  warnings?: string[];
   rolledBackFromTag?: string;
+  /** Whether deployment of the restored global pack was confirmed. */
+  rollbackRedeployed?: boolean;
   lint?: LintResult;
   retroPath: string;
   proposal?: EvolutionProposal;
