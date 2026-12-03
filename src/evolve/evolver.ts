@@ -396,6 +396,7 @@ async function proposeGlobalChanges(context: GlobalRun, work: GlobalWork) {
   // Primary runner with parse-aware fallback: invalid JSON from the primary
   // also triggers the fallback retry when one is configured.
   const run = await runWithOptionalFallback(config.runner, prompt, {
+    paths,
     mockHandler: opts.mockHandler,
     parseAndValidate: (raw) => parseEvolutionProposal(raw),
   });
@@ -483,7 +484,7 @@ async function stageAndFinishGlobalEvolution(context: GlobalRun, work: GlobalWor
       try {
         const repair = await runLintRepair(config.runner, {
           mode: opts.mode, date: dateStr, originalProposal: proposal, lintIssues: lint.issues, coreMarkdown, manifest,
-        }, { mockHandler: opts.mockHandler });
+        }, { paths, mockHandler: opts.mockHandler });
         const repaired = repair.parsed!;
         const fresh = path.join(stagingRoot, "pack-repaired");
         stage(fresh, repaired);
@@ -537,7 +538,7 @@ async function stageAndFinishGlobalEvolution(context: GlobalRun, work: GlobalWor
       incidents,
       candidates: gated.candidates,
       redactOpts: { homeDir: paths.homeDir, denylistPatterns: getGlobalDenylistPatterns(config) },
-    }), { mockHandler: opts.mockHandler });
+    }), { paths, mockHandler: opts.mockHandler });
     if (reviewerOutcome && !reviewerOutcome.approved) {
       if (!opts.dryRun) {
         writeRetroReport(retroPath, {

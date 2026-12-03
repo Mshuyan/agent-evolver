@@ -132,6 +132,7 @@ function evolve(f: ReturnType<typeof fixture>, handler: (prompt: string) => Evol
 }
 
 test("v0.5 forwards effort to each supported adapter and omits defaults and DSH", async (t) => {
+  const { paths } = fixture(t, false);
   const specs = [
     ["claude-cli", "claude", ["-p", "fixture", "--output-format", "text", "--no-session-persistence", "--tools", "", "--disable-slash-commands", "--effort", "high"],
       ["-p", "--output-format", "text", "--no-session-persistence", "--tools", "", "--disable-slash-commands", "--effort", "high"]],
@@ -143,11 +144,15 @@ test("v0.5 forwards effort to each supported adapter and omits defaults and DSH"
   for (const [adapter, expectedCommand, expectedArgs, expectedStdinArgs] of specs) {
     let calls = 0;
     assert.equal(await invokeRunner({ adapter, model: "default", timeoutSeconds: 5, effort: "high" }, "fixture", {
+      paths,
       execCli(command, args, opts) {
         calls++;
         assert.equal(command, expectedCommand);
-        assert.deepEqual(args, expectedArgs);
-        assert.deepEqual(opts?.windowsPrompt?.stdinArgs, expectedStdinArgs);
+        const codexArgs = (expected: readonly string[] | undefined) => adapter === "codex-cli"
+          ? ["exec", "--cd", opts?.cwd, "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", ...expected!.slice(1)]
+          : expected;
+        assert.deepEqual(args, codexArgs(expectedArgs));
+        assert.deepEqual(opts?.windowsPrompt?.stdinArgs, codexArgs(expectedStdinArgs));
         return "captured";
       },
     }), "captured");
@@ -156,6 +161,7 @@ test("v0.5 forwards effort to each supported adapter and omits defaults and DSH"
   for (const effort of ["", "auto", " DEFAULT "]) {
     for (const [adapter] of specs) {
       await invokeRunner({ adapter, model: "default", timeoutSeconds: 5, effort }, "fixture", {
+        paths,
         execCli(_cmd, args) {
           assert.ok(!args.some((arg) => /^(--effort|--variant|-c|model_reasoning_effort=)/.test(arg)));
           return "captured";

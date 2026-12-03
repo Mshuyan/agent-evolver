@@ -15,7 +15,7 @@ import { buildProjectEvolutionPrompt, buildProjectReviewerPrompt, collectCrossPr
 import {
   buildEvolutionPrompt, buildLintRepairPrompt, buildReviewerPrompt, MAX_EVOLUTION_PROMPT_CHARS, selectPrioritizedIncidents,
 } from "../evolve/prompts.js";
-import { buildRunnerCliInvocation } from "../evolve/runners.js";
+import { buildRunnerCliInvocation, runnerWorkRoot } from "../evolve/runners.js";
 import { compileDenylistPattern, matchesDenylistPattern, SECRET_PATTERNS } from "../pack/lint-shared.js";
 import { lintPack } from "../pack/lint.js";
 import { readManifest } from "../pack/manifest.js";
@@ -198,10 +198,11 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
   auditCollectedData(result, config, paths, report);
 
   const runner = config.runner.primary;
-  const command = buildRunnerCliInvocation(runner, "")?.command;
+  const runnerCwd = path.join(runnerWorkRoot(paths), "run-XXXXXX");
+  const command = buildRunnerCliInvocation(runner, "", runnerCwd)?.command;
   const executable = command ? findExecutable(command) : null;
   const reviewer = config.runner.reviewer ?? runner;
-  const reviewerCommand = buildRunnerCliInvocation(reviewer, "")?.command;
+  const reviewerCommand = buildRunnerCliInvocation(reviewer, "", runnerCwd)?.command;
   const reviewerExecutable = reviewerCommand === command ? executable : reviewerCommand ? findExecutable(reviewerCommand) : null;
   const transportUnavailable = (command && !executable) || (reviewerCommand && !reviewerExecutable);
   let prompts = 0;
@@ -224,7 +225,7 @@ export async function runPipelineAudit(config: EvolverConfig, paths: EvolverPath
       if (prompt.length > MAX_EVOLUTION_PROMPT_CHARS) {
         report("prompt-budget-and-transport", location, "Prompt exceeds the character budget");
       }
-      const invocation = buildRunnerCliInvocation(review ? reviewer : runner, prompt);
+      const invocation = buildRunnerCliInvocation(review ? reviewer : runner, prompt, runnerCwd);
       const transport = review ? reviewerExecutable : executable;
       if (transport && invocation) {
         try {

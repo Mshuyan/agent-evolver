@@ -144,7 +144,7 @@ export function execCliSync(cmd: string, args: string[], opts?: ExecCliSyncOptio
     pathEnv: pathEnv ?? getEnvCaseInsensitive(env, "PATH", platform),
     pathExt: pathExt ?? getEnvCaseInsensitive(env, "PATHEXT", platform),
   });
-  if (!executable) throw new Error("Executable not found: " + cmd);
+  if (!executable) throw Object.assign(new Error("Executable not found: " + cmd), { code: "ENOENT" });
   const plan = planCliInvocation(executable, args, windowsPrompt, platform);
   if (plan.input !== undefined) {
     execOpts.input = plan.input;

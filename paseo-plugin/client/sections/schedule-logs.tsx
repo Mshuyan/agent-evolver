@@ -250,6 +250,7 @@ function RunDetail({ entry, theme, onClose }: { entry: RunLogEntry; theme: Theme
         {entry.error && <SettingsRow label="错误" error={entry.error} />}
       </SettingsCard>
       {entry.details && <SettingsCard><JsonText value={entry.details} theme={theme} /></SettingsCard>}
+      {entry.runnerFailure && <SettingsCard><JsonText value={entry.runnerFailure} theme={theme} /></SettingsCard>}
     </Modal.Content>
   </Modal>;
 }

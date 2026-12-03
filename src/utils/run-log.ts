@@ -48,6 +48,8 @@ function nonEmptyLines(text: string): string[] {
   return text.split("\n").filter((line) => line.trim().length > 0);
 }
 
+export const RUNNER_STDERR_TAIL_LIMIT = 2048;
+
 export function appendRunLog(
   paths: EvolverPaths,
   config: EvolverConfig,
@@ -59,6 +61,15 @@ export function appendRunLog(
     id: crypto.randomBytes(6).toString("hex"),
     summary: redactText(entryInput.summary, redaction),
     ...(entryInput.error ? { error: redactText(entryInput.error, redaction) } : {}),
+    ...(entryInput.runnerFailure ? {
+      runnerFailure: {
+        ...entryInput.runnerFailure,
+        // Mask before taking the tail so a boundary cannot split a secret and evade redaction.
+        stderrTail: redactText(entryInput.runnerFailure.stderrTail, {
+          ...redaction, maxLen: Number.MAX_SAFE_INTEGER, maskUnknownHomes: true,
+        }).trimEnd().slice(-RUNNER_STDERR_TAIL_LIMIT).trimStart(),
+      },
+    } : {}),
   };
   // Serialize writers so an append cannot get lost during an atomic trim.
   withFileLockSync(path.join(paths.logsDir, "runs.lock"), () => {
@@ -93,7 +104,7 @@ function parseEntry(line: string): RunLogEntry | undefined {
 
 export function readRunLogs(
   paths: EvolverPaths,
-  opts?: { limit?: number; command?: string; status?: string; trigger?: string },
+  opts?: { limit?: number; command?: string; status?: string; trigger?: string; runnerFailure?: boolean },
 ): { total: number; entries: RunLogEntry[] } {
   const lines = nonEmptyLines(readLogText(paths.runsLogFile));
   const limit = Math.min(200, Math.max(1, opts?.limit ?? 50));
@@ -103,6 +114,7 @@ export function readRunLogs(
     const entry = parseEntry(lines[i]!);
     if (!entry || (opts?.command !== undefined && entry.command !== opts.command) ||
         (opts?.status !== undefined && entry.status !== opts.status) ||
+        (opts?.runnerFailure && typeof entry.runnerFailure?.stderrTail !== "string") ||
         (opts?.trigger !== undefined && entry.trigger !== opts.trigger)) continue;
     if (total < limit) entries.push(entry);
     total++;

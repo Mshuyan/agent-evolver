@@ -3,6 +3,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { loadDeployments } from "../collect/attribution.js";
 import { getGlobalDenylistPatterns } from "../config.js";
+import { describeRunnerFailure } from "../evolve/runner-diagnostics.js";
 import { lintPack } from "../pack/lint.js";
 import { lintProjectPack } from "../pack/project-pack.js";
 import { checkPackPushReadiness, DEFAULT_PUSH_PROBE_TIMEOUT_MS } from "../pack/push-check.js";
@@ -12,6 +13,7 @@ import { checkSchedulerHealth } from "../sync/scheduler.js";
 import type { EvolverConfig, SyncState } from "../types.js";
 import { readJson } from "../utils/fs.js";
 import { execCliSync, findExecutable } from "../utils/proc.js";
+import { readRunLogs } from "../utils/run-log.js";
 
 export const DEFAULT_TOOL_PROBE_TIMEOUT_MS = 5_000;
 export const DEFAULT_RUNNER_PROBE_TIMEOUT_MS = 15_000;
@@ -247,6 +249,17 @@ export async function runDoctor(
   }
 
   // 4. Sync & deployment state
+  const lastRunnerFailure = readRunLogs(paths, { limit: 1, runnerFailure: true }).entries[0];
+  if (lastRunnerFailure?.runnerFailure) {
+    const failure = lastRunnerFailure.runnerFailure;
+    checks.push({
+      name: "last-runner-failure",
+      status: "info",
+      detail: lastRunnerFailure.finishedAt + " " + describeRunnerFailure(failure) +
+        (failure.stderrTail ? "\n" + failure.stderrTail : ""),
+    });
+  }
+
   const syncState = readJson<SyncState | null>(paths.syncStateFile, null);
   const deployments = loadDeployments(paths.deploymentsFile);
   checks.push({

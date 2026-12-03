@@ -2350,7 +2350,8 @@ test("Wave 11B Paseo UI guards approval identity and displays save failures with
 
 test("guided lifecycle and stage-based UI places action options inside confirmation modals", async () => {
   const clientDir = path.join(pluginRoot, "client");
-  const readClient = (file: string) => readFile(path.join(clientDir, file), "utf8");
+  // Keep source-shape assertions identical on Git's LF and CRLF checkouts.
+  const readClient = async (file: string) => (await readFile(path.join(clientDir, file), "utf8")).replace(/\r\n/g, "\n");
   const [common, screen, overview, projects, settings, controls, core] = await Promise.all([
     readClient(path.join("sections", "common.tsx")),
     readClient("settings-screen.tsx"),
