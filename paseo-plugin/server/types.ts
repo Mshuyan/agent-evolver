@@ -12,6 +12,7 @@ export interface EvolverBridgeOptions {
   timeoutMs?: number;
   allowNonZeroJson?: boolean;
   signal?: AbortSignal;
+  trigger?: "scheduler";
 }
 
 export interface SyncMethodologyOptions extends EvolverBridgeOptions {

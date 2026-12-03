@@ -183,6 +183,9 @@ function cronBlockJobCount(raw: string): number {
 export const cronAdapter = {
   backend: "cron",
   install: installCron,
+  probe({ paths, opts }) {
+    requireExecutor(opts?.crontabRead, defaultCrontabRead, paths, opts, "crontab")();
+  },
   uninstall({ opts, allowHost }, result) {
     const readCron = opts?.crontabRead ?? (allowHost ? defaultCrontabRead : undefined);
     const writeCron = opts?.crontabWrite ?? (allowHost ? defaultCrontabWrite : undefined);

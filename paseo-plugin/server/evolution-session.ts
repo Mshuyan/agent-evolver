@@ -5,7 +5,7 @@ import { runEvolverEvolve } from "./control-plane.ts";
 import { resolveDataHome } from "./cli-process.ts";
 import type { EvolverBridgeOptions } from "./types.ts";
 
-type Request = z.infer<typeof evolverEvolveRpc.input>;
+type Request = z.infer<typeof evolverEvolveRpc.input> | { mode: "daily" | "weekly"; background?: never };
 type Response = z.infer<typeof evolverEvolveRpc.output>;
 
 const idle: Response = { ok: true, pending: false, summary: "", raw: null, error: null };

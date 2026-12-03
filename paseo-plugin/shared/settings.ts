@@ -13,6 +13,7 @@ export const evolverSettingsSchema = z.object({
   /** Inject the evolver_* agent tools into top-level interactive sessions. */
   injectTools: z.boolean().default(true),
   reportNotify: z.enum(["important", "all", "off"]).default("important"),
+  fallbackScheduler: z.boolean().default(false),
 });
 
 export type EvolverSettingsValues = z.infer<typeof evolverSettingsSchema>;

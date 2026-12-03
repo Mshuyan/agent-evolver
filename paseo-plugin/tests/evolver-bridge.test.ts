@@ -2473,7 +2473,7 @@ test("Task B polls without historical alerts, filters and groups outcomes, and p
   let next: Awaited<ReturnType<Deps["send"]>> = { status: "sent", notificationId: "fixture" };
   const calls: Array<Parameters<Deps["send"]>[0]> = [];
   const deps: Deps = {
-    policy: "important", list: async () => reports, readState: () => state,
+    policy: "important", hostname: "fixture-host", list: async () => reports, readState: () => state,
     advance: (patch, initial) => { state = { ...(state ?? { lastSeenReportId: null, lastNotifiedReportId: initial }), ...patch }; },
     send: async (input) => { calls.push(input); return next; },
   };
@@ -2490,8 +2490,8 @@ test("Task B polls without historical alerts, filters and groups outcomes, and p
   await pollReportNotifications(deps);
   assert.equal(cursor(), quiet.id);
   assert.deepEqual(calls, [{
-    title: "新的进化报告", body: "过去 2 次进化：1 次发布新版本、1 次待审批。\n进化结果。现有规则照常生效。\n进化结果。现有规则照常生效。有 1 个版本等你审批。",
-    key: published.id, data: { reportId: published.id },
+    title: "【fixture-host】新的进化报告", body: "过去 2 次进化：1 次发布新版本、1 次待审批。\n进化结果。现有规则照常生效。\n进化结果。现有规则照常生效。有 1 个版本等你审批。",
+    key: published.id, data: { reportId: published.id, host: "fixture-host" },
   }]);
   next = { status: "deduplicated" };
   await pollReportNotifications(deps);
@@ -2506,7 +2506,8 @@ test("Task B polls without historical alerts, filters and groups outcomes, and p
   reports = [all];
   await pollReportNotifications({ ...deps, policy: "all" });
   assert.equal(calls.length, 3);
-  assert.deepEqual(calls[2]?.data, { reportId: all.id });
+  assert.deepEqual(calls[2]?.data, { reportId: all.id, host: "fixture-host" });
+  assert.ok(Buffer.byteLength(JSON.stringify(calls[2]?.data), "utf8") < 1024);
   const failure = { ...fixture("007", "failed"), headline: "进化失败：执行器未能完成进化",
     autoHandling: "现有规则照常生效；下次定时进化会自动重试。" };
   reports = [failure];
@@ -2741,6 +2742,146 @@ test("reports require core 0.10.0 and do not spawn on an unsupported CLI", async
   const opts = await makeCliFixture(t, "throw new Error('must not run');");
   await writeFile(path.join(opts.evolverHome, "package.json"), JSON.stringify({ version: "0.9.0" }));
   assert.deepEqual(await manageEvolverReports({ action: "list" }, opts), { ok: false, error: REPORTS_UNAVAILABLE });
+});
+
+test("cron next handles steps, lists, DOM/DOW OR, time zones and DST", async () => {
+  const { createCronSchedule } = await import("../server/cron-next.ts");
+  const check = (cron: string, zone: string, after: string, expected: string) =>
+    assert.equal(new Date(createCronSchedule(cron, zone)(Date.parse(after))!).toISOString(), expected);
+  check("0,15,45 1-5/2 * * *", "UTC", "2026-01-09T01:15:00Z", "2026-01-09T01:45:00.000Z");
+  check("*/20 1-5/2 * * *", "UTC", "2026-01-09T01:41:00Z", "2026-01-09T03:00:00.000Z");
+  check("0 0 10 * mon", "UTC", "2026-01-09T00:00:00Z", "2026-01-10T00:00:00.000Z");
+  check("0 0 10 * mon", "UTC", "2026-01-10T00:00:00Z", "2026-01-12T00:00:00.000Z");
+  check("0 3 * * *", "Asia/Shanghai", "2026-01-09T17:00:00Z", "2026-01-09T19:00:00.000Z");
+  check("30 2 * * *", "America/New_York", "2026-03-07T15:00:00Z", "2026-03-09T06:30:00.000Z");
+  check("30 1 * * *", "America/New_York", "2026-11-01T04:00:00Z", "2026-11-01T05:30:00.000Z");
+  check("30 1 * * *", "America/New_York", "2026-11-01T05:30:00Z", "2026-11-01T06:30:00.000Z");
+  assert.throws(() => createCronSchedule("0 0 * *", "UTC"), /5 段/);
+  assert.throws(() => createCronSchedule("*/0 * * * *", "UTC"), /无效/);
+  assert.throws(() => createCronSchedule("* * * * *", "not-a-zone"), /时区/);
+});
+
+function testFallbackClock(start: string) {
+  let now = Date.parse(start);
+  let timer: { fn(): void; delay: number } | undefined;
+  return {
+    now: () => now,
+    get timer() { return timer; },
+    currentCallback: () => timer?.fn,
+    after(fn: () => void, delay: number) {
+      assert.equal(timer, undefined, "only one armed timer");
+      const current = timer = { fn, delay };
+      return () => { if (timer === current) timer = undefined; };
+    },
+    async wake(at: number) {
+      const current = timer;
+      assert.ok(current);
+      timer = undefined;
+      now = at;
+      current.fn();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    },
+  };
+}
+
+test("fallback records runs, rechecks OS availability, and disposes its single timer", async () => {
+  const { createFallbackScheduler } = await import("../server/fallback-scheduler.ts");
+  const clock = testFallbackClock("2026-01-01T00:00:10Z");
+  const schedule = { timezone: "UTC", syncCron: "* * * * *", dailyEvolveCron: "0 3 * * *", weeklyEvolveCron: "0 4 * * 0" };
+  let available = false;
+  let installed = false;
+  const ran: string[] = [];
+  const fallback = createFallbackScheduler(async () => ({ enabled: true, available, installed, schedule,
+    run: async (task) => { ran.push(task); return { ok: true, message: "done" }; },
+  }), clock);
+  await fallback.refresh();
+  assert.equal(clock.timer?.delay, 50_000);
+  assert.deepEqual(fallback.status().jobs.map((job) => job.nextAt), [
+    "2026-01-01T00:01:00.000Z", "2026-01-01T03:00:00.000Z", "2026-01-04T04:00:00.000Z",
+  ]);
+  await clock.wake(Date.parse("2026-01-01T00:01:00Z"));
+  assert.deepEqual(ran, ["sync"]);
+  assert.deepEqual(fallback.status().jobs[0]?.last, { at: "2026-01-01T00:01:00.000Z", ok: true, message: "done" });
+  available = installed = true;
+  await clock.wake(Date.parse("2026-01-01T00:02:00Z"));
+  assert.deepEqual(ran, ["sync"]);
+  assert.equal(fallback.status().active, false);
+  assert.match(fallback.status().reason ?? "", /系统定时任务.*兜底已停用/);
+  assert.equal(clock.timer, undefined);
+  available = installed = false;
+  await fallback.refresh();
+  const obsolete = clock.currentCallback();
+  assert.ok(obsolete);
+  fallback.dispose();
+  assert.equal(clock.timer, undefined);
+  obsolete();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(ran, ["sync"]);
+  assert.doesNotMatch(await readFile(path.join(pluginRoot, "server", "fallback-scheduler.ts"), "utf8"), /\bsetInterval\b/);
+});
+
+test("fallback splits long timers without probing again and does not catch up missed minutes", async () => {
+  const { createFallbackScheduler } = await import("../server/fallback-scheduler.ts");
+  const start = Date.parse("2026-01-01T00:00:10Z");
+  const clock = testFallbackClock(new Date(start).toISOString());
+  const schedule = { timezone: "UTC", syncCron: "0 0 1 12 *", dailyEvolveCron: "0 3 1 12 *", weeklyEvolveCron: "0 4 1 12 *" };
+  let reads = 0;
+  let runs = 0;
+  const scheduler = createFallbackScheduler(async () => {
+    reads++;
+    return { enabled: true, available: false, schedule, run: async () => { runs++; return { ok: true, message: "done" }; } };
+  }, clock);
+  await scheduler.refresh();
+  assert.equal(clock.timer?.delay, 2_147_483_647);
+  await clock.wake(start + 2_147_483_647);
+  assert.equal(reads, 1);
+  assert.equal(clock.timer?.delay, 2_147_483_647);
+  await clock.wake(Date.parse("2026-12-01T05:00:00Z"));
+  assert.equal(reads, 2);
+  assert.equal(runs, 0);
+  assert.equal(scheduler.status().jobs[0]?.nextAt, "2027-12-01T00:00:00.000Z");
+  scheduler.dispose();
+});
+
+test("scheduled bridge passes scheduler trigger and accepts successful quiet sync without JSON", async (t) => {
+  const { runCliQuiet } = await import("../server/cli-process.ts");
+  const opts = await makeCliFixture(t, `
+    const args = process.argv.slice(2).join(" ");
+    if (process.env.AGENT_EVOLVER_TRIGGER !== "scheduler") process.exit(2);
+    if (args === "sync --quiet --trigger scheduler") process.exit(0);
+    if (args === "evolve --mode weekly --trigger scheduler") console.log(JSON.stringify({action:"no_change"}));
+    else process.exit(3);
+  `);
+  await runCliQuiet(["sync", "--quiet", "--trigger", "scheduler"], { ...opts, trigger: "scheduler" });
+  assert.equal((await runEvolverEvolve({ mode: "weekly" }, { ...opts, trigger: "scheduler" })).ok, true);
+});
+
+test("report-open host guidance and command-center sync feedback use validated one-shot stores", async () => {
+  const { requestReportOpen, pendingReport, consumeReportOpen, reportHostHint } = await import("../client/report-navigation.ts");
+  const { pendingSyncFeedback, requestSyncFeedback, syncFeedback, consumeSyncFeedback } = await import("../client/sync-navigation.ts");
+  const id = "2026-12-03-121212-013-daily";
+  requestReportOpen("../invalid", "office");
+  assert.equal(pendingReport(), null);
+  requestReportOpen(id, "office");
+  const request = pendingReport();
+  assert.deepEqual(request, { id, host: "office" });
+  assert.equal(consumeReportOpen(request!), true);
+  assert.equal(pendingReport(), null);
+  assert.match(reportHostHint("未找到该报告，或报告已过期", "office", "laptop") ?? "", /来自 office.*切换到该主机/);
+  assert.equal(reportHostHint("未找到该报告", "office", "OFFICE"), undefined);
+  assert.equal(reportHostHint("连接中断", "office", "laptop"), undefined);
+  assert.equal(reportHostHint("未找到该报告", "office"), undefined);
+  const raw = { ok: true, skipped: true, reason: null, version: "1.2.3", syncedTargets: [], warnings: [], error: null };
+  const feedback = syncFeedback(raw);
+  assert.deepEqual(feedback, { ok: true, message: "已是最新 1.2.3" });
+  assert.deepEqual(syncFeedback({ ...raw, skipped: false }), { ok: true, message: "已更新到 1.2.3" });
+  assert.deepEqual(syncFeedback({ ...raw, ok: false, error: "无法连接" }), { ok: false, message: "无法连接" });
+  requestSyncFeedback(feedback);
+  assert.equal(pendingSyncFeedback(), feedback);
+  assert.equal(consumeSyncFeedback(feedback), true);
+  assert.equal(pendingSyncFeedback(), null);
+  assert.match(await readFile(path.join(pluginRoot, "index.client.tsx"), "utf8"), /requestSyncFeedback\(syncFeedback\(await rpc\(evolverSyncRpc/);
+  assert.match(await readFile(path.join(pluginRoot, "client", "settings-screen.tsx"), "utf8"), /consumeSyncFeedback\(requestedSync\)[\s\S]*title="方法论同步"/);
 });
 
 test("Task B displays report entry points and removes machine retros from the client", async () => {

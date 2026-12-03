@@ -218,6 +218,9 @@ function installLaunchd(
 export const launchdAdapter = {
   backend: "launchd",
   install: installLaunchd,
+  probe({ paths, opts }) {
+    requireExecutor(opts?.launchctlExec, defaultLaunchctl, paths, opts, "launchctl")(["list"]);
+  },
   uninstall({ paths, opts, allowHost }, { removedPlistFiles }) {
     const launchctl = opts?.launchctlExec ?? (allowHost ? defaultLaunchctl : undefined);
     const agentsDir = launchAgentsDir(paths, opts);

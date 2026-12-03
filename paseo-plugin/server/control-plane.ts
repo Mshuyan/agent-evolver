@@ -244,9 +244,13 @@ export async function subscribeEvolverPack(input: z.infer<typeof evolverSubscrib
   }
 }
 
-export async function runEvolverEvolve(input: z.infer<typeof evolverEvolveInputSchema>, opts: EvolverBridgeOptions = {}): Promise<Evolve> {
+type EvolutionCommand = z.infer<typeof evolverEvolveInputSchema>;
+export async function runEvolverEvolve(input: Omit<EvolutionCommand, "scope"> & { scope?: EvolutionCommand["scope"] },
+  opts: EvolverBridgeOptions = {}): Promise<Evolve> {
   try {
-    const args = ["evolve", "--mode", input.mode, "--scope", input.scope];
+    const args = ["evolve", "--mode", input.mode];
+    if (input.scope) args.push("--scope", input.scope);
+    if (opts.trigger) args.push("--trigger", opts.trigger);
     optionalFlag(args, "--project", input.projectDir);
     if (input.dryRun) args.push("--dry-run");
     if (input.force) args.push("--force");
@@ -321,6 +325,7 @@ export async function manageEvolverScheduler(input: z.infer<typeof evolverSchedu
     const backend = input.action === "install" && raw.backend === "none" ? "none" : health.backend;
     return {
       ok, schedulerOk: health.ok, backend, details: health.details,
+      available: health.available, unavailableReason: health.unavailableReason, platform: health.platform,
       schedule: health.schedule, warnings: Array.isArray(raw.warnings) ? raw.warnings.filter((v): v is string => typeof v === "string") : [],
       error: ok ? null : (savedSchedule ? "配置已保存，但定时任务未安装" : "定时任务操作未完成"),
     };

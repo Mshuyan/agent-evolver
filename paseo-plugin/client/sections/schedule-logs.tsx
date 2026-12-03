@@ -1,5 +1,5 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { Modal, SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";
+import { Modal, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
 import {
@@ -74,10 +74,10 @@ function useScheduler(host: string, cliReady: boolean) {
  */
 function useScheduleDraft(initial: Schedule, fields: readonly ScheduleField[], host: string, cliReady: boolean) {
   const { status, mutation } = useScheduler(host, cliReady);
-  const saveConfig = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存，启用定时任务后生效" });
+  const saveConfig = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存定时时间" });
   const [draft, setDraft] = useState(() => pick(initial, fields));
   const health = status.data;
-  const installed = Boolean(health?.ok && health.backend !== "none");
+  const installed = Boolean(health?.ok && health.available !== false && health.backend !== "none");
   const trimmed = Object.fromEntries(fields.map((field) => [field.key, (draft[field.key] ?? "").trim()])) as ScheduleDraft;
   return {
     status, mutation, health, installed, draft, trimmed,
@@ -118,7 +118,9 @@ function TimesForm({ title, fields, initial, host, cliReady, theme }: {
       {fields.map((field) => <InputRow key={field.key} label={field.label}
         hint={field.hint(form.draft[field.key] ?? "")} initialValue={initial[field.key]} disabled={form.busy}
         inputWidth={132} onChangeText={(value) => form.edit(field.key, value)} theme={theme} />)}
-      {form.health?.ok && !form.installed && <SettingsRow label="定时任务已暂停"
+      {form.health?.available === false && <SettingsRow label="本机没有可用的定时后端"
+        hint={form.health.fallbackScheduler?.active ? "以上时间由 Paseo 兜底调度使用" : "可在「核心与维护 → 定时任务」设置 Paseo 兜底调度"} />}
+      {form.health?.ok && form.health.available !== false && !form.installed && <SettingsRow label="定时任务已暂停"
         hint="以上时间暂不生效，可在「核心与维护 → 定时任务」启用" />}
       {form.error && <Result label="操作未完成" error={form.error} />}
     </SettingsCard>
@@ -139,11 +141,25 @@ export const EvolveScheduleSection = scheduleSection("自动进化", evolveField
 /** 获取与应用：how often to pull the subscribed rules repo. */
 export const UpdateScheduleSection = scheduleSection("定时检查更新", updateFields);
 
-function SchedulerForm({ initial, host, cliReady, theme }: { initial: Schedule; host: string; cliReady: boolean; theme: Theme }) {
+const fallbackLabels = { sync: "检查更新", daily: "每日进化", weekly: "每周进化" };
+type FallbackControls = { enabled?: boolean; saving: boolean; save(enabled: boolean): void };
+function backendGuide(platform?: string): string {
+  if (platform === "linux") return "可安装 cron，或启用 systemd 用户会话。若需注销后仍运行，请开启 linger。";
+  if (platform === "darwin") return "确认已登录桌面用户会话，且 launchd 可访问。也可检查本机的 cron。";
+  if (platform === "win32") return "在 Windows 中检查任务计划程序服务和当前账户权限。";
+  return "可检查守护进程所在主机的系统调度工具和当前账户权限。";
+}
+
+function SchedulerForm({ initial, host, cliReady, theme, fallback }: {
+  initial: Schedule; host: string; cliReady: boolean; theme: Theme; fallback: FallbackControls;
+}) {
   const form = useScheduleDraft(initial, timezoneFields, host, cliReady);
   const [confirmPause, setConfirmPause] = useState(false);
   const { health, status, mutation, busy } = form;
+  const unavailable = health?.ok && health.available === false;
+  const fallbackState = health?.fallbackScheduler;
   const stateText = !health?.ok ? (status.isFetching ? "检测中…" : "未知")
+    : unavailable ? "本机没有可用的定时后端"
     : health.backend === "none" ? "已暂停，自动进化和定时检查更新都不会运行"
     : backendLabels[health.backend] + (health.schedulerOk ? " · 运行正常" : " · 需要检查");
 
@@ -154,12 +170,23 @@ function SchedulerForm({ initial, host, cliReady, theme }: { initial: Schedule; 
       {timezoneFields.map((field) => <InputRow key={field.key} label={field.label}
         hint={field.hint(form.draft[field.key] ?? "")} initialValue={initial[field.key]} disabled={form.busy}
         inputWidth={148} onChangeText={(value) => form.edit(field.key, value)} theme={theme} />)}
-      {form.installed
+      {unavailable ? <SettingsRow label="开启方式" hint={backendGuide(health?.platform)} error={health?.unavailableReason} /> : form.installed
         ? <ActionRow label="暂停全部定时任务" hint="移除系统定时任务，时间设置保留" actionLabel="暂停"
             disabled={busy} onPress={() => setConfirmPause(true)} theme={theme} />
         : <ActionRow label="启用定时任务" hint="按「扫描与进化」「获取与应用」里设定的时间运行"
             actionLabel={busy ? "启用中…" : "启用"} disabled={busy || !form.valid || !health?.ok}
             onPress={() => mutation.mutate({ action: "install", schedule: form.trimmed })} theme={theme} />}
+      {(unavailable || fallback.enabled) && <SettingsSwitch label="Paseo 兜底调度"
+        hint="仅在没有可用系统后端时运行。Paseo 离线期间错过的任务不会补跑。"
+        value={fallback.enabled ?? false} disabled={fallback.enabled === undefined || fallback.saving}
+        onValueChange={fallback.save} />}
+      {fallbackState?.reason && <SettingsRow label="兜底状态" hint={fallbackState.reason} />}
+      {fallbackState?.enabled && fallbackState.jobs.map(({ task, nextAt, last }) =>
+        <SettingsRow key={task} label={fallbackLabels[task]}
+          hint={["下次 " + (nextAt ? formatTime(nextAt) : "未安排"),
+            last ? "上次 " + formatTime(last.at) + " · " + last.message : ""].filter(Boolean).join(" · ")} />)}
+      {fallbackState?.enabled && <ActionRow label="兜底运行记录" actionLabel="刷新"
+        theme={theme} disabled={status.isFetching} onPress={() => { void status.refetch(); }} />}
       {form.error && <Result label="操作未完成" error={form.error} />}
       {mutation.data?.warnings.map((warning, i) => <SettingsRow key={i} label="提示" hint={warning} />)}
       {health?.ok && !health.schedulerOk && health.details.map((detail, i) => <SettingsRow key={i} label="检测" hint={detail} />)}
@@ -177,9 +204,11 @@ function SchedulerForm({ initial, host, cliReady, theme }: { initial: Schedule; 
 }
 
 /** 核心与维护：the shared on/off switch and timezone for every scheduled task. */
-export function SchedulerSection({ host, cliReady, theme }: { host: string; cliReady: boolean; theme: Theme }) {
+export function SchedulerSection({ host, cliReady, theme, fallback }: {
+  host: string; cliReady: boolean; theme: Theme; fallback: FallbackControls;
+}) {
   return <WithSchedule title="定时任务" host={host} cliReady={cliReady} theme={theme}>
-    {(schedule) => <SchedulerForm key={schedule.timezone} initial={schedule} host={host} cliReady={cliReady} theme={theme} />}
+    {(schedule) => <SchedulerForm key={schedule.timezone} initial={schedule} host={host} cliReady={cliReady} theme={theme} fallback={fallback} />}
   </WithSchedule>;
 }
 

@@ -46,7 +46,20 @@ export const schedulerHealthSchema = z.object({
   backend: schedulerBackendSchema,
   details: z.array(z.string()),
   schedule: scheduleSchema,
+  available: z.boolean().optional(),
+  unavailableReason: z.string().optional(),
+  platform: z.string().optional(),
 });
+const fallbackTaskSchema = z.enum(["sync", "daily", "weekly"]);
+export const fallbackSchedulerSchema = z.object({
+  enabled: z.boolean(), active: z.boolean(), reason: z.string().nullable(),
+  jobs: z.array(z.object({
+    task: fallbackTaskSchema, nextAt: z.iso.datetime().nullable(),
+    last: z.object({ at: z.iso.datetime(), ok: z.boolean(), message: z.string() }).nullable(),
+  })),
+});
+export type FallbackSchedulerStatus = z.infer<typeof fallbackSchedulerSchema>;
+export type FallbackTask = z.infer<typeof fallbackTaskSchema>;
 
 export const runnerSchema = z.looseObject({
   adapter: runnerAdapterSchema,
@@ -304,6 +317,8 @@ export const evolverSchedulerRpc = defineRpc({
   output: z.object({
     ok: z.boolean(), schedulerOk: z.boolean(), backend: schedulerBackendSchema, details: z.array(z.string()),
     schedule: scheduleSchema.nullable(), warnings: z.array(z.string()), error,
+    available: z.boolean().optional(), unavailableReason: z.string().optional(), platform: z.string().optional(),
+    fallbackScheduler: fallbackSchedulerSchema.optional(),
   }),
 });
 export const evolverLogsRpc = defineRpc({
@@ -363,6 +378,8 @@ export const evolverStatusRpc = defineRpc({
     projects: z.array(evolverProjectOverviewSchema),
     remoteUrl: z.string().nullable().default(null),
     scheduler: schedulerHealthSchema.nullable().default(null),
+    fallbackScheduler: fallbackSchedulerSchema.optional(),
+    hostname: z.string().optional(),
     schedule: scheduleSchema.nullable().default(null),
     rollbackTags: z.array(z.string()).default([]),
     recentRunCount: z.number().int().default(0),

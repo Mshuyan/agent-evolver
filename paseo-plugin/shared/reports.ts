@@ -11,6 +11,7 @@ function idTime(id: string): number {
   return Number.isFinite(date.getTime()) && date.toISOString() === iso ? date.getTime() : NaN;
 }
 export const reportIdSchema = z.string().refine((id) => Number.isFinite(idTime(id)), "无效的报告编号");
+export const reportHostSchema = z.string().trim().min(1).max(128).regex(/^[^\x00-\x1f\x7f]+$/);
 export const compareReportIds = (a: string, b: string) => idTime(a) - idTime(b) || a.localeCompare(b);
 
 export const reportOutcomeSchema = z.enum(["published", "review_pending", "no_change", "failed", "rolled_back"]);

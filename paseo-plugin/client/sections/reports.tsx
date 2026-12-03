@@ -6,6 +6,7 @@ import { View } from "react-native";
 import { compareReportIds, evolverReportsRpc, reportOutcomeSchema, type ReportMetadata, type ReportOutcome } from "../../shared/reports.ts";
 import type { EvolverSettingsValues } from "../../shared/settings.ts";
 import { REPORTS_MIN_CORE, supportsReports } from "../../shared/version.ts";
+import { reportHostHint } from "../report-navigation.ts";
 import { ActionButton, ActionRow, FieldRow, formatTime, message, Pill, queryRoot, SelectRow, type Theme } from "./common.tsx";
 
 const outcomeLabels: Record<ReportOutcome, string> = {
@@ -85,7 +86,9 @@ export function ReportsSection({ host, theme, coreVersion, policy, disabled, sav
   </SettingsSection>;
 }
 
-export function ReportModal({ host, id, close, theme }: { host: string; id: string; close(): void; theme: Theme }) {
+export function ReportModal({ host, id, sourceHost, currentHostname, close, theme }: {
+  host: string; id: string; sourceHost?: string; currentHostname?: string; close(): void; theme: Theme;
+}) {
   const rpc = useRpc(evolverReportsRpc);
   const cache = useQueryClient();
   const { mutate, data, error, isPending } = useMutation({
@@ -98,12 +101,13 @@ export function ReportModal({ host, id, close, theme }: { host: string; id: stri
     onSuccess: () => { void cache.invalidateQueries({ queryKey: [...queryRoot(host), "reports"] }); },
   });
   useEffect(() => { mutate(id); }, [id, mutate]);
+  const hostHint = error ? reportHostHint(message(error), sourceHost, currentHostname) : undefined;
   return <Modal title="进化报告" open onOpenChange={(open) => { if (!open) close(); }}>
     <Modal.Content>
       <SettingsCard>
         {data ? <View style={{ padding: 16 }}><Markdown>{data.markdown}</Markdown></View>
-          : <SettingsRow label={error ? "无法打开报告" : "读取中…"} error={error ? message(error) : undefined} />}
-        {error && <ActionRow label="可选操作" actionLabel="重新加载" disabled={isPending} onPress={() => mutate(id)} theme={theme} />}
+          : <SettingsRow label={error ? "无法打开报告" : "读取中…"} hint={hostHint} error={error && !hostHint ? message(error) : undefined} />}
+        {error && !hostHint && <ActionRow label="可选操作" actionLabel="重新加载" disabled={isPending} onPress={() => mutate(id)} theme={theme} />}
       </SettingsCard>
     </Modal.Content>
   </Modal>;

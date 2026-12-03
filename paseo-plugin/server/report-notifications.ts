@@ -1,13 +1,15 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { compareReportIds, reportOutcomeSchema, type ReportMetadata, type ReportOutcome, type ReportState } from "../shared/reports.ts";
+import { compareReportIds, reportHostSchema, reportOutcomeSchema, type ReportMetadata, type ReportOutcome, type ReportState } from "../shared/reports.ts";
 import type { EvolverSettingsValues } from "../shared/settings.ts";
 import { cleanDetail } from "./core-lifecycle.ts";
 import { newestReportFileId, newestReportId } from "./reports.ts";
 
 export type ReportNotificationDeps = {
   policy: EvolverSettingsValues["reportNotify"];
+  hostname?: string;
   list(): Promise<ReportMetadata[]>;
   readState(): ReportState | null;
   advance(patch: Partial<ReportState>, initialNotified: string | null): void;
@@ -46,7 +48,9 @@ export async function pollReportNotifications(deps: ReportNotificationDeps, acti
     const body = (selected.length === 1 ? notificationSummary(item)
       : ["过去 " + selected.length + " 次进化：" + parts.join("、") + "。",
         ...selected.sort((a, b) => compareReportIds(b.id, a.id)).map(notificationSummary)].join("\n")).slice(0, 300);
-    const result = await deps.send({ title: "新的进化报告", body, key: reportId, data: { reportId } });
+    // At most 128 UTF-16 units for the hostname plus a validated report ID fits well under the 1024-byte data limit.
+    const host = reportHostSchema.safeParse((deps.hostname ?? os.hostname()).replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 128)).data ?? "未知主机";
+    const result = await deps.send({ title: "【" + host + "】新的进化报告", body, key: reportId, data: { reportId, host } });
     if (!active()) return;
     if (result.status === "rate_limited") return "rate_limited";
   }

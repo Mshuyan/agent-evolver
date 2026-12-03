@@ -77,6 +77,63 @@ test("auto selects systemd with a recovered user bus and still reports unavailab
   assert.equal(checkSchedulerHealth(config, opts).ok, false);
 });
 
+test("systemd installation enables linger only when needed and reports failures without blocking", (t) => {
+  const { paths, config, cliEntryPath } = fixture(t);
+  for (const scenario of ["enable", "denied", "already"] as const) {
+    let enabled = scenario === "already";
+    const calls: string[][] = [];
+    const opts = {
+      platform: "linux" as const, backend: "systemd" as const, paths, cliEntryPath,
+      systemdUserDir: path.join(paths.homeDir, scenario),
+      systemctlExec: (args: string[]) => args[0] === "is-enabled" ? "enabled" : "",
+      loginctlUser: "fixture-user",
+      loginctlExec(args: string[]) {
+        calls.push(args);
+        if (args[0] === "show-user") return enabled ? "Linger=yes\n" : "Linger=no\n";
+        if (scenario === "denied") throw new Error("polkit denied");
+        enabled = true;
+        return "";
+      },
+    };
+    const result = installScheduler(config, paths, opts);
+    assert.equal(result.backend, "systemd");
+    assert.deepEqual(calls, [
+      ["show-user", "fixture-user", "-p", "Linger"],
+      ...(scenario === "already" ? [] : [["enable-linger", "fixture-user"]]),
+    ]);
+    if (scenario === "denied") assert.match(result.warnings.join("\n"), /未开启 linger.*sudo loginctl enable-linger fixture-user/);
+    else assert.deepEqual(result.warnings, []);
+    calls.length = 0;
+    assert.ok(checkSchedulerHealth(config, opts).details.includes("systemd linger：" + (enabled ? "已开启" : "未开启")));
+    assert.deepEqual(calls, [["show-user", "fixture-user", "-p", "Linger"]]);
+  }
+});
+
+test("scheduler health distinguishes an available but empty backend from all backends unavailable", (t) => {
+  const { paths, config } = fixture(t);
+  let bus = true;
+  const opts = {
+    paths, platform: "linux" as const,
+    systemctlExec(args: string[]) {
+      assert.equal(args[0], "list-timers");
+      if (!bus) throw new Error("user bus unavailable");
+      return "";
+    },
+    crontabRead() { throw new Error("crontab missing"); },
+  };
+  const paused = checkSchedulerHealth(config, opts);
+  assert.equal(paused.backend, "none");
+  assert.equal(paused.available, true);
+  assert.equal(paused.ok, false);
+  assert.equal(paused.unavailableReason, undefined);
+  bus = false;
+  const missing = checkSchedulerHealth(config, opts);
+  assert.equal(missing.backend, "none");
+  assert.equal(missing.platform, "linux");
+  assert.equal(missing.available, false);
+  assert.match(missing.unavailableReason ?? "", /systemd.*user bus unavailable.*cron.*crontab missing/);
+});
+
 const sync = "\\AgentEvolver\\Sync";
 const daily = "\\AgentEvolver\\EvolveDaily";
 const weekly = "\\AgentEvolver\\EvolveWeekly";

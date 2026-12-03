@@ -129,7 +129,8 @@ export function MaintenanceTab({ host, theme, status, pluginSettings }: {
 
   return <>
     <CoreSection host={host} status={status} disabled={!ready || saving} theme={theme} />
-    {status?.cliPath && <SchedulerSection host={host} cliReady theme={theme} />}
+    {status?.cliPath && <SchedulerSection host={host} cliReady theme={theme}
+      fallback={{ enabled: ready ? settings.values.fallbackScheduler : undefined, saving, save: (fallbackScheduler) => save({ fallbackScheduler }) }} />}
     {ready ? <>
       <SettingsSection title="对话 AI 工具">
         <SettingsCard>

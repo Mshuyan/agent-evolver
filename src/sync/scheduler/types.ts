@@ -18,6 +18,8 @@ export interface SchedulerOptions {
   /** Allow default host scheduler executors even when using an isolated home. */
   allowHostSchedulerInSandbox?: boolean;
   systemctlExec?: (args: string[]) => string;
+  loginctlExec?: (args: string[]) => string;
+  loginctlUser?: string;
   crontabRead?: () => string;
   crontabWrite?: (content: string) => void;
   /** Override ~/Library/LaunchAgents (unit tests). */
@@ -52,6 +54,9 @@ export interface SchedulerHealthReport {
   ok: boolean;
   backend: SchedulerBackend;
   details: string[];
+  available?: boolean;
+  unavailableReason?: string;
+  platform?: NodeJS.Platform;
 }
 
 export type ActiveSchedulerBackend = Exclude<SchedulerBackend, "none">;
@@ -73,5 +78,7 @@ export interface SchedulerAdapter {
     warnings: string[],
   ): SchedulerResult;
   uninstall(context: SchedulerHostContext, result: SchedulerUninstallResult): void;
+  /** Check access to the backend without creating, enabling, or removing anything. */
+  probe(context: SchedulerHostContext): void;
   inspect(config: EvolverConfig, context: SchedulerHostContext, details: string[]): SchedulerHealthReport | null;
 }

@@ -1,5 +1,6 @@
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { useQuery } from "@tanstack/react-query";
+import { SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { View } from "react-native";
 import { evolverConfigGetRpc, evolverStatusRpc } from "../shared/contracts.ts";
@@ -8,7 +9,8 @@ import { message, queryRoot, TabBar, type TopTab } from "./sections/common.tsx";
 import { Overview } from "./sections/overview.tsx";
 import { ApplyStageTab, EvolveStageTab, MaintenanceTab, useEvolverPluginSettings } from "./sections/plugin-settings.tsx";
 import { ReportModal } from "./sections/reports.tsx";
-import { consumeReportOpen, pendingReport, subscribeReportOpen } from "./report-navigation.ts";
+import { consumeReportOpen, pendingReport, subscribeReportOpen, type ReportOpenRequest } from "./report-navigation.ts";
+import { consumeSyncFeedback, pendingSyncFeedback, subscribeSyncFeedback, type SyncFeedback } from "./sync-navigation.ts";
 
 const tabs: readonly { id: TopTab; title: string }[] = [
   { id: "overview", title: "概览" },
@@ -24,15 +26,26 @@ export function EvolverSettingsScreen(props: PluginSurfaceProps) {
 function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
   const [tab, setTab] = useState<TopTab>("overview");
   const [report, setReport] = useState<
-    string | null
+    ReportOpenRequest | null
   >(null);
+  const [syncResult, setSyncResult] = useState<SyncFeedback | null>(null);
+  const cache = useQueryClient();
   const requested = useSyncExternalStore(subscribeReportOpen, pendingReport, pendingReport);
   useEffect(() => {
     if (requested && consumeReportOpen(requested)) {
       setTab("overview");
-      setReport(requested.id);
+      setReport(requested);
     }
   }, [requested]);
+  const requestedSync = useSyncExternalStore(subscribeSyncFeedback, pendingSyncFeedback, pendingSyncFeedback);
+  useEffect(() => {
+    if (requestedSync && consumeSyncFeedback(requestedSync)) {
+      setTab("overview");
+      setSyncResult(requestedSync);
+      void cache.invalidateQueries({ queryKey: queryRoot(host.id) });
+    }
+  }, [requestedSync, cache, host.id]);
+  const openReport = (id: string) => setReport({ id });
   const readStatus = useRpc(evolverStatusRpc);
   const readConfig = useRpc(evolverConfigGetRpc);
   const pluginSettings = useEvolverPluginSettings(host.id);
@@ -67,15 +80,21 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
       <TabBar items={tabs} value={tab} onChange={setTab} theme={theme} compact={layout.compact} />
     </View>
     <View style={{ display: tab === "overview" ? "flex" : "none" }} accessibilityElementsHidden={tab !== "overview"}>
+      {syncResult && <SettingsSection title="方法论同步">
+        <SettingsCard>
+          {syncResult.ok ? <SettingsRow label={syncResult.message} /> : <SettingsRow label="同步失败" error={syncResult.message} />}
+        </SettingsCard>
+      </SettingsSection>}
       <Overview host={host.id} active={tab === "overview"} theme={theme} status={status.data} loading={status.isFetching}
         error={status.error ? message(status.error) : undefined}
-        refresh={() => { void status.refetch(); }} openTab={setTab} openReport={setReport} />
+        refresh={() => { void status.refetch(); }} openTab={setTab} openReport={openReport} />
     </View>
     {tab === "evolve" && <EvolveStageTab {...stage} providerCatalog={config.data?.providerCatalog} workspaces={config.data?.workspaces ?? []}
-      pluginSettings={pluginSettings} openReport={setReport} />}
+      pluginSettings={pluginSettings} openReport={openReport} />}
     {tab === "apply" && <ApplyStageTab {...stage} />}
     {tab === "maintenance" && <MaintenanceTab host={host.id} theme={theme} status={status.data} pluginSettings={pluginSettings} />}
     {report && supportsReports(status.data?.coreVersion) &&
-      <ReportModal key={report} host={host.id} id={report} close={() => setReport(null)} theme={theme} />}
+      <ReportModal key={report.id} host={host.id} id={report.id} sourceHost={report.host}
+        currentHostname={status.data?.hostname} close={() => setReport(null)} theme={theme} />}
   </View>;
 }

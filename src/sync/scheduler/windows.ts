@@ -240,6 +240,9 @@ function installWindowsTask(
 export const windowsAdapter = {
   backend: "windows-task",
   install: installWindowsTask,
+  probe({ paths, opts }) {
+    requireExecutor(opts?.schtasksExec, defaultSchtasks, paths, opts, "schtasks")(["/Query", "/FO", "CSV", "/NH"]);
+  },
   uninstall({ paths, opts, platform, allowHost }, { removedTasks }) {
     const schtasks = opts?.schtasksExec ?? (allowHost ? defaultSchtasks : undefined);
     if ((isWindows(platform) || Boolean(opts?.schtasksExec)) && schtasks) {

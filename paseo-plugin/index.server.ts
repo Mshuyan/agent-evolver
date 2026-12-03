@@ -1,4 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import fs from "node:fs";
+import os from "node:os";
 import {
   createEvolverTools,
   EVOLVER_TOOLS_HINT,
@@ -50,7 +52,8 @@ import { pluginVersion, supportsReports } from "./shared/version.ts";
 import { advanceReportState, listEvolverReports, manageEvolverReports, readReportState, reportDirectory } from "./server/reports.ts";
 import { startReportWatching } from "./server/report-notifications.ts";
 import { autoUpgradeManagedCore, cleanDetail } from "./server/core-lifecycle.ts";
-import { detectCoreVersion, resolveDataHome } from "./server/cli-process.ts";
+import { detectCoreVersion, resolveDataHome, runCliQuiet } from "./server/cli-process.ts";
+import { createFallbackScheduler } from "./server/fallback-scheduler.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(evolverSettings);
@@ -101,8 +104,65 @@ export default function contribute(server: PluginServerContext) {
       },
     };
   }) : undefined;
-  const unsubscribeSettings = settings.subscribe?.(() => reports?.rebind());
   const evolution = createEvolutionSession(undefined, () => reports?.check());
+  let watchedConfig: { home: string; watch: fs.FSWatcher } | undefined;
+  function watchSchedule(home?: string) {
+    if (watchedConfig?.home === home) return;
+    watchedConfig?.watch.close();
+    watchedConfig = undefined;
+    if (!home || disposed) return;
+    try {
+      const watch = fs.watch(home, { persistent: false }, (_event, file) => {
+        if (file === "config.json" || file === null) void fallback.refresh();
+      });
+      watchedConfig = { home, watch };
+      watch.on("error", () => { if (watchedConfig?.watch === watch) watchSchedule(); });
+    } catch { /* Every scheduled wake still re-reads the current config. */ }
+  }
+  const fallback = createFallbackScheduler(async (signal) => {
+    let values = await readValues();
+    if (!values.fallbackScheduler) {
+      watchSchedule();
+      return { enabled: false };
+    }
+    await startupUpgrade;
+    if (signal.aborted) return { enabled: false };
+    values = await readValues();
+    if (!values.fallbackScheduler) {
+      watchSchedule();
+      return { enabled: false };
+    }
+    const opts = { cliPath: values.cliPath, evolverHome: values.evolverHome, signal, trigger: "scheduler" as const };
+    const home = resolveDataHome(values.evolverHome);
+    watchSchedule(home);
+    const scheduler = await manageEvolverScheduler({ action: "status" }, opts);
+    return {
+      enabled: true,
+      available: scheduler.ok ? scheduler.available : undefined,
+      installed: scheduler.backend !== "none",
+      schedule: scheduler.schedule ?? undefined,
+      identity: home + "\0" + values.cliPath,
+      reason: scheduler.error ?? undefined,
+      async run(task, runSignal) {
+        if (runSignal.aborted || disposed) return { ok: false, message: "任务已取消" };
+        if (task === "sync") {
+          try {
+            await runCliQuiet(["sync", "--quiet", "--trigger", "scheduler"], { ...opts, timeoutMs: 900_000, signal: runSignal });
+            return { ok: true, message: "定时同步已完成" };
+          } catch (error) {
+            return { ok: false, message: cleanDetail(error instanceof Error ? error.message : String(error)) };
+          }
+        }
+        // The timer already runs off-RPC. Wait here for the result and reuse the session's completion hook.
+        const result = await evolution.invoke({ mode: task }, { ...opts, signal: runSignal });
+        return { ok: result.ok, message: cleanDetail(result.error ?? result.summary) };
+      },
+    };
+  });
+  const unsubscribeSettings = settings.subscribe?.((state) => {
+    reports?.rebind();
+    if ((state.status === "ready" && state.values.fallbackScheduler) || fallback.status().enabled) void fallback.refresh();
+  });
 
   function setUpgrade(state: CoreAutoUpgrade) {
     if (disposed) return;
@@ -129,7 +189,8 @@ export default function contribute(server: PluginServerContext) {
   const cancelStartupCheck = scheduleStartupUpdateCheck({
     readOptions: async () => {
       await startupUpgrade;
-      const { cliPath, evolverHome } = await requireValues();
+      const { cliPath, evolverHome, fallbackScheduler } = await requireValues();
+      if (fallbackScheduler && !fallback.status().enabled) void fallback.refresh();
       return { cliPath, evolverHome };
     },
   });
@@ -151,7 +212,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(evolverStatusRpc, async (input) => {
     const values = await readValues();
     const status = await getEvolverStatus({ cliPath: values.cliPath, evolverHome: values.evolverHome, includeScheduler: input.includeScheduler });
-    return { ...status, coreAutoUpgrade: autoHome === undefined || autoHome === status.evolverHome ? autoUpgrade : undefined };
+    return { ...status, hostname: os.hostname(), fallbackScheduler: fallback.status(),
+      coreAutoUpgrade: autoHome === undefined || autoHome === status.evolverHome ? autoUpgrade : undefined };
   });
 
   server.handle(evolverSyncRpc, async (input) => {
@@ -170,13 +232,22 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(evolverConfigGetRpc, async (_input, { paseo }) => getEvolverConfig(await readValues(), paseo));
-  server.handle(evolverConfigSaveRpc, async (input) => saveEvolverConfig(input, await requireValues()));
+  server.handle(evolverConfigSaveRpc, async (input) => {
+    const values = await requireValues();
+    const result = await saveEvolverConfig(input, values);
+    if (result.ok && input.patch.schedule && values.fallbackScheduler) await fallback.refresh();
+    return result;
+  });
   server.handle(evolverSubscribeRpc, async (input) => subscribeEvolverPack(input, await requireValues()));
   server.handle(evolverEvolveRpc, async (input) => evolution.invoke(input, await requireValues()));
   server.handle(evolverRollbackRpc, async (input) => runEvolverRollback(input, await requireValues()));
   server.handle(evolverDoctorRpc, async () => runEvolverDoctor(await readValues()));
-  server.handle(evolverSchedulerRpc, async (input) => manageEvolverScheduler(input,
-    await (input.action === "status" ? readValues() : requireValues())));
+  server.handle(evolverSchedulerRpc, async (input) => {
+    const values = await (input.action === "status" ? readValues() : requireValues());
+    const result = await manageEvolverScheduler(input, values);
+    if (input.action !== "status" && values.fallbackScheduler) await fallback.refresh();
+    return { ...result, fallbackScheduler: fallback.status() };
+  });
   server.handle(evolverLogsRpc, async (input) => getEvolverLogs(input, await readValues()));
   server.handle(evolverReportsRpc, async (input) => {
     const result = await manageEvolverReports(input, await (input.action === "list" ? readValues() : requireValues()));
@@ -205,6 +276,8 @@ export default function contribute(server: PluginServerContext) {
     clearTimeout(upgradeTimer);
     finishStartup();
     unsubscribeSettings?.();
+    fallback.dispose();
+    watchSchedule();
     reports?.dispose();
     lifecycleAbort.abort();
     evolution.dispose();

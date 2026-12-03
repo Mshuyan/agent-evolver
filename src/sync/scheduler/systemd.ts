@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { EvolverPaths } from "../../paths.js";
 import type { EvolverConfig } from "../../types.js";
 import { ensureDir, writeFileAtomic } from "../../utils/fs.js";
 import { toPosixSlashes } from "../../utils/platform.js";
-import { DEFAULT_EXEC_TIMEOUT_MS, DOW_NAMES, SCHEDULER_TRIGGER, errMessage, isValidIanaTimeZone, pad2, requireExecutor, restoreSchedulerFile, schedulerRollback, snapshotSchedulerFiles } from "./shared.js";
+import { DEFAULT_EXEC_TIMEOUT_MS, DOW_NAMES, SCHEDULER_TRIGGER, allowHostScheduler, errMessage, isValidIanaTimeZone, pad2, requireExecutor, restoreSchedulerFile, schedulerRollback, snapshotSchedulerFiles } from "./shared.js";
 import type { SchedulerAdapter, SchedulerOptions, SchedulerResult } from "./types.js";
 
 const UNIT_NAMES = [
@@ -49,6 +50,40 @@ function defaultSystemctl(args: string[]): string {
     stdio: ["ignore", "pipe", "pipe"],
     env: systemdUserEnvironment(),
   });
+}
+
+function defaultLoginctl(args: string[]): string {
+  return execFileSync("loginctl", args, {
+    encoding: "utf8", timeout: DEFAULT_EXEC_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"], env: systemdUserEnvironment(),
+  });
+}
+
+function readLinger(paths: EvolverPaths, opts?: SchedulerOptions, enable = false, warnings?: string[]): string | null {
+  if ((opts?.platform ?? process.platform) !== "linux") return null;
+  const loginctl = opts?.loginctlExec ??
+    (process.platform === "linux" && !opts?.systemctlExec && allowHostScheduler(paths, opts) ? defaultLoginctl : undefined);
+  if (!loginctl) return null;
+  let user = opts?.loginctlUser;
+  let state = "无法确认";
+  try {
+    user ??= os.userInfo().username;
+    if (!/^[a-zA-Z0-9_.][a-zA-Z0-9_.$@\\-]*$/.test(user)) throw new Error("无法验证当前用户名");
+    const raw = loginctl(["show-user", user, "-p", "Linger"]).trim();
+    if (raw === "Linger=yes") return "已开启";
+    if (raw === "Linger=no") {
+      state = "未开启";
+      if (enable) {
+        loginctl(["enable-linger", user]);
+        return "已开启";
+      }
+    }
+  } catch { /* Installation is already complete. Linger is optional. */ }
+  if (enable) {
+    const safeUser = user && /^[a-zA-Z0-9_.][a-zA-Z0-9_.-]*$/.test(user) ? user : "<用户名>";
+    const effect = state === "未开启" ? "未开启 linger，定时任务只在你登录期间运行" : "未确认已开启 linger，定时任务可能只在你登录期间运行";
+    warnings?.push(effect + "；可执行 sudo loginctl enable-linger " + safeUser + " 开启。");
+  }
+  return state;
 }
 
 /** Convert a minute/hour cron field to its systemd calendar component. */
@@ -377,12 +412,16 @@ function installSystemd(
   }
 
   warnings.push(...unitWarnings);
+  if (!refresh) readLinger(paths, opts, true, warnings);
   return { backend: "systemd", filesWritten, cronLines: [], warnings };
 }
 
 export const systemdAdapter = {
   backend: "systemd",
   install: installSystemd,
+  probe({ paths, opts }) {
+    requireExecutor(opts?.systemctlExec, defaultSystemctl, paths, opts, "systemctl")(["list-timers", "--all", "--no-pager", "--no-legend"]);
+  },
   uninstall({ paths, opts, allowHost }, { removedUnitFiles }) {
     const systemctl = opts?.systemctlExec ?? (allowHost ? defaultSystemctl : undefined);
     const dir = systemdUserDir(paths, opts);
@@ -407,6 +446,8 @@ export const systemdAdapter = {
     }
   },
   inspect(_config, { paths, opts, allowHost }, details) {
+    const linger = readLinger(paths, opts);
+    if (linger) details.push("systemd linger：" + linger);
     const dir = systemdUserDir(paths, opts);
     const expected = UNIT_NAMES.flatMap((n) => [
       path.join(dir, `${n}.service`),

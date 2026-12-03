@@ -235,9 +235,17 @@ export function resolveCliInvocation(args: string[], opts: EvolverBridgeOptions)
   return { command, argv, entry: resolution.entry, launchedEntry: shim?.entry ?? resolution.entry, windowsVerbatimArguments: useCmd };
 }
 
-export async function runCliJson<T = unknown>(args: string[], opts: EvolverBridgeOptions = {}): Promise<T> {
+export function runCliJson<T = unknown>(args: string[], opts: EvolverBridgeOptions = {}): Promise<T> {
+  return runCli(args, opts, (stdout) => JSON.parse(stdout) as T);
+}
+
+export function runCliQuiet(args: string[], opts: EvolverBridgeOptions = {}): Promise<void> {
+  return runCli(args, { ...opts, allowNonZeroJson: false }, () => {});
+}
+
+async function runCli<T>(args: string[], opts: EvolverBridgeOptions, decode: (stdout: string) => T): Promise<T> {
   const { command, argv, windowsVerbatimArguments } = resolveCliInvocation(args, opts);
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, AGENT_EVOLVER_TRIGGER: "paseo" };
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, AGENT_EVOLVER_TRIGGER: opts.trigger ?? "paseo" };
   if (opts.evolverHome?.trim() || process.env.AGENT_EVOLVER_HOME) childEnv.AGENT_EVOLVER_HOME = resolveDataHome(opts.evolverHome);
   return new Promise<T>((resolve, reject) => {
     execFile(command, argv, {
@@ -252,7 +260,7 @@ export async function runCliJson<T = unknown>(args: string[], opts: EvolverBridg
       const mayParse = !error || (opts.allowNonZeroJson && typeof error.code === "number" && !error.killed && !error.signal);
       if (mayParse) {
         try {
-          resolve(JSON.parse(stdout) as T);
+          resolve(decode(stdout));
           return;
         } catch {
           if (!error) {

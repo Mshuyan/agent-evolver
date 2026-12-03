@@ -137,20 +137,40 @@ export function checkSchedulerHealth(
   const context = { paths, opts, platform, allowHost };
   const requested = opts?.backend ?? "auto";
   const backends = requested === "auto" ? platformChain(platform) : [requested];
+  let installed: SchedulerHealthReport | undefined;
+  let installedAvailable = false;
+  let available = false;
+  const failures: string[] = [];
   for (const backend of backends) {
     if (backend === "none") continue;
+    const adapter = getAdapter(backend);
+    if (!adapter) continue;
+    let report: SchedulerHealthReport | null = null;
     try {
-      const adapter = getAdapter(backend);
-      if (!adapter) throw new TypeError("inspectors[backend] is not a function");
-      const report = adapter.inspect(config, context, details);
-      if (report) return report;
+      report = adapter.inspect(config, context, details);
     } catch (err) {
       details.push(`scheduler inspection error: ${errMessage(err)}`);
     }
+    let usable = false;
+    try {
+      // For systemd is-enabled can work from disk even without a reachable user bus.
+      if (!report?.ok || backend === "systemd") adapter.probe(context);
+      usable = true;
+      available = true;
+    } catch (err) {
+      failures.push(backend + "：" + errMessage(err).split(/\r?\n/).slice(-2).join(" ").slice(0, 280));
+    }
+    if (report && (!installed || (!installedAvailable && usable))) {
+      installed = report;
+      installedAvailable = usable;
+    }
+    if (installedAvailable) break;
   }
 
-  details.push(
-    "No agent-evolver scheduler entries detected; periodic sync relies on session-start hooks or manual runs"
-  );
-  return { ok: false, backend: "none", details };
+  if (!installed) details.push(available ? "定时后端可用，但没有安装 Agent Evolver 定时任务" : "本机没有可用的定时后端");
+  if (!available) details.push(...failures);
+  return {
+    ok: Boolean(installed?.ok && installedAvailable), backend: installed?.backend ?? "none", details, available, platform,
+    ...(!available ? { unavailableReason: failures.join("；") || "没有可用的系统定时后端" } : {}),
+  };
 }
