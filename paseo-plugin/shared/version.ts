@@ -1,4 +1,10 @@
-export const pluginVersion = "0.10.0";
+export const pluginVersion = "0.10.1";
+export const REPORTS_MIN_CORE = "0.10.0";
+
+export function supportsReports(version: string | null | undefined): boolean {
+  const compared = version ? compareSemver(version, REPORTS_MIN_CORE) : null;
+  return compared === 0 || compared === 1;
+}
 
 function parseSemver(value: string) {
   const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(value.trim());

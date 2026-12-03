@@ -11,7 +11,7 @@ type Response = z.infer<typeof evolverEvolveRpc.output>;
 const idle: Response = { ok: true, pending: false, summary: "", raw: null, error: null };
 
 /** Retain only the latest run in this plugin instance. No background polling on the server. */
-export function createEvolutionSession(run = runEvolverEvolve) {
+export function createEvolutionSession(run = runEvolverEvolve, onComplete: () => void = () => {}) {
   let active: AbortController | undefined;
   let latest: { home: string; response: Response } | undefined;
   let disposed = false;
@@ -33,6 +33,7 @@ export function createEvolutionSession(run = runEvolverEvolve) {
         const finished = { ...result, pending: false, runId };
         if (!disposed) latest = { home, response: finished };
         active = undefined;
+        if (!disposed) onComplete();
         return finished;
       };
       const execution = run(input, { ...opts, signal: controller.signal }).then(

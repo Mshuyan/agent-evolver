@@ -14,12 +14,40 @@ const UNIT_NAMES = [
   "agent-evolver-weekly",
 ] as const;
 
+interface SystemdRuntimeProbe {
+  platform: NodeJS.Platform;
+  uid: number | undefined;
+  stat(file: string): Pick<fs.Stats, "uid" | "isDirectory" | "isSocket">;
+}
+
+/** Paseo daemons may not inherit the user's login-session environment. */
+export function systemdUserEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  { platform, uid, stat }: SystemdRuntimeProbe = { platform: process.platform, uid: process.getuid?.(), stat: fs.lstatSync },
+): NodeJS.ProcessEnv {
+  if (platform !== "linux" || uid === undefined || !Number.isSafeInteger(uid) || uid < 0 || env.XDG_RUNTIME_DIR !== undefined) {
+    return env;
+  }
+  const runtime = "/run/user/" + uid;
+  const bus = runtime + "/bus";
+  try {
+    const dir = stat(runtime);
+    if (!dir.isDirectory() || dir.uid !== uid || !stat(bus).isSocket()) return env;
+  } catch { return env; }
+  return {
+    ...env,
+    XDG_RUNTIME_DIR: runtime,
+    ...(env.DBUS_SESSION_BUS_ADDRESS === undefined ? { DBUS_SESSION_BUS_ADDRESS: "unix:path=" + bus } : {}),
+  };
+}
+
 function defaultSystemctl(args: string[]): string {
   return execFileSync("systemctl", ["--user", ...args], {
     windowsHide: true,
     encoding: "utf8",
     timeout: DEFAULT_EXEC_TIMEOUT_MS,
     stdio: ["ignore", "pipe", "pipe"],
+    env: systemdUserEnvironment(),
   });
 }
 
@@ -261,6 +289,13 @@ function installSystemd(
 ): SchedulerResult {
   const systemctl = requireExecutor(opts?.systemctlExec, defaultSystemctl, paths, opts, "systemctl");
   const dir = systemdUserDir(paths, opts);
+  const refresh = opts?.refreshExisting === true;
+  const unitWarnings: string[] = [];
+  const units = buildSchedulerUnits(config, paths, cliEntryPath, unitWarnings)
+    .filter(({ name }) => !refresh || fs.existsSync(path.join(dir, name + ".timer")));
+  if (!units.length) return { backend: "systemd", filesWritten: [], cronLines: [], warnings };
+  const applicableWarnings = refresh ? unitWarnings.filter((warning) => units.some(({ name }) => warning.includes(name))) : [];
+  if (applicableWarnings.length) throw new Error(applicableWarnings.join("；"));
 
   // Probe availability unless the caller explicitly demanded systemd (tests
   // inject a mock executor and skip the probe).
@@ -269,8 +304,6 @@ function installSystemd(
   }
 
   ensureDir(dir);
-  const unitWarnings: string[] = [];
-  const units = buildSchedulerUnits(config, paths, cliEntryPath, unitWarnings);
   const definitions = units.flatMap((unit) => [
     { file: path.join(dir, unit.name + ".service"), contents: unit.service },
     { file: path.join(dir, unit.name + ".timer"), contents: unit.timer },
@@ -297,10 +330,18 @@ function installSystemd(
     systemctl(["daemon-reload"]);
     for (const timer of timers) {
       attempted.push(timer);
-      systemctl(["enable", "--now", timer]);
+      if (!refresh) systemctl(["enable", "--now", timer]);
+      else {
+        const original = states.get(timer)!;
+        if (original.active) systemctl(["restart", timer]);
+        if (systemdState(systemctl, "is-enabled", timer) !== original.enabled ||
+          (systemdState(systemctl, "is-active", timer) === "active") !== original.active) {
+          throw new Error("未能保留 systemd 任务的启停状态：" + timer);
+        }
+      }
     }
   } catch (err) {
-    schedulerRollback("systemctl --user enable failed", err, (attempt) => {
+    schedulerRollback(refresh ? "systemd 定时任务刷新失败" : "systemctl --user enable failed", err, (attempt) => {
       for (const timer of attempted) {
         const original = states.get(timer)!;
         attempt(() => {
@@ -310,6 +351,9 @@ function installSystemd(
         attempt(() => {
           const enabled = systemdState(systemctl, "is-enabled", timer);
           if (enabled === "enabled" && original.enabled !== "enabled") systemctl(["disable", timer]);
+          if (refresh && enabled === "enabled-runtime" && original.enabled !== "enabled-runtime") {
+            systemctl(["disable", "--runtime", timer]);
+          }
         });
       }
       for (const file of changed) attempt(() => restoreSchedulerFile(file, before.get(file)));
@@ -325,7 +369,8 @@ function installSystemd(
         }
         attempt(() => {
           const active = systemdState(systemctl, "is-active", timer) === "active";
-          if (active !== original.active) systemctl([original.active ? "start" : "stop", timer]);
+          if (refresh && original.active && active) systemctl(["restart", timer]);
+          else if (active !== original.active) systemctl([original.active ? "start" : "stop", timer]);
         });
       }
     });

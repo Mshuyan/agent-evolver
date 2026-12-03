@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { asString, readManifest } from "./bridge-fs.ts";
 import type { EvolverBridgeOptions } from "./types.ts";
 
 const JS = /\.[cm]?js$/i;
@@ -39,6 +40,28 @@ export function resolveDataHome(override?: string): string {
 export type CliResolution =
   | { ok: true; entry: string; kind: "js" | "bin"; nodeExecPath?: string }
   | { ok: false; error: string };
+
+/** Resolve the selected CLI's version from disk without starting a process. */
+export function coreVersion(home: string, cli: CliResolution): string | null {
+  if (!cli.ok) return null;
+  const cliEntry = unwrapWindowsCmdShim(cli.entry)?.entry ?? cli.entry;
+  let entry = cliEntry;
+  try { entry = fs.realpathSync(cliEntry); } catch { /* The CLI may have disappeared. */ }
+  const runtime = readRuntime(home);
+  if (runtime?.packageVersion) {
+    let recordedEntry = path.resolve(runtime.cliEntryPath);
+    try { recordedEntry = fs.realpathSync(recordedEntry); } catch { /* Stale runtime metadata. */ }
+    if (!path.relative(recordedEntry, entry)) return runtime.packageVersion;
+  }
+  const dir = path.dirname(entry);
+  return asString(readManifest(path.join(dir, "package.json"))?.version) ??
+    asString(readManifest(path.join(dir, "..", "package.json"))?.version);
+}
+
+export function detectCoreVersion(opts: EvolverBridgeOptions): string | null {
+  const home = resolveDataHome(opts.evolverHome);
+  return coreVersion(home, resolveCliEntry(opts.cliPath, { evolverHome: home }));
+}
 
 function env(key: string, windows: boolean): string | undefined {
   if (!windows) return process.env[key];

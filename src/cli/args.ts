@@ -94,7 +94,7 @@ Commands:
        [--project <dir>] [--quiet] [--force] [--dry-run]
   recovery list [--json]             List local rule pack recovery snapshots
   recovery restore <id>              Replay a saved rule pack and sync it
-  scheduler <status|install|uninstall> [--backend auto|systemd|cron|launchd|windows-task]
+  scheduler <status|install|refresh-existing|uninstall> [--backend auto|systemd|cron|launchd|windows-task]
   logs [--limit <n>] [--command <cmd>] [--status <status>] [--trigger <trigger>]
   report [--list | --id <id>] [--limit <n>] [--json]  View evolution reports (last 30 days)
   review list                        List pending global pack reviews

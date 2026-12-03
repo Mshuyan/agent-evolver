@@ -11,6 +11,8 @@ export interface SchedulerOptions {
    * reporting a false success.
    */
   backend?: "auto" | SchedulerBackend;
+  /** Upgrade existing entries in place; never create missing schedules or enable paused ones. */
+  refreshExisting?: boolean;
   /** Override the detected OS platform (unit tests / cross-platform generation). */
   platform?: NodeJS.Platform;
   /** Allow default host scheduler executors even when using an isolated home. */

@@ -147,6 +147,14 @@ function restoreWindowsTask(schtasks: SchtasksExec, name: string, xml: string): 
   }
 }
 
+function taskEnabled(xml: string): boolean {
+  const settings = /<Settings\b[^>]*>([\s\S]*?)<\/Settings>/i.exec(xml)?.[1] ?? "";
+  const enabled = /<Enabled\b[^>]*>\s*([^<]*?)\s*<\/Enabled>/i.exec(settings)?.[1]?.toLowerCase();
+  if (enabled === undefined || enabled === "true" || enabled === "1") return true;
+  if (enabled === "false" || enabled === "0") return false;
+  throw new Error("无法确认 Windows 任务原有的启停状态");
+}
+
 function installWindowsTask(
   config: EvolverConfig,
   paths: EvolverPaths,
@@ -168,6 +176,17 @@ function installWindowsTask(
     if (xml) before.set(name, xml);
   }
   const legacy = legacyWindowsTasks(paths, schtasks);
+  const refresh = opts?.refreshExisting === true;
+  // A legacy task scoped to this home is already an entry. Update it in place in refresh mode.
+  const selected = refresh ? specs.flatMap((spec, i) => {
+    const legacyName = "\\AgentEvolver\\" + WINDOWS_TASK_LABELS[i];
+    return [
+      ...(before.has(spec.name) ? [spec] : []),
+      ...(legacy.has(legacyName) ? [{ ...spec, name: legacyName }] : []),
+    ];
+  }) : specs;
+  if (refresh) for (const [name, xml] of legacy) before.set(name, xml);
+  const originalStates = new Map(refresh ? selected.map((spec) => [spec.name, taskEnabled(before.get(spec.name)!)] as const) : []);
   const retiredLegacy: string[] = [];
   const customHome = windowsEvolverHome(paths) !== null;
   const homeArg = customHome ? ' --evolver-home "' + paths.evolverHome + '"' : "";
@@ -175,17 +194,24 @@ function installWindowsTask(
   const attempted: string[] = [];
   const localWarnings: string[] = [];
   try {
-    for (const name of legacy.keys()) {
+    for (const name of refresh ? [] : legacy.keys()) {
       retiredLegacy.push(name);
       schtasks(["/Delete", "/TN", name, "/F"]);
     }
-    for (const spec of specs) {
+    for (const spec of selected) {
       const schedule = windowsScheduleArgs(spec.cron, spec.name, spec.fallback);
+      if (refresh && schedule.warning) throw new Error(schedule.warning);
       if (schedule.warning) localWarnings.push(schedule.warning);
       const tr = '"' + process.execPath + '" "' + cliEntryPath + '" ' + spec.args + " " + SCHEDULER_TRIGGER.join(" ") + homeArg;
       attempted.push(spec.name);
       schtasks(["/Create", "/TN", spec.name, ...schedule.args, "/TR", tr, "/F"]);
       registered.push(spec.name);
+      if (refresh) {
+        const enabled = originalStates.get(spec.name)!;
+        if (!enabled) schtasks(["/Change", "/TN", spec.name, "/DISABLE"]);
+        const updated = snapshotWindowsTask(schtasks, spec.name);
+        if (!updated || taskEnabled(updated) !== enabled) throw new Error("未能恢复 Windows 任务的启停状态");
+      }
     }
   } catch (err) {
     schedulerRollback("schtasks /Create failed", err, (attempt) => {

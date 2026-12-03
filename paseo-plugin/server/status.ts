@@ -4,25 +4,9 @@ import { parseRetroName } from "./retro-names.ts";
 import path from "node:path";
 import { type EvolverProjectOverview, type EvolverStatusResult, runLogEntrySchema, scheduleSchema } from "../shared/contracts.ts";
 import { errorMessage, isRecord, asString, asStringArray, capText, isFile, readJsonSafe, readTextSafe, readManifest, readLooseConfig, resolveLocalRepo, readRegisteredProjects, normalizeProjectPath, projectManifestPath, listDateFiles, type LooseProject } from "./bridge-fs.ts";
-import { readRuntime, resolveCliEntry, resolveDataHome, unwrapWindowsCmdShim, type CliResolution } from "./cli-process.ts";
+import { coreVersion, resolveCliEntry, resolveDataHome } from "./cli-process.ts";
 import { manageEvolverScheduler } from "./control-plane.ts";
 import type { EvolverBridgeOptions } from "./types.ts";
-
-function coreVersion(home: string, cli: CliResolution): string | null {
-  if (!cli.ok) return null;
-  const cliEntry = unwrapWindowsCmdShim(cli.entry)?.entry ?? cli.entry;
-  let entry = cliEntry;
-  try { entry = fs.realpathSync(cliEntry); } catch { /* The CLI may have disappeared. */ }
-  const runtime = readRuntime(home);
-  if (runtime?.packageVersion) {
-    let recordedEntry = path.resolve(runtime.cliEntryPath);
-    try { recordedEntry = fs.realpathSync(recordedEntry); } catch { /* Stale runtime metadata. */ }
-    if (!path.relative(recordedEntry, entry)) return runtime.packageVersion;
-  }
-  const dir = path.dirname(entry);
-  return asString(readManifest(path.join(dir, "package.json"))?.version) ??
-    asString(readManifest(path.join(dir, "..", "package.json"))?.version);
-}
 
 function countProjectReviews(privateDir: string, id: string): number {
   // CLI project IDs are single, filesystem-safe segments. Do not follow a malformed ID out of projects/.

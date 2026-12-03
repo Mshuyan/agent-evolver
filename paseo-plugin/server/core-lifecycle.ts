@@ -7,16 +7,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import {
   evolverCoreInstallRpc, evolverCoreUninstallRpc,
-  type EvolverCoreInstallInput, type EvolverCoreInstallResult,
+  type CoreAutoUpgrade, type EvolverCoreInstallInput, type EvolverCoreInstallResult,
   type EvolverCoreUninstallInput, type EvolverCoreUninstallResult,
 } from "../shared/contracts.ts";
-import { compareSemver } from "../shared/version.ts";
+import { compareSemver, pluginVersion } from "../shared/version.ts";
 import { asString, asStringArray, capText, errorMessage, expandHome, isFile, isRecord, readLooseConfig, readManifest } from "./bridge-fs.ts";
-import { moduleDirs, resolveCliInvocation, resolveDataHome } from "./cli-process.ts";
+import { coreVersion, moduleDirs, resolveCliEntry, resolveCliInvocation, resolveDataHome, unwrapWindowsCmdShim } from "./cli-process.ts";
 import type { EvolverBridgeOptions } from "./types.ts";
 
 export interface EvolverCoreLifecycleOptions extends EvolverBridgeOptions {
   binDir?: string;
+  sourceModuleDirs?: readonly string[];
+  runSourceGit?: (args: string[]) => Promise<void>;
 }
 
 const REPOSITORY = "https://github.com/Mshuyan/agent-evolver.git";
@@ -39,8 +41,8 @@ function withLifecycleLock<T>(work: () => Promise<T>): Promise<T> {
   return operation;
 }
 
-function siblingScript(action: "install" | "uninstall"): string | undefined {
-  for (const dir of moduleDirs()) {
+function siblingScript(action: "install" | "uninstall", directories: readonly string[] = moduleDirs()): string | undefined {
+  for (const dir of directories) {
     for (let depth = 0; depth <= 4; depth++) {
       const root = path.resolve(dir, ...Array<string>(depth).fill(".."));
       const script = path.join(root, "scripts", action + ".mjs");
@@ -331,13 +333,14 @@ function childOutput(
           throw new Error(label + "未返回有效的 JSON 结果");
         }
         if (code === 0 && !spawnError) return;
-        throw new Error(label + "未完成（退出状态 " + String(spawnError?.code ?? code ?? "未知") + "）");
+        throw Object.assign(new Error(label + "未完成（退出状态 " + String(spawnError?.code ?? code ?? "未知") + "）"),
+          { exitCode: spawnError ? undefined : code });
       })().finally(cleanup).then(resolve, reject);
     });
   });
 }
 
-function cleanDetail(value: string, sources: (string | undefined)[] = []): string {
+export function cleanDetail(value: string, sources: (string | undefined)[] = []): string {
   const variants = new Set<string>();
   for (const source of sources) {
     if (!source || source.length < 3) continue;
@@ -375,6 +378,41 @@ function cleanDetail(value: string, sources: (string | undefined)[] = []): strin
   }).join("\n"), 800);
 }
 
+function runSourceGit(args: string[], opts: EvolverCoreLifecycleOptions): Promise<void> {
+  if (opts.signal?.aborted) return Promise.reject(new Error("已取消获取核心源码"));
+  return opts.runSourceGit ? opts.runSourceGit(args) : childOutput("git", args, opts, "获取核心安装源", false).then(() => {});
+}
+
+async function cloneReleaseSource(temp: string, opts: EvolverCoreLifecycleOptions, allowDefaultFallback: boolean) {
+  const tag = "v" + pluginVersion;
+  const tagged = path.join(temp, "release");
+  const unavailable = () => new Error("无法获取核心 " + tag + " 源码：标签不存在、网络不可用或未安装 Git。");
+  try {
+    await runSourceGit(["clone", "--depth", "1", "--branch", tag, "--", REPOSITORY, tagged], opts);
+    // --branch also accepts branch names. A tag checkout must be detached.
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(fs.readFileSync(path.join(tagged, ".git", "HEAD"), "utf8").trim())) {
+      throw new Error("核心源码未检出为发布标签");
+    }
+  } catch {
+    if (!allowDefaultFallback || opts.signal?.aborted) throw unavailable();
+    // Git uses exit 2 for no matching refs. Network/auth/spawn failures do not prove the tag is missing.
+    let missing = false;
+    try {
+      await runSourceGit(["ls-remote", "--exit-code", "--refs", "--", REPOSITORY, "refs/tags/" + tag], opts);
+    } catch (error) {
+      missing = isRecord(error) && error.exitCode === 2;
+    }
+    if (!missing || opts.signal?.aborted) throw unavailable();
+    const fallback = path.join(temp, "default");
+    await runSourceGit(["clone", "--depth", "1", "--", REPOSITORY, fallback], opts);
+    return fallback;
+  }
+  if (readManifest(path.join(tagged, "package.json"))?.version !== pluginVersion) {
+    throw new Error("核心 " + tag + " 源码的包版本与插件不一致。");
+  }
+  return tagged;
+}
+
 function installFailure(evolverHome: string, error: string): EvolverCoreInstallResult {
   return {
     ok: false, installedVersion: null, cliPath: null, evolverHome, coreDir: null, shimPath: null,
@@ -383,7 +421,64 @@ function installFailure(evolverHome: string, error: string): EvolverCoreInstallR
 }
 
 export function installOrUpdateCore(input: EvolverCoreInstallInput, opts: EvolverCoreLifecycleOptions = {}): Promise<EvolverCoreInstallResult> {
+  return withLifecycleLock(() => installCoreLocked(input, opts));
+}
+
+function upgradeState(state: CoreAutoUpgrade["state"], from: string | null, details: Pick<CoreAutoUpgrade, "reason" | "error"> = {}): CoreAutoUpgrade {
+  return { state, from, to: pluginVersion, ...details, at: new Date().toISOString() };
+}
+
+export function planCoreAutoUpgrade(facts: {
+  cliFound: boolean; managed: boolean; installed: string | null; sourceFound: boolean; sourceVersion: string | null; target: string;
+}) {
+  const order = facts.installed ? compareSemver(facts.installed, facts.target) : null;
+  const reason = !facts.cliFound ? "not-installed" : !facts.managed ? "unmanaged" : order === null ? "unknown-version" :
+    order === 0 ? "current" : order === 1 ? "newer" : null;
+  const source: "sibling" | "tag" = facts.sourceFound && facts.sourceVersion === facts.target ? "sibling" : "tag";
+  return reason ? { upgrade: false as const, reason } : { upgrade: true as const, source };
+}
+
+export function autoUpgradeManagedCore(opts: EvolverCoreLifecycleOptions, onState: (state: CoreAutoUpgrade) => void): Promise<EvolverCoreInstallResult> {
   return withLifecycleLock(async () => {
+    const home = resolveDataHome(opts.evolverHome);
+    let installed: string | null = null;
+    try {
+      if (opts.signal?.aborted) return installFailure(home, "插件已停止");
+      const cli = resolveCliEntry(opts.cliPath, { evolverHome: home });
+      const owner = managedInstall(home);
+      const managed = Boolean(owner?.installId && cli.ok && isFile(owner.cli) &&
+        samePath(fs.realpathSync(unwrapWindowsCmdShim(cli.entry)?.entry ?? cli.entry), fs.realpathSync(owner.cli)) &&
+        relativeTo(fs.realpathSync(owner.core), fs.realpathSync(owner.cli)));
+      installed = owner && managed ? asString(readManifest(path.join(owner.core, "package.json"))?.version) : coreVersion(home, cli);
+      const script = siblingScript("install", opts.sourceModuleDirs);
+      const source = script ? path.dirname(path.dirname(script)) : undefined;
+      const plan = planCoreAutoUpgrade({
+        cliFound: cli.ok, managed, installed, sourceFound: Boolean(source),
+        sourceVersion: source ? asString(readManifest(path.join(source, "package.json"))?.version) : null, target: pluginVersion,
+      });
+      if (!plan.upgrade) {
+        onState(upgradeState("skipped", installed, { reason: plan.reason }));
+        return installFailure(home, "已跳过自动升级");
+      }
+      onState(upgradeState("running", installed));
+      const result = await installCoreLocked({
+        source: plan.source === "sibling" ? source : undefined,
+      }, opts, { installId: owner!.installId!, source: plan.source });
+      const ok = result.ok && result.installedVersion === pluginVersion;
+      const error = ok ? undefined : cleanDetail(result.error ?? "安装结果与插件版本不一致");
+      if (!opts.signal?.aborted) onState(upgradeState(ok ? "succeeded" : "failed", installed, { error }));
+      return ok ? result : { ...result, ok, error: error ?? null };
+    } catch (error) {
+      const detail = cleanDetail(errorMessage(error));
+      if (!opts.signal?.aborted) onState(upgradeState("failed", installed, { error: detail }));
+      return installFailure(home, detail);
+    }
+  });
+}
+
+async function installCoreLocked(
+  input: EvolverCoreInstallInput, opts: EvolverCoreLifecycleOptions, upgrade?: { installId: string; source: "sibling" | "tag" },
+): Promise<EvolverCoreInstallResult> {
     const evolverHome = resolveDataHome(opts.evolverHome);
     const source = input.source?.trim();
     const packUrl = input.packUrl?.trim();
@@ -400,14 +495,21 @@ export function installOrUpdateCore(input: EvolverCoreInstallInput, opts: Evolve
       const isRemote = source && (REMOTE_URL.test(source) || SCP_SOURCE.test(source));
       explicitSource = source && (isRemote ? source : expandHome(source));
       const explicitScript = explicitSource && !isRemote ? path.join(explicitSource, "scripts", "install.mjs") : undefined;
-      let script = source ? (explicitScript && isFile(explicitScript) ? explicitScript : undefined) : siblingScript("install");
+      let script = source ? (explicitScript && isFile(explicitScript) ? explicitScript : undefined) :
+        upgrade?.source === "tag" ? undefined : siblingScript("install", opts.sourceModuleDirs);
       if (!script) {
+        if (upgrade?.source === "sibling") throw new Error("当前插件检出目录没有可用的核心安装源");
         clone = fs.mkdtempSync(path.join(os.tmpdir(), "evolver-plugin-source-"));
-        await childOutput("git", ["clone", "--depth", "1", "--", explicitSource || REPOSITORY, clone], opts, "获取核心安装源", false);
-        script = path.join(clone, "scripts", "install.mjs");
+        if (explicitSource) {
+          repoSource = path.join(clone, "source");
+          await runSourceGit(["clone", "--depth", "1", "--", explicitSource, repoSource], opts);
+        } else {
+          repoSource = await cloneReleaseSource(clone, opts, !upgrade);
+        }
+        script = path.join(repoSource, "scripts", "install.mjs");
         if (!isFile(script)) throw new Error("核心安装源没有 scripts/install.mjs");
       }
-      repoSource = clone ?? explicitSource ?? path.dirname(path.dirname(script));
+      repoSource ??= explicitSource ?? path.dirname(path.dirname(script));
       if (!input.allowDowngrade) {
         const installed = asString(readManifest(path.join(evolverHome, "core", "package.json"))?.version);
         const candidate = asString(readManifest(path.join(repoSource, "package.json"))?.version);
@@ -416,6 +518,8 @@ export function installOrUpdateCore(input: EvolverCoreInstallInput, opts: Evolve
         }
       }
       const args = [script, "--json", "--yes", "--source", repoSource, "--evolver-home", evolverHome,
+        ...(upgrade ? ["--upgrade-install-id", upgrade.installId, "--upgrade-version", pluginVersion,
+          "--no-seed-pack", "--no-sync", "--no-shim"] : []),
         ...(packUrl ? ["--pack", packUrl] : []), ...(input.installScheduler === false ? ["--no-scheduler"] : []),
         ...(input.allowDowngrade === true ? ["--allow-downgrade"] : []),
         ...(input.force === true ? ["--force"] : []), ...(opts.binDir ? ["--bin-dir", opts.binDir] : [])];
@@ -449,7 +553,6 @@ export function installOrUpdateCore(input: EvolverCoreInstallInput, opts: Evolve
       }
     }
     return result;
-  });
 }
 
 function uninstallFailure(error: string): EvolverCoreUninstallResult {

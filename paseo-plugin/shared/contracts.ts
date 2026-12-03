@@ -268,6 +268,7 @@ export const evolverCoreInstallRpc = defineRpc({
     source: z.string().optional(), packUrl: z.string().optional(),
     installScheduler: z.boolean().optional(), force: z.boolean().optional(),
     allowDowngrade: z.boolean().optional(),
+    retryAutoUpgrade: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(), installedVersion: error, cliPath: error, evolverHome: z.string(),
@@ -330,6 +331,13 @@ export type WorkspaceChoice = z.infer<typeof workspaceSchema>;
 export type ProjectDetails = z.infer<typeof projectDetailsSchema>;
 export type RunLogEntry = z.infer<typeof runLogEntrySchema>;
 
+export const coreAutoUpgradeSchema = z.object({
+  state: z.enum(["running", "succeeded", "failed", "skipped"]),
+  from: z.string().nullable(), to: z.string(), at: z.iso.datetime(),
+  reason: z.string().optional(), error: z.string().optional(),
+});
+export type CoreAutoUpgrade = z.infer<typeof coreAutoUpgradeSchema>;
+
 export const evolverStatusRpc = defineRpc({
   name: "evolver.status",
   input: z.object({ includeScheduler: z.boolean().optional() }).default({}),
@@ -339,6 +347,7 @@ export const evolverStatusRpc = defineRpc({
     cliPath: z.string().nullable(),
     coreVersion: z.string().nullable().optional(),
     managedCorePath: z.string().nullable().optional(),
+    coreAutoUpgrade: coreAutoUpgradeSchema.optional(),
     evolverHome: z.string(),
     packVersion: z.string().nullable(),
     lastSyncedAt: z.string().nullable(),

@@ -686,6 +686,28 @@ test("installer refuses a SemVer downgrade even with force, and allow-downgrade 
   assert.deepEqual(fs.readFileSync(f.configFile), before);
 });
 
+test("an upgrade verifies the core first and treats scheduler refresh warnings as non-fatal", (t) => {
+  const f = fixture(t);
+  const installed = json(f.script("install", "--no-scheduler", "--no-seed-pack", "--no-sync"));
+  const trace = path.join(f.root, "upgrade scheduler calls");
+  const source = prebuiltFixture(f.root, "upgraded core with scheduler warning", [
+    "import fs from 'node:fs';",
+    "const args = process.argv.slice(2);",
+    "fs.appendFileSync(" + JSON.stringify(trace) + ", JSON.stringify(args) + '\\n');",
+    "if (args[0] === 'init' && args.includes('--verify') && args.includes('--no-scheduler'))",
+    "  console.log(JSON.stringify({ok:true, doctor:{ok:true}, scheduler:'verification only'}));",
+    "else if (args[0] === 'scheduler' && args.includes('refresh-existing'))",
+    "  console.log(JSON.stringify({ok:true, backend:'none', warnings:['已有定时任务恢复失败，已回滚。']}));",
+    "else process.exitCode = 2;",
+  ].join("\n"), nextPatchVersion(installed.packageVersion));
+  const result = json(f.script("install", "--source", source, "--no-seed-pack", "--no-sync"));
+  assert.equal(result.ok, true);
+  assert.equal(result.packageVersion, nextPatchVersion(installed.packageVersion));
+  assert.equal(result.init.scheduler, "未更新定时任务，详见警告");
+  assert.ok(result.warnings.includes("已有定时任务恢复失败，已回滚。"));
+  assert.deepEqual(fs.readFileSync(trace, "utf8").trim().split("\n").map((line) => JSON.parse(line)[0]), ["init", "scheduler"]);
+});
+
 test("lifecycle lock serializes competing installers and recovers a dead owner and reaper", { timeout: 35_000 }, async (t) => {
   const f = fixture(t);
   const started = path.join(f.root, "first-init");

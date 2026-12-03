@@ -63,7 +63,7 @@ export function EvolveStageTab({ host, theme, status, config, providerCatalog, w
       <PublishSection config={config} host={host} theme={theme} />
     </> : <ConfigUnavailable title="进化设置" loading={configLoading} error={configError} refresh={refreshConfig} theme={theme} />}
     <EvolveScheduleSection host={host} cliReady={cliReady} theme={theme} />
-    <ReportsSection host={host} theme={theme} policy={settings.status === "ready" ? settings.values.reportNotify : undefined}
+    <ReportsSection host={host} theme={theme} coreVersion={status?.coreVersion} policy={settings.status === "ready" ? settings.values.reportNotify : undefined}
       disabled={settings.status !== "ready" || settings.saving} save={(reportNotify) => save({ reportNotify })} open={openReport} />
     <Projects host={host} theme={theme} cliReady={cliReady} defaultScope={status?.defaultScope} workspaces={workspaces} />
     <RecentRuns host={host} cliReady={cliReady} commands={evolveRunCommands} theme={theme} />

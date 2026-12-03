@@ -136,21 +136,34 @@ function installLaunchd(
 ): SchedulerResult {
   const launchctl = requireExecutor(opts?.launchctlExec, defaultLaunchctl, paths, opts, "launchctl");
   const dir = launchAgentsDir(paths, opts);
-  ensureDir(dir);
+  const refresh = opts?.refreshExisting === true;
 
-  const specs = [
+  const all = [
     { label: LAUNCHD_LABELS[0]!, args: ["sync", "--quiet"], cron: config.schedule.syncCron, fallbackInterval: 6 * 3600 },
     { label: LAUNCHD_LABELS[1]!, args: ["evolve", "--mode", "daily"], cron: config.schedule.dailyEvolveCron, fallbackInterval: 24 * 3600 },
     { label: LAUNCHD_LABELS[2]!, args: ["evolve", "--mode", "weekly"], cron: config.schedule.weeklyEvolveCron, fallbackInterval: 7 * 24 * 3600 },
   ];
+  const specs = refresh ? all.filter(({ label }) => fs.existsSync(path.join(dir, label + ".plist"))) : all;
+  if (!specs.length) {
+    if (refresh && all.some(({ label }) => launchJobLoaded(launchctl, label))) {
+      throw new Error("找不到已加载的 launchd 定时任务 plist，未更新");
+    }
+    return { backend: "launchd", filesWritten: [], cronLines: [], warnings };
+  }
+  if (refresh && all.some(({ label }) => !specs.some((spec) => spec.label === label) && launchJobLoaded(launchctl, label))) {
+    throw new Error("找不到已加载的 launchd 定时任务 plist，未更新");
+  }
+  ensureDir(dir);
 
   const filesWritten = specs.map(({ label }) => path.join(dir, label + ".plist"));
   const before = snapshotSchedulerFiles(filesWritten);
   const domain = "gui/" + (process.getuid?.() ?? 0);
+  const isDisabled = (overrides: string, label: string) =>
+    [...overrides.matchAll(/"([^"]+)"\s*=>\s*(true|false|disabled|enabled)\b/g)]
+      .some((match) => match[1] === label && /^(true|disabled)$/.test(match[2]!));
   const overrides = launchctl(["print-disabled", domain]);
   const states = specs.map(({ label }, i) => {
-    const disabled = [...overrides.matchAll(/"([^"]+)"\s*=>\s*(true|false|disabled|enabled)\b/g)]
-      .some((match) => match[1] === label && /^(true|disabled)$/.test(match[2]!));
+    const disabled = isDisabled(overrides, label);
     const loaded = launchJobLoaded(launchctl, label);
     if (loaded && before.get(filesWritten[i]!) === undefined) {
       throw new Error("Cannot restore loaded launchd job without its plist: " + label);
@@ -164,13 +177,21 @@ function installLaunchd(
     for (const [i, spec] of specs.entries()) {
       const file = filesWritten[i]!;
       const schedule = launchdScheduleXml(spec.cron, spec.fallbackInterval, spec.label);
+      if (refresh && schedule.warning) throw new Error(schedule.warning);
       if (schedule.warning) localWarnings.push(schedule.warning);
       const original = states[i]!;
       changed.push(i);
       if (original.loaded) launchctl(["unload", file]);
       writeFileAtomic(file, buildLaunchdPlist(spec.label, spec.args, config, paths, cliEntryPath, schedule.xml));
-      attemptedLoad.add(i);
-      launchctl(["load", ...(original.disabled ? ["-w"] : []), file]);
+      if (!refresh || original.loaded) {
+        attemptedLoad.add(i);
+        launchctl(["load", ...(original.disabled ? ["-w"] : []), file]);
+        if (refresh && original.disabled) launchctl(["disable", domain + "/" + spec.label]);
+      }
+      if (refresh && (launchJobLoaded(launchctl, spec.label) !== original.loaded ||
+        isDisabled(launchctl(["print-disabled", domain]), spec.label) !== original.disabled)) {
+        throw new Error("未能保留 launchd 定时任务的启停状态：" + spec.label);
+      }
     }
   } catch (err) {
     schedulerRollback("launchctl load failed", err, (attempt) => {
@@ -202,7 +223,14 @@ export const launchdAdapter = {
     const agentsDir = launchAgentsDir(paths, opts);
     for (const label of LAUNCHD_LABELS) {
       const f = path.join(agentsDir, `${label}.plist`);
-      if (!fs.existsSync(f)) continue;
+      if (!fs.existsSync(f)) {
+        try {
+          if (launchctl && launchJobLoaded(launchctl, label)) {
+            launchctl(["bootout", "gui/" + (process.getuid?.() ?? 0) + "/" + label]);
+          }
+        } catch { /* The job is absent or its state could not be confirmed. */ }
+        continue;
+      }
       try {
         launchctl?.(["unload", "-w", f]);
       } catch {

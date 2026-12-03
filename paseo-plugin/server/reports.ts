@@ -3,16 +3,18 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { z } from "zod";
 import {
-  compareReportIds, evolverReportsRpc, reportDocumentSchema, reportMetadataSchema, reportStateSchema,
+  compareReportIds, evolverReportsRpc, reportDocumentSchema, reportIdSchema, reportMetadataSchema, reportStateSchema,
   type ReportMetadata, type ReportState,
 } from "../shared/reports.ts";
-import { cliFlag, resolveDataHome, runCliJson } from "./cli-process.ts";
+import { cliFlag, detectCoreVersion, resolveDataHome, runCliJson } from "./cli-process.ts";
+import { REPORTS_MIN_CORE, supportsReports } from "../shared/version.ts";
 import type { EvolverBridgeOptions } from "./types.ts";
 
 type Input = z.infer<typeof evolverReportsRpc.input>;
 type Output = z.infer<typeof evolverReportsRpc.output>;
 
 const EMPTY_STATE: ReportState = { lastSeenReportId: null, lastNotifiedReportId: null };
+export const REPORTS_UNAVAILABLE = "进化报告需要核心 " + REPORTS_MIN_CORE + " 或更新版本。";
 
 function stateFile(opts: EvolverBridgeOptions): string {
   const home = resolveDataHome(opts.evolverHome);
@@ -46,6 +48,25 @@ export function newestReportId(items: readonly ReportMetadata[]): string | null 
   return items.reduce<string | null>((latest, item) => maxId(latest, item.id), null);
 }
 
+export function reportDirectory(opts: EvolverBridgeOptions): string {
+  return path.join(path.dirname(stateFile(opts)), "reports");
+}
+
+/** Inspect filenames only; the CLI remains the authority on their contents and retention. */
+export function newestReportFileId(directory: string): string | null {
+  try {
+    if (!fs.lstatSync(directory).isDirectory()) return null;
+    return fs.readdirSync(directory, { withFileTypes: true }).reduce<string | null>((latest, entry) => {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) return latest;
+      const parsed = reportIdSchema.safeParse(entry.name.slice(0, -5));
+      return parsed.success ? maxId(latest, parsed.data) : latest;
+    }, null);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
 export function readReportState(opts: EvolverBridgeOptions): ReportState | null {
   return readState(stateFile(opts));
 }
@@ -73,14 +94,18 @@ export function advanceReportState(opts: EvolverBridgeOptions, patch: Partial<Re
 export async function listEvolverReports(opts: EvolverBridgeOptions, limit?: number): Promise<ReportMetadata[]> {
   const args = ["report", "--list", "--json"];
   if (limit !== undefined) args.push(cliFlag("--limit", limit));
+  console.info("[agent-evolver] report list CLI start");
   return reportMetadataSchema.array().parse(await runCliJson(args, opts));
 }
 
 export async function manageEvolverReports(input: Input, opts: EvolverBridgeOptions): Promise<Output> {
   try {
     const selector = evolverReportsRpc.input.parse(input);
+    if (!supportsReports(detectCoreVersion(opts))) return { ok: false, error: REPORTS_UNAVAILABLE };
     if (selector.action === "list") {
-      const reports = await listEvolverReports(opts, selector.limit);
+      // No report can exist without a metadata file. Avoid a process even when a
+      // settings screen reloads and asks for its initial list.
+      const reports = newestReportFileId(reportDirectory(opts)) ? await listEvolverReports(opts, selector.limit) : [];
       return { ok: true, action: "list", reports, lastSeenReportId: readReportState(opts)?.lastSeenReportId ?? null };
     }
     const result = reportDocumentSchema.parse(await runCliJson(

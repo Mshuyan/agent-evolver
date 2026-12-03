@@ -175,7 +175,7 @@ export async function sync({ flags, logRun, globalVersion, config, paths, cliEnt
 
 export async function scheduler({ positional, flags, config, paths, logRun, install }: CliContext): Promise<void> {
   const sub = positional[1];
-  if (sub === "install" || sub === "uninstall") rejectUnsupportedDryRun(flags, "scheduler " + sub);
+  if (sub === "install" || sub === "uninstall" || sub === "refresh-existing") rejectUnsupportedDryRun(flags, "scheduler " + sub);
   const backend = oneOfFlag(flags, "backend", ["auto", "systemd", "cron", "launchd", "windows-task"]);
   const healthFor = (selected: SchedulerBackend | "auto" | undefined = backend) =>
     checkSchedulerHealth(config, { paths, backend: selected });
@@ -192,6 +192,14 @@ export async function scheduler({ positional, flags, config, paths, logRun, inst
       return { ok, ...res, health, schedule: config.schedule };
     });
     process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+  } else if (sub === "refresh-existing") {
+    const result = await logRun("scheduler", { action: sub }, (log) => {
+      const res = install(backend, true);
+      log.status = res.warnings.length ? "warn" : "ok";
+      log.summary = res.backend === "none" ? "未更新定时任务" : "已刷新已有定时任务，保留启停状态";
+      return { ok: true, ...res };
+    });
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
   } else if (sub === "uninstall") {
     const result = await logRun("scheduler", { action: sub }, (log) => {
       const res = uninstallScheduler(paths, { backend });
@@ -204,7 +212,7 @@ export async function scheduler({ positional, flags, config, paths, logRun, inst
     });
     process.stdout.write(JSON.stringify(result, null, 2) + "\n");
   } else {
-    throw new Error("Usage: agent-evolver scheduler <status|install|uninstall> [--backend <backend>]");
+    throw new Error("Usage: agent-evolver scheduler <status|install|refresh-existing|uninstall> [--backend <backend>]");
   }
 }
 

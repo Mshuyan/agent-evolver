@@ -26,7 +26,7 @@ export interface CliContext extends ParsedFlags {
   cliEntryPath: string;
   runtime: () => void;
   globalVersion: () => string | null;
-  install: (backend?: SchedulerBackend | "auto") => ReturnType<typeof installScheduler>;
+  install: (backend?: SchedulerBackend | "auto", refreshExisting?: boolean) => ReturnType<typeof installScheduler>;
   warn: (messages: string[]) => void;
   logRun: <T>(command: RunLogCommand, options: LogRunOptions, execute: (outcome: RunOutcome) => T | Promise<T>) => Promise<T>;
 }
@@ -49,7 +49,7 @@ export function createCliContext(cmd: string, parsed: ParsedFlags, cliEntryPath:
     cliEntryPath,
     runtime: () => recordRuntimeMetadata(paths, { cliEntryPath, packageVersion: readPackageVersion(cliEntryPath) }),
     globalVersion: () => versionAt(path.join(expandTilde(context.config.pack.localRepo, paths.homeDir), "manifest.json")),
-    install: (backend) => installScheduler(context.config, paths, { backend, cliEntryPath }),
+    install: (backend, refreshExisting) => installScheduler(context.config, paths, { backend, cliEntryPath, refreshExisting }),
     warn: (messages) => {
       for (const message of messages) process.stderr.write("Warning: " + message + "\n");
     },

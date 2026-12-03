@@ -3,10 +3,10 @@ import { Modal, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } fro
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import {
-  evolverEvolveRpc, evolverInspectRpc, evolverReviewApplyRpc, evolverSyncRpc,
+  evolverCoreInstallRpc, evolverEvolveRpc, evolverInspectRpc, evolverReviewApplyRpc, evolverSyncRpc,
   type EvolverStatusResult, type PendingGlobalReview,
 } from "../../shared/contracts.ts";
-import { CoreInstallPrompt, installModeFor, useCoreLifecycleBusy } from "./core-lifecycle.tsx";
+import { CoreInstallPrompt, useCoreLifecycleBusy, useCoreLifecycleMutation } from "./core-lifecycle.tsx";
 import {
   ActionRow, SelectRow, ActionButton, ButtonRow, Confirm, formatTime, JsonText, message, MoreOptions, queryRoot, Result, useAction,
   type Theme, type TopTab,
@@ -51,6 +51,8 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
   const cache = useQueryClient();
   const cliReady = Boolean(status?.cliPath);
   const lifecycleBusy = useCoreLifecycleBusy(host);
+  const retryUpgrade = useCoreLifecycleMutation(host, useRpc(evolverCoreInstallRpc));
+  const upgrade = status?.coreAutoUpgrade;
   const inspectRpc = useRpc(evolverInspectRpc);
   const inspect = useQuery({
     queryKey: [...queryRoot(host), "inspect"],
@@ -110,7 +112,7 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
   }
 
   return <>
-    <LatestReport title="最新进化报告" host={host} active={active} theme={theme} open={openReport} />
+    <LatestReport title="最新进化报告" host={host} active={active} coreVersion={status?.coreVersion} theme={theme} open={openReport} />
     {pendingReviews.length > 0 && <SettingsSection title="待审批">
       {pendingReviews.map((review) => <SettingsCard key={review.reviewArtifactPath}>
         <SettingsRow label={"新版本 " + review.version} hint={review.date + " · " + review.summary} />
@@ -126,10 +128,11 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
       </SettingsCard>)}
     </SettingsSection>}
 
-    {installModeFor(status) === "upgrade" && <SettingsSection title="核心有新版本">
+    {(upgrade?.state === "running" || upgrade?.state === "failed") && <SettingsSection title="核心升级">
       <SettingsCard>
-        <SettingsRow label={"当前 " + (status?.coreVersion ?? "?")} hint="升级会保留设置和数据。" />
-        <CoreInstallPrompt host={host} status={status} disabled={!status?.ok} theme={theme} />
+        {upgrade.state === "running" ? <SettingsRow label={"正在把核心升级到 " + upgrade.to} />
+          : <ActionRow label="核心自动升级未完成" error={upgrade.error} actionLabel="重试升级" theme={theme}
+            disabled={lifecycleBusy} onPress={() => retryUpgrade.mutate({ retryAutoUpgrade: true })} />}
       </SettingsCard>
     </SettingsSection>}
 

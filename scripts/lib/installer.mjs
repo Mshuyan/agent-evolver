@@ -505,6 +505,9 @@ export async function installCore(options = {}) {
   if (options.pack && options["seed-pack"] === true) throw new Error("--pack cannot be combined with --seed-pack");
   const layout = resolveLayout(options);
   const { evolverHome } = layout;
+  if (options["upgrade-install-id"] && (!options["upgrade-version"] || !isRealDirectory(evolverHome))) {
+    throw new Error("Managed core upgrade requires an existing installation and target version");
+  }
   if (entry(evolverHome) && !isRealDirectory(evolverHome)) {
     throw new Error("Refusing to install into a linked or non-directory evolver home: " + evolverHome);
   }
@@ -543,6 +546,17 @@ function installFromSource(layout, source, paseo, options) {
   const hadCore = Boolean(entry(coreDir));
   const previousMeta = readInstallMeta(layout);
   if (hadCore && !previousMeta) throw new Error("Refusing to replace unowned core directory: " + coreDir);
+  const upgradeInstallId = options["upgrade-install-id"];
+  const upgradeVersion = options["upgrade-version"];
+  if (upgradeInstallId || upgradeVersion) {
+    const manifest = path.join(coreDir, "package.json");
+    const installed = isFile(manifest) ? readJson(manifest)?.version : undefined;
+    if (!upgradeInstallId || !upgradeVersion || previousMeta?.installId !== upgradeInstallId ||
+        !isFile(path.join(evolverHome, "config.json")) ||
+        typeof installed !== "string" || compareSemver(installed, upgradeVersion) !== -1) {
+      throw new Error("Managed core changed or is no longer eligible for automatic upgrade");
+    }
+  }
   let work;
   let keepBackup = false;
   try {
@@ -551,6 +565,9 @@ function installFromSource(layout, source, paseo, options) {
     const backup = path.join(work, "backup");
     fs.mkdirSync(staging);
     const built = buildCore(source.sourceDir, staging);
+    if (upgradeVersion && built.packageVersion !== upgradeVersion) {
+      throw new Error("Core source version does not match the automatic upgrade target");
+    }
     if (hadCore && !options["allow-downgrade"]) {
       const manifest = path.join(coreDir, "package.json");
       const installedVersion = previousMeta.packageVersion ?? (isFile(manifest) ? readJson(manifest)?.version : undefined);
@@ -665,7 +682,8 @@ function installFromSource(layout, source, paseo, options) {
     if (options.pack) initArgs.push("--pack", options.pack);
     else if (options["seed-pack"] !== false) initArgs.push("--seed-pack");
     if (options.sync === false) initArgs.push("--no-sync");
-    if (options.scheduler === false) initArgs.push("--no-scheduler");
+    // An upgrade must pass Doctor before changing tasks. Refresh existing entries separately below.
+    if (hadCore || options.scheduler === false) initArgs.push("--no-scheduler");
     let init;
     try {
       shimInstalled = options.shim !== false && createShim(layout, warnings);
@@ -686,6 +704,20 @@ function installFromSource(layout, source, paseo, options) {
       rollbackCoreAndShim();
       warnings.push("Upgrade verification failed; restored previous core.");
       return { ok: false, ...meta, rolledBack: true, shimPath: prevShimBody !== null ? shimPath : null, doctor: init.doctor, init, warnings };
+    }
+    if (hadCore && init.ok && options.scheduler !== false) {
+      try {
+        const refresh = invokeCore(layout, "scheduler", ["refresh-existing"]);
+        if (refresh.output.ok !== true || typeof refresh.output.backend !== "string") {
+          throw new Error("未收到有效的定时任务刷新结果");
+        }
+        warnings.push(...refresh.warnings, ...(Array.isArray(refresh.output.warnings) ? refresh.output.warnings : []));
+        init.scheduler = refresh.output.backend !== "none" ? "已刷新已有定时任务，保留启停状态" :
+          refresh.output.warnings?.length ? "未更新定时任务，详见警告" : "未发现已有定时任务";
+      } catch (error) {
+        init.scheduler = "未能确认定时任务刷新，详见警告";
+        warnings.push("核心已升级，但定时任务刷新未完成。详情：" + errorMessage(error));
+      }
     }
     if (paseo && init.ok) installPaseo(paseo, source);
     return { ok: init.ok, ...meta, shimPath: shimInstalled ? shimPath : null, doctor: init.doctor, init, warnings };
@@ -871,7 +903,7 @@ const booleans = {
   uninstall: new Set([...common, "delete-config", "delete-data", "keep-config", "keep-data", "purge", "keep-core"]),
 };
 const values = {
-  install: new Set(["source", "evolver-home", "bin-dir", "pack"]),
+  install: new Set(["source", "evolver-home", "bin-dir", "pack", "upgrade-install-id", "upgrade-version"]),
   uninstall: new Set(["evolver-home", "bin-dir"]),
 };
 

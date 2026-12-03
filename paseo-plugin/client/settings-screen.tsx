@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { View } from "react-native";
 import { evolverConfigGetRpc, evolverStatusRpc } from "../shared/contracts.ts";
+import { supportsReports } from "../shared/version.ts";
 import { message, queryRoot, TabBar, type TopTab } from "./sections/common.tsx";
 import { Overview } from "./sections/overview.tsx";
 import { ApplyStageTab, EvolveStageTab, MaintenanceTab, useEvolverPluginSettings } from "./sections/plugin-settings.tsx";
@@ -36,7 +37,13 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
   const readConfig = useRpc(evolverConfigGetRpc);
   const pluginSettings = useEvolverPluginSettings(host.id);
   const key = queryRoot(host.id);
-  const status = useQuery({ queryKey: [...key, "status"], queryFn: () => readStatus({}) });
+  const status = useQuery({
+    queryKey: [...key, "status"], queryFn: () => readStatus({}),
+    refetchInterval: (query) => {
+      const upgrade = query.state.data?.coreAutoUpgrade;
+      return upgrade?.state === "running" || upgrade?.reason === "scheduled" ? 3_000 : false;
+    },
+  });
   const cliReady = Boolean(status.data?.cliPath);
   const config = useQuery({
     queryKey: [...key, "config"],
@@ -68,6 +75,7 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
       pluginSettings={pluginSettings} openReport={setReport} />}
     {tab === "apply" && <ApplyStageTab {...stage} />}
     {tab === "maintenance" && <MaintenanceTab host={host.id} theme={theme} status={status.data} pluginSettings={pluginSettings} />}
-    {report && <ReportModal key={report} host={host.id} id={report} close={() => setReport(null)} theme={theme} />}
+    {report && supportsReports(status.data?.coreVersion) &&
+      <ReportModal key={report} host={host.id} id={report} close={() => setReport(null)} theme={theme} />}
   </View>;
 }

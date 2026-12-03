@@ -58,6 +58,28 @@ export function installScheduler(
   const chain: SchedulerBackend[] =
     requested === "auto" ? native : [requested, ...native.filter((b) => b !== requested)];
 
+  if (opts?.refreshExisting) {
+    const result: SchedulerResult = { backend: "none", filesWritten: [], cronLines: [], warnings };
+    const injected = { systemd: opts.systemctlExec, cron: opts.crontabRead && opts.crontabWrite,
+      launchd: opts.launchctlExec, "windows-task": opts.schtasksExec };
+    const hostAllowed = allowHostScheduler(paths, opts);
+    for (const backend of requested === "auto" ? native : [requested]) {
+      if (!hostAllowed && !injected[backend]) continue;
+      try {
+        const updated = adapters[backend].install(config, paths, cliEntryPath, opts, warnings);
+        if (updated.filesWritten.length || updated.cronLines.length || updated.tasks?.length) {
+          if (result.backend === "none") result.backend = backend;
+          result.filesWritten.push(...updated.filesWritten);
+          result.cronLines.push(...updated.cronLines);
+          if (updated.tasks) (result.tasks ??= []).push(...updated.tasks);
+        }
+      } catch (error) {
+        warnings.push(`未能刷新已有的 ${backend} 定时任务，已保留原条目或尝试回滚。详情：${errMessage(error)}`);
+      }
+    }
+    return result;
+  }
+
   for (const backend of chain) {
     try {
       if (backend === "none") return { backend: "none", filesWritten: [], cronLines: [], warnings };

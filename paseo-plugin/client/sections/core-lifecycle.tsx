@@ -17,7 +17,7 @@ export function useCoreLifecycleBusy(host: string) {
   return useIsMutating({ mutationKey: lifecycleKey(host) }) > 0;
 }
 
-function useCoreLifecycleMutation<I, O>(host: string, action: (input: I) => Promise<O>) {
+export function useCoreLifecycleMutation<I, O>(host: string, action: (input: I) => Promise<O>) {
   const cache = useQueryClient();
   return useMutation({
     mutationKey: lifecycleKey(host),
@@ -36,7 +36,7 @@ const installTitles: Record<InstallMode, string> = { setup: "安装核心", upgr
 
 function InstallDialog({ mode, evolverHome, busy, theme, onClose, onConfirm }: {
   mode: InstallMode; evolverHome?: string; busy: boolean; theme: Theme;
-  onClose(): void; onConfirm(input: { packUrl?: string; installScheduler: boolean }): void;
+  onClose(): void; onConfirm(input: { packUrl?: string; installScheduler?: boolean }): void;
 }) {
   const [packUrl, setPackUrl] = useState("");
   const [installScheduler, setInstallScheduler] = useState(true);
@@ -47,11 +47,11 @@ function InstallDialog({ mode, evolverHome, busy, theme, onClose, onConfirm }: {
     theme={theme}
     busy={busy}
     onClose={onClose}
-    onConfirm={() => onConfirm({ packUrl: mode === "setup" ? packUrl.trim() || undefined : undefined, installScheduler })}>
+    onConfirm={() => onConfirm(mode === "setup" ? { packUrl: packUrl.trim() || undefined, installScheduler } : {})}>
     {mode === "setup" && <InputRow label="规则来源" hint="可选。留空使用内置默认规则，也可填 Git 仓库地址"
       initialValue="" onChangeText={setPackUrl} disabled={busy} theme={theme} stacked />}
-    <SettingsSwitch label="启用定时任务" hint="按计划自动进化和检查规则更新，之后可在「核心与维护」暂停"
-      value={installScheduler} onValueChange={setInstallScheduler} disabled={busy} />
+    {mode === "setup" && <SettingsSwitch label="启用定时任务" hint="按计划自动进化和检查规则更新，之后可在「核心与维护」暂停"
+      value={installScheduler} onValueChange={setInstallScheduler} disabled={busy} />}
   </Confirm>;
 }
 
@@ -106,11 +106,13 @@ export function CoreSection({ host, status, disabled, theme }: {
   const busy = useCoreLifecycleBusy(host);
   const installed = Boolean(status?.cliPath);
   const mode = installModeFor(status);
-  const blocked = disabled || busy || !status?.ok;
+  const blocked = disabled || busy || !status?.ok || status.coreAutoUpgrade?.state === "running";
   const removed = uninstall.data;
   const newer = status?.coreVersion && compareSemver(status.coreVersion, pluginVersion) === 1;
+  const custom = status?.coreAutoUpgrade?.reason === "unmanaged" || !status?.managedCorePath;
   const versionText = installed
-    ? (status?.coreVersion ?? "未知") + (mode === "upgrade" ? "，可升级到 " + pluginVersion : newer ? "（比插件 " + pluginVersion + " 新）" : "")
+    ? (status?.coreVersion ?? "未知") + (mode === "upgrade" ? (custom ? "，核心来自自定义路径，需要自行更新" : "，可升级到 " + pluginVersion)
+      : newer ? "（比插件 " + pluginVersion + " 新）" : "")
     : "未安装";
 
   return <SettingsSection title="核心">

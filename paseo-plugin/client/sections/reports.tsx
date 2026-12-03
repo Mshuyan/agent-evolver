@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { View } from "react-native";
 import { compareReportIds, evolverReportsRpc, reportOutcomeSchema, type ReportMetadata, type ReportOutcome } from "../../shared/reports.ts";
 import type { EvolverSettingsValues } from "../../shared/settings.ts";
+import { REPORTS_MIN_CORE, supportsReports } from "../../shared/version.ts";
 import { ActionButton, ActionRow, FieldRow, formatTime, message, Pill, queryRoot, SelectRow, type Theme } from "./common.tsx";
 
 const outcomeLabels: Record<ReportOutcome, string> = {
@@ -28,7 +29,6 @@ function useReports(host: string, enabled: boolean, limit?: number) {
       if (result.action !== "list") throw new Error("未能读取进化报告列表");
       return result;
     },
-    refetchInterval: enabled ? 60_000 : false,
   });
 }
 
@@ -46,33 +46,39 @@ function ReportRow({ item, lastSeen, theme, latest, open }: {
   </FieldRow>;
 }
 
-export function LatestReport({ title, host, active, theme, open }: {
-  title: string; host: string; active: boolean; theme: Theme; open(id: string): void;
+function ReportsUnavailable() {
+  return <SettingsRow label="当前核心不支持进化报告" hint={"进化报告适用于核心 " + REPORTS_MIN_CORE + " 或更新版本。"} />;
+}
+
+export function LatestReport({ title, host, active, coreVersion, theme, open }: {
+  title: string; host: string; active: boolean; coreVersion?: string | null; theme: Theme; open(id: string): void;
 }) {
-  const list = useReports(host, active, 1);
+  const supported = supportsReports(coreVersion);
+  const list = useReports(host, active && supported, 1);
   const item = list.data?.reports[0];
   return <SettingsSection title={title}>
     <SettingsCard>
-      {list.error ? <SettingsRow label="无法读取进化报告" error={message(list.error)} />
+      {!supported ? <ReportsUnavailable /> : list.error ? <SettingsRow label="无法读取进化报告" error={message(list.error)} />
         : item ? <ReportRow item={item} lastSeen={list.data?.lastSeenReportId} latest theme={theme} open={() => open(item.id)} />
         : <SettingsRow label={list.isFetching ? "读取中…" : "最近 30 天还没有进化报告"} />}
     </SettingsCard>
   </SettingsSection>;
 }
 
-export function ReportsSection({ host, theme, policy, disabled, save, open }: {
-  host: string; theme: Theme; policy?: Policy; disabled: boolean; save(policy: Policy): void; open(id: string): void;
+export function ReportsSection({ host, theme, coreVersion, policy, disabled, save, open }: {
+  host: string; theme: Theme; coreVersion?: string | null; policy?: Policy; disabled: boolean; save(policy: Policy): void; open(id: string): void;
 }) {
   const [filter, setFilter] = useState<ReportFilter>("all");
-  const list = useReports(host, true);
+  const supported = supportsReports(coreVersion);
+  const list = useReports(host, supported);
   const items = list.data?.reports.filter(({ outcome }) => filter === "all" || filter === outcome) ?? [];
   return <SettingsSection title="进化报告">
     <SettingsCard>
       <SelectRow label="新报告通知" hint="仅重要结果指发布、待审批、失败或回滚" value={policy ?? "important"} options={policies}
-        disabled={disabled || policy === undefined} onValueChange={save} theme={theme} />
-      <SelectRow<ReportFilter> label="结果" value={filter} options={[{ value: "all", label: "全部" },
-        ...reportOutcomeSchema.options.map((value) => ({ value, label: outcomeLabels[value] }))]} onValueChange={setFilter} theme={theme} />
-      {list.error ? <SettingsRow label="无法读取进化报告" error={message(list.error)} />
+        disabled={!supported || disabled || policy === undefined} onValueChange={save} theme={theme} />
+      {supported && <SelectRow<ReportFilter> label="结果" value={filter} options={[{ value: "all", label: "全部" },
+        ...reportOutcomeSchema.options.map((value) => ({ value, label: outcomeLabels[value] }))]} onValueChange={setFilter} theme={theme} />}
+      {!supported ? <ReportsUnavailable /> : list.error ? <SettingsRow label="无法读取进化报告" error={message(list.error)} />
         : !items.length ? <SettingsRow label={list.isFetching ? "读取中…" : "没有符合条件的报告"} />
         : items.map((item) => <ReportRow key={item.id} item={item} theme={theme} open={() => open(item.id)} />)}
     </SettingsCard>
