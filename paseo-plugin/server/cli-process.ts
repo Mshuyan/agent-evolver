@@ -46,7 +46,7 @@ function env(key: string, windows: boolean): string | undefined {
   return name ? process.env[name] : undefined;
 }
 
-function moduleDirs(): string[] {
+export function moduleDirs(): string[] {
   const dirs = new Set<string>();
   try {
     if (import.meta.url) dirs.add(path.dirname(fileURLToPath(import.meta.url)));
@@ -69,12 +69,16 @@ export interface CliDiscoveryOptions {
   extraCandidates?: string[];
 }
 
-function readRuntime(home: string): { cliEntryPath: string; nodeExecPath?: string } | undefined {
+export function readRuntime(home: string): { cliEntryPath: string; nodeExecPath?: string; packageVersion?: string } | undefined {
   try {
     const data = JSON.parse(fs.readFileSync(path.join(home, "private", "runtime.json"), "utf8"));
     if (data?.schemaVersion === 1 && typeof data.cliEntryPath === "string") {
       const nodeExecPath = typeof data.nodeExecPath === "string" ? expand(data.nodeExecPath) : undefined;
-      return { cliEntryPath: data.cliEntryPath, nodeExecPath: nodeExecPath && file(nodeExecPath) ? nodeExecPath : undefined };
+      return {
+        cliEntryPath: data.cliEntryPath,
+        nodeExecPath: nodeExecPath && file(nodeExecPath) ? nodeExecPath : undefined,
+        packageVersion: typeof data.packageVersion === "string" ? data.packageVersion : undefined,
+      };
     }
   } catch { /* absent or corrupt metadata */ }
 }
@@ -102,6 +106,8 @@ export function resolveCliEntry(overrideCliPath?: string, opts: CliDiscoveryOpti
   if (entry?.ok) return entry.kind === "js" && runtime?.nodeExecPath ? { ...entry, nodeExecPath: runtime.nodeExecPath } : entry;
   const hook = hit(readHook(home));
   if (hook) return hook;
+  const managed = hit(path.join(home, "core", "dist", "cli.js"));
+  if (managed?.ok) return runtime?.nodeExecPath ? { ...managed, nodeExecPath: runtime.nodeExecPath } : managed;
 
   for (const dir of opts.moduleDirs ?? moduleDirs()) {
     for (const depth of [1, 2, 3]) {
@@ -125,7 +131,11 @@ export function resolveCliEntry(overrideCliPath?: string, opts: CliDiscoveryOpti
   const appData = env("APPDATA", true);
   const localAppData = env("LOCALAPPDATA", true);
   const fallback = windows
-    ? [appData && path.join(appData, "npm", "agent-evolver.cmd"), localAppData && path.join(localAppData, "agent-evolver", "dist", "cli.js")]
+    ? [
+      appData && path.join(appData, "npm", "agent-evolver.cmd"),
+      localAppData && path.join(localAppData, "agent-evolver", "bin", "agent-evolver.cmd"),
+      localAppData && path.join(localAppData, "agent-evolver", "dist", "cli.js"),
+    ]
     : [path.join(os.homedir(), ".local", "bin", "agent-evolver"), "/usr/local/bin/agent-evolver"];
   for (const candidate of fallback) {
     const found = hit(candidate, !windows);
@@ -137,16 +147,27 @@ export function resolveCliEntry(overrideCliPath?: string, opts: CliDiscoveryOpti
   }
   return {
     ok: false,
-    error: "未找到 agent-evolver CLI（已探测：显式路径、运行时元数据、旧版钩子、模块目录、PATH 与用户安装目录）。请初始化独立核心或在插件设置中指定存在的 CLI 路径。",
+    error: "未找到 agent-evolver CLI（已探测：显式路径、运行时元数据、旧版钩子、托管核心、模块目录、PATH 与用户安装目录）。请初始化独立核心或在插件设置中指定存在的 CLI 路径。",
   };
 }
 
-/** npm's Windows wrapper calls Node with a script relative to its own directory. */
+/** Resolve known Windows Node launchers without passing arguments through cmd.exe. */
 export function unwrapWindowsCmdShim(shim: string): { entry: string; command: string } | null {
   if (!BATCH.test(shim)) return null;
   try {
     const source = fs.readFileSync(shim, "utf8");
     const invocation = /(?:^|[&|])\s*@?"?(?:node(?:\.exe)?|%_prog%|(?:%~dp0|%dp0%)[\\/]?node(?:\.exe)?)"?\s+"(?:%~dp0|%dp0%)[\\/]?((?:node_modules|\.\.)[\\/][^"\r\n]+\.[cm]?js)"\s+%\*/gim;
+    if (/^rem agent-evolver-managed-shim\r?$/im.test(source)) {
+      const launch = /^"([^"\r\n]+)" "([^"\r\n]+)" %\*\r?$/m.exec(source);
+      if (launch) {
+        const [, rawCommand, rawEntry] = launch;
+        const command = rawCommand!.replaceAll("%%", "%");
+        const entry = rawEntry!.replaceAll("%%", "%");
+        if (path.isAbsolute(command) && path.isAbsolute(entry) && JS.test(entry) && file(command) && file(entry)) {
+          return { entry, command };
+        }
+      }
+    }
     const dir = path.dirname(shim);
     for (const match of source.matchAll(invocation)) {
       const entry = path.resolve(dir, match[1]!.replace(/\\/g, "/"));
@@ -176,11 +197,9 @@ function batchLine(script: string, args: string[]): string {
   return '"' + line + '"';
 }
 
-export async function runCliJson<T = unknown>(args: string[], opts: EvolverBridgeOptions = {}): Promise<T> {
+export function resolveCliInvocation(args: string[], opts: EvolverBridgeOptions) {
   const resolution = resolveCliEntry(opts.cliPath, { evolverHome: opts.evolverHome });
   if (!resolution.ok) throw new Error(resolution.error);
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, AGENT_EVOLVER_TRIGGER: "paseo" };
-  if (opts.evolverHome?.trim() || process.env.AGENT_EVOLVER_HOME) childEnv.AGENT_EVOLVER_HOME = resolveDataHome(opts.evolverHome);
   const { entry, kind } = resolution;
   const batch = process.platform === "win32" && BATCH.test(entry);
   const shim = batch ? unwrapWindowsCmdShim(entry) : null;
@@ -190,6 +209,13 @@ export async function runCliJson<T = unknown>(args: string[], opts: EvolverBridg
     ? [shim.entry, ...args]
     : useCmd ? ["/d", "/s", "/v:off", "/c", batchLine(entry, args)]
     : kind === "js" ? [entry, ...args] : args;
+  return { command, argv, entry: resolution.entry, launchedEntry: shim?.entry ?? resolution.entry, windowsVerbatimArguments: useCmd };
+}
+
+export async function runCliJson<T = unknown>(args: string[], opts: EvolverBridgeOptions = {}): Promise<T> {
+  const { command, argv, windowsVerbatimArguments } = resolveCliInvocation(args, opts);
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, AGENT_EVOLVER_TRIGGER: "paseo" };
+  if (opts.evolverHome?.trim() || process.env.AGENT_EVOLVER_HOME) childEnv.AGENT_EVOLVER_HOME = resolveDataHome(opts.evolverHome);
   return new Promise<T>((resolve, reject) => {
     execFile(command, argv, {
       timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -198,7 +224,7 @@ export async function runCliJson<T = unknown>(args: string[], opts: EvolverBridg
       maxBuffer: 16 * 1024 * 1024,
       shell: false,
       windowsHide: true,
-      windowsVerbatimArguments: useCmd,
+      windowsVerbatimArguments,
     }, (error, stdout, stderr) => {
       const mayParse = !error || (opts.allowNonZeroJson && typeof error.code === "number" && !error.killed && !error.signal);
       if (mayParse) {

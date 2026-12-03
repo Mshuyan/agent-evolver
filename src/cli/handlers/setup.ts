@@ -1,4 +1,6 @@
-import fs from "node:fs";
+import { runDoctor } from "../../commands/doctor.js";
+import { uninstallCoreState } from "../../commands/uninstall.js";
+import { seedStarterPackIfMissing } from "../../pack/starter-pack.js";
 import {
   applyConfigPatch,
   parseRunnerSpec,
@@ -9,16 +11,22 @@ import {
   VALID_TARGET_NAMES,
 } from "../../config.js";
 import { checkSchedulerHealth, uninstallScheduler } from "../../sync/scheduler.js";
-import { subscribePack, syncNow, withPackWriteLock } from "../../sync/syncer.js";
-import { uninstallTargets } from "../../sync/targets.js";
+import { subscribePack, syncNow } from "../../sync/syncer.js";
 import type { SchedulerBackend } from "../../types.js";
 import { asString, messageOf, oneOfFlag, rejectUnsupportedDryRun, textFlag, validateCsvNames } from "../args.js";
 import type { CliContext } from "../context.js";
 
-export function init({ initializeConfig, paths, config, runtime, flags, install }: CliContext): void {
+export async function init(context: CliContext): Promise<void> {
+  const { initializeConfig, paths, config, runtime, flags, install, cliEntryPath } = context;
+  const packSource = textFlag(flags, "pack");
+  const seed = flags["seed-pack"] === true;
+  if (seed && packSource) throw new Error("--seed-pack cannot be combined with --pack");
   if (initializeConfig) saveConfig(paths, config);
-  let schedInfo = "skipped (--no-scheduler)";
+  const starterPack = seed ? seedStarterPackIfMissing(config, paths, { cliEntryPath }) : undefined;
+  const syncResult = packSource ? subscribePack(packSource, config, paths, { cliEntryPath })
+    : seed && flags.sync !== false ? syncNow(config, paths, { cliEntryPath, noPull: true }) : undefined;
   runtime();
+  let schedInfo = "skipped (--no-scheduler)";
   if (flags.scheduler !== false) {
     const res = install();
     schedInfo = `${res.backend} (${res.filesWritten.length || res.cronLines.length || res.tasks?.length || 0} entries)`;
@@ -26,10 +34,15 @@ export function init({ initializeConfig, paths, config, runtime, flags, install 
       process.stderr.write(res.warnings.map((w) => `Warning: ${w}`).join("\n") + "\n");
     }
   }
+  const doctor = flags.verify === true ? await runDoctor(config, paths) : undefined;
+  if (doctor && !doctor.ok) process.exitCode = 1;
   process.stdout.write(
     JSON.stringify(
       {
-        ok: true,
+        ok: doctor?.ok ?? true,
+        doctor,
+        starterPack,
+        sync: syncResult,
         evolverHome: paths.evolverHome,
         configFile: paths.configFile,
         sources: config.sources.enabled,
@@ -197,12 +210,7 @@ export async function scheduler({ positional, flags, config, paths, logRun, inst
 
 export function uninstall({ flags, config, paths }: CliContext): void {
   rejectUnsupportedDryRun(flags, "uninstall");
-  const tgt = withPackWriteLock(config, paths, () => uninstallTargets(paths));
-  const sched = uninstallScheduler(paths);
-  if (!flags["keep-config"] && fs.existsSync(paths.configFile)) {
-    fs.rmSync(paths.configFile, { force: true });
-  }
-  process.stdout.write(
-    `${JSON.stringify({ ok: true, ...tgt, ...sched }, null, 2)}\n`
-  );
+  const result = uninstallCoreState(config, paths, flags);
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+  if (!result.ok) process.exitCode = 1;
 }

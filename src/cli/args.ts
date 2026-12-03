@@ -22,7 +22,7 @@ export function parseArgs(argv: string[]): ParsedFlags {
   const freeText = new Set(["summary", "context", "reason", "patch", "set", "name", "digest", "evolver-home"]);
   const textOptions = new Set([...freeText, "backend", "command", "limit", "review", "status", "trigger",
     "scope", "mode", "project", "publish-mode", "to", "severity", "principle", "session-id", "source",
-    "since", "date", "runner", "set-runner", "set-fallback", "set-reviewer", "sources", "targets"]);
+    "since", "date", "runner", "set-runner", "set-fallback", "set-reviewer", "sources", "targets", "pack"]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -82,7 +82,8 @@ Usage:
 
 Commands:
   init                                Initialize ~/.agent-evolver, config, and OS scheduler
-       [--no-scheduler] [--force]
+       [--seed-pack | --pack <source>] [--no-sync] [--no-scheduler] [--force] [--verify]
+       --no-sync skips deployment after seeding; --pack subscribes and syncs.
   config [show] [--set k=v]           View or modify configuration
          [--set-runner adapter/model] Configure single primary runner (and optional --set-fallback / --set-reviewer)
          [--sources a,b,c] [--targets a,b,c] Shortcut list updates
@@ -98,7 +99,9 @@ Commands:
   inspect                             Show global pack contents, reviews, candidates, and rollback tags
   audit [--since <date>] [--json]      Audit pipeline invariants without writing state
   doctor                              Inspect environment, pack lint, sync health, scheduler, and dedup
-  uninstall [--keep-config]           Remove managed rules, skills, hooks, and scheduler timers
+  uninstall                           Remove managed rules, skills, hooks, and scheduler timers
+            [--keep-config | --delete-config] [--keep-data | --delete-data] [--purge]
+                                       Keeps configuration and data unless explicitly deleted
   collect [--since <ISO-date>]        Collect incremental redacted incidents and stitch Task Arcs
           [--dry-run]
   eval [--date <YYYY-MM-DD>] [--dry-run]  Evaluate version efficacy and check rollback thresholds

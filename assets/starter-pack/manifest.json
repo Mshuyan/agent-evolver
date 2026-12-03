@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 1,
+  "packVersion": "1.0.0",
+  "updatedAt": "2026-12-01T00:00:00Z",
+  "coreBudget": {
+    "maxChineseChars": 2200,
+    "maxPrinciples": 15,
+    "maxBytes": 12000
+  },
+  "principles": [
+    {
+      "id": "P-GOAL-01",
+      "title": "质量优先、方案最简、提速不降质",
+      "domain": "goal",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "quality-erosion-for-speed-or-complexity",
+      "playbook": "methodology-architecture"
+    },
+    {
+      "id": "P-DIAG-01",
+      "title": "先核实当前事实与根因类型，再动手修改",
+      "domain": "diagnosis",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "premature-patching-without-evidence",
+      "playbook": "methodology-diagnosis"
+    },
+    {
+      "id": "P-DIAG-02",
+      "title": "修复同类根因，不做局部硬编码补丁",
+      "domain": "diagnosis",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "symptom-level-hardcoding",
+      "playbook": "methodology-diagnosis"
+    },
+    {
+      "id": "P-ARCH-01",
+      "title": "确定性归程序，判断力归 AI",
+      "domain": "architecture",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "llm-recomputing-deterministic-structure",
+      "playbook": "methodology-architecture"
+    },
+    {
+      "id": "P-ARCH-02",
+      "title": "先核实复用，再最小适配，最后才新建",
+      "domain": "architecture",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "reinventing-existing-capabilities",
+      "playbook": "methodology-architecture"
+    },
+    {
+      "id": "P-ARCH-03",
+      "title": "单一权威契约，禁止猜测与跨入口矛盾",
+      "domain": "architecture",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "contract-guessing-and-prompt-drift",
+      "playbook": "methodology-architecture"
+    },
+    {
+      "id": "P-KNOW-01",
+      "title": "证据溯源与渐进式披露",
+      "domain": "knowledge",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "context-bloat-and-unverified-claims",
+      "playbook": "methodology-collaboration"
+    },
+    {
+      "id": "P-VERF-01",
+      "title": "真实门禁绑定当前内容，禁止过期证明冒充",
+      "domain": "verification",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "unverified-or-stale-completion-claims",
+      "playbook": "methodology-verification"
+    },
+    {
+      "id": "P-VERF-02",
+      "title": "集中诊断一轮修复，如实保留轨迹与未验项",
+      "domain": "verification",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "fragmented-retries-and-dishonest-reporting",
+      "playbook": "methodology-verification"
+    },
+    {
+      "id": "P-HEAL-01",
+      "title": "有进展才自愈，重复无进展则停手重设计",
+      "domain": "verification",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "blind-retry-loops-without-convergence",
+      "playbook": "methodology-verification"
+    },
+    {
+      "id": "P-SAFE-01",
+      "title": "严守授权、凭据与不可逆副作用边界",
+      "domain": "safety",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "scope-creep-secret-leak-or-unsafe-side-effect",
+      "playbook": "methodology-collaboration"
+    },
+    {
+      "id": "P-COLL-01",
+      "title": "独立检验策略、闭环交付、少问可自查项",
+      "domain": "collaboration",
+      "status": "active",
+      "introducedIn": "1.0.0",
+      "lastTouchedIn": "1.0.0",
+      "targetMistakeClass": "blind-compliance-broken-ux-or-excessive-questions",
+      "playbook": "methodology-collaboration"
+    }
+  ],
+  "skills": [
+    {
+      "name": "methodology-diagnosis",
+      "path": "skills/methodology-diagnosis/SKILL.md",
+      "description": "Use when investigating failures, unexpected behavior, configuration drift, or repeated rework to locate current-source evidence, classify root causes across L0-L3, and design unified fixes instead of symptom patches."
+    },
+    {
+      "name": "methodology-architecture",
+      "path": "skills/methodology-architecture/SKILL.md",
+      "description": "Use when designing or refactoring systems, splitting deterministic code from AI judgment, evaluating reuse versus new code, or unifying conflicting contracts and entry points."
+    },
+    {
+      "name": "methodology-verification",
+      "path": "skills/methodology-verification/SKILL.md",
+      "description": "Use when running verification gates, diagnosing test or runtime failures, deciding whether to continue self-healing or redesign, and preparing honest completion reports."
+    },
+    {
+      "name": "methodology-collaboration",
+      "path": "skills/methodology-collaboration/SKILL.md",
+      "description": "Use when managing knowledge provenance and progressive disclosure, guarding scope/credentials/side-effects, challenging flawed proposals constructively, or delivering end-to-end user workflows."
+    }
+  ],
+  "changelogSummary": "v1.0.0: Initial clean, de-businessed universal engineering methodology pack (12 core principles + 4 progressive-disclosure playbooks)."
+}

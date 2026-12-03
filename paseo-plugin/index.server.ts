@@ -20,6 +20,8 @@ import {
   manageEvolverProject,
   inspectEvolverMethodology,
   applyEvolverGlobalReview,
+  installOrUpdateCore,
+  uninstallCoreFromPlugin,
 } from "./server/evolver-bridge.ts";
 import {
   evolverEvolveDryRunRpc,
@@ -37,12 +39,15 @@ import {
   evolverProjectRpc,
   evolverInspectRpc,
   evolverReviewApplyRpc,
+  evolverCoreInstallRpc,
+  evolverCoreUninstallRpc,
 } from "./shared/contracts.ts";
 import { DEFAULT_EVOLVER_SETTINGS, evolverSettings, type EvolverSettingsValues } from "./shared/settings.ts";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(evolverSettings);
   const evolution = createEvolutionSession();
+  const lifecycleAbort = new AbortController();
   let disposed = false;
 
   async function requireValues(): Promise<EvolverSettingsValues> {
@@ -122,8 +127,18 @@ export default function contribute(server: PluginServerContext) {
   server.handle(evolverInspectRpc, async () => inspectEvolverMethodology(await readValues()));
   server.handle(evolverReviewApplyRpc, async (input) => applyEvolverGlobalReview(input, await requireValues()));
 
+  server.handle(evolverCoreInstallRpc, async (input) => {
+    const { cliPath, evolverHome } = await requireValues();
+    return installOrUpdateCore(input, { cliPath, evolverHome, signal: lifecycleAbort.signal });
+  });
+  server.handle(evolverCoreUninstallRpc, async (input) => {
+    const { cliPath, evolverHome } = await requireValues();
+    return uninstallCoreFromPlugin(input, { cliPath, evolverHome, signal: lifecycleAbort.signal });
+  });
+
   return () => {
     disposed = true;
+    lifecycleAbort.abort();
     evolution.dispose();
     unhook();
   };

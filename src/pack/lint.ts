@@ -33,6 +33,7 @@ export const HARD_MAX_BYTES = 12000;
 export const HARD_MAX_PRINCIPLE_CHINESE_CHARS = 140;
 
 export interface LintOptions {
+  gitEnv?: NodeJS.ProcessEnv;
   extraDenylist?: string[];
 }
 
@@ -355,7 +356,7 @@ function validateCore(
   return { chineseChars, coreBytes, principleCount };
 }
 
-function validateSkills(packDir: string, manifest: PackManifest | null, issues: LintIssue[]): number {
+function validateSkills(packDir: string, manifest: PackManifest | null, issues: LintIssue[], options?: LintOptions): number {
   // Skills validation (both manifest-listed and all files under skills/)
   const listedSkills = new Map<string, string>();
   if (manifest && Array.isArray(manifest.skills)) {
@@ -438,8 +439,8 @@ function validateSkills(packDir: string, manifest: PackManifest | null, issues: 
     }
   };
   // On Windows, core.symlinks=false can materialize a Git symlink as text.
-  if (isWindows() && isGitRepo(packDir)) {
-    for (const rel of gitLsTrackedSymlinks(packDir)) {
+  if (isWindows() && isGitRepo(packDir, { env: options?.gitEnv })) {
+    for (const rel of gitLsTrackedSymlinks(packDir, { env: options?.gitEnv })) {
       if (rel !== "skills" && !rel.startsWith("skills/")) continue;
       if (fs.lstatSync(path.join(packDir, rel), { throwIfNoEntry: false })?.isFile()) {
         issues.push({
@@ -524,7 +525,7 @@ export function lintPack(packDir: string, opts?: LintOptions): LintResult {
   const manifest = readLintManifest(manifestPath, issues);
   validateManifest(manifest, issues);
   const coreStats = validateCore(corePath, manifest, issues);
-  const skillCount = validateSkills(packDir, manifest, issues);
+  const skillCount = validateSkills(packDir, manifest, issues, opts);
   scanPackLeakage(packLeakageSources(packDir), issues, {
     scope: "global",
     extraDenylist: opts?.extraDenylist,

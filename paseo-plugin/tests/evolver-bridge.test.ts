@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { chmod, copyFile, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AgentToolContext, AgentToolDefinition, PluginHandlerContext } from "@getpaseo/plugin/server";
 import contribute from "../index.server.ts";
 import {
-  evolverConfigGetRpc, evolverConfigSaveRpc, evolverConfigSchema, evolverInspectRpc, evolverLookupResultSchema,
+  evolverConfigGetRpc, evolverConfigSaveRpc, evolverConfigSchema, evolverCoreInstallRpc, evolverCoreUninstallRpc, evolverInspectRpc, evolverLookupResultSchema,
   evolverProjectRpc, evolverReviewApplyRpc, evolverStatusRpc, projectDetailsSchema,
 } from "../shared/contracts.ts";
+import { compareSemver, isOlderSemver } from "../shared/version.ts";
 import {
   createEvolverTools,
   EVOLVER_TOOLS_HINT,
@@ -20,6 +24,8 @@ import {
   getEvolverConfig,
   saveEvolverConfig,
   inspectEvolverMethodology,
+  installOrUpdateCore,
+  uninstallCoreFromPlugin,
   applyEvolverGlobalReview,
   subscribeEvolverPack,
   runEvolverEvolve,
@@ -41,7 +47,7 @@ import {
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
-test("registers all 13 existing RPCs and both Wave 6B RPCs on the server entry", () => {
+test("registers all 17 RPCs including core lifecycle on the server entry", () => {
   const names: string[] = [];
   let disposed = false;
   const cleanup = contribute({
@@ -50,7 +56,7 @@ test("registers all 13 existing RPCs and both Wave 6B RPCs on the server entry",
     handle: (contract: { name: string }) => names.push(contract.name),
   } as unknown as Parameters<typeof contribute>[0]);
   assert.deepEqual(names.sort(), [
-    "config-get", "config-save", "doctor", "evolve", "evolve-dry-run", "inspect", "logs", "project",
+    "config-get", "config-save", "core-install", "core-uninstall", "doctor", "evolve", "evolve-dry-run", "inspect", "logs", "project",
     "record-mistake", "review-apply", "rollback", "scheduler", "status", "subscribe", "sync",
   ].map((name) => "evolver." + name));
   cleanup();
@@ -73,6 +79,664 @@ test("discovers runtime, hook and Windows PATH in priority order without bundle 
   assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: legacy, kind: "js" });
   await rm(legacy);
   assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: shim, kind: "bin" });
+});
+
+test("prefers the managed core after runtime and hook, and probes the Windows managed bin", async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "evolver-managed-discovery-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  const core = path.join(home, "core", "dist", "cli.js");
+  const runtime = path.join(home, "private", "runtime.json");
+  const hook = path.join(home, "hooks", "agent-evolver-session-sync.mjs");
+  const legacy = path.join(home, "legacy.mjs");
+  const localData = path.join(root, "local app data");
+  const bin = path.join(localData, "agent-evolver", "bin", "agent-evolver.cmd");
+  const oldInstall = path.join(localData, "agent-evolver", "dist", "cli.js");
+  for (const file of [core, runtime, hook, bin, oldInstall]) await mkdir(path.dirname(file), { recursive: true });
+  for (const file of [core, legacy, bin, oldInstall]) await writeFile(file, "");
+  await writeFile(runtime, JSON.stringify({
+    schemaVersion: 1, cliEntryPath: path.join(home, "not-present.mjs"), nodeExecPath: process.execPath, packageVersion: "0.1.0",
+  }));
+  await writeFile(hook, "const CLI_ENTRY = " + JSON.stringify(legacy) + ";\n");
+  await writeFile(path.join(home, "core", "package.json"), JSON.stringify({ version: "0.9.0" }));
+  patchEnvironment(t, { APPDATA: root, LOCALAPPDATA: localData });
+  const opts = { evolverHome: home, moduleDirs: [], pathEnv: "", platform: "win32" as const };
+  assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: legacy, kind: "js" });
+  await rm(hook);
+  assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: core, kind: "js", nodeExecPath: process.execPath });
+  const status = await getEvolverStatus({ evolverHome: home });
+  assert.equal(status.managedCorePath, core);
+  assert.equal(status.coreVersion, "0.9.0", "stale runtime metadata must not version a different CLI");
+  await rm(core);
+  assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: bin, kind: "bin" });
+  await rm(bin);
+  assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: oldInstall, kind: "js" });
+});
+
+function patchEnvironment(t: TestContext, changes: Record<string, string | undefined>) {
+  const previous = Object.entries(changes).map(([name, value]) => {
+    const original = process.env[name];
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+    return [name, original] as const;
+  });
+  t.after(() => {
+    for (const [name, original] of previous) {
+      if (original === undefined) delete process.env[name];
+      else process.env[name] = original;
+    }
+  });
+}
+
+async function lifecycleFixture(t: TestContext) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "evolver-plugin-lifecycle-"));
+  t.after(async () => {
+    assert.equal(path.dirname(fs.realpathSync(root)), fs.realpathSync(os.tmpdir()));
+    await rm(root, { recursive: true, force: true });
+  });
+  const home = path.join(root, "isolated home");
+  const opts = { evolverHome: path.join(home, ".agent-evolver"), binDir: path.join(root, "test bin") };
+  const claude = path.join(home, ".claude");
+  const config = path.join(opts.evolverHome, "config.json");
+  const privateDir = path.join(opts.evolverHome, "private");
+  const pack = path.join(opts.evolverHome, "pack");
+  const gitConfig = path.join(root, "isolated.gitconfig");
+  await mkdir(claude, { recursive: true });
+  await writeFile(gitConfig, "");
+  patchEnvironment(t, {
+    ...Object.fromEntries(Object.keys(process.env).filter((key) => /^GIT_/i.test(key)).map((key) => [key, undefined])),
+    AGENT_EVOLVER_TEST_HOME: home, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1", GIT_TEMPLATE_DIR: "",
+  });
+  return { root, claude, opts, config, privateDir, pack };
+}
+
+async function fakeInstaller(source: string, program: string) {
+  await mkdir(path.join(source, "scripts"), { recursive: true });
+  await writeFile(path.join(source, "scripts", "install.mjs"), program + "\n");
+  return source;
+}
+
+function writeGitFixtureHead(source: string, ...files: string[]) {
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", args, { cwd: source, encoding: "utf8", windowsHide: true, timeout: 10_000 });
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+    return result.stdout.trim();
+  };
+  git("init", "-b", "main");
+  git("-c", "core.autocrlf=false", "add", "--", ...files);
+  const head = git("-c", "user.name=fixture", "-c", "user.email=fixture@example.test",
+    "commit-tree", git("write-tree"), "-m", "Local fixture");
+  git("update-ref", "refs/heads/main", head);
+}
+
+async function readWhenReady(file: string) {
+  for (let i = 0; i < 200; i++) {
+    const value = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return "";
+    });
+    if (value) return value;
+    await delay(25);
+  }
+  throw new Error("Lifecycle fixture did not become ready");
+}
+
+test("installs and upgrades an isolated core and returns the actual starter pack, deployment and doctor receipt", { timeout: 180_000 }, async (t) => {
+  const f = await lifecycleFixture(t);
+  const result = await installOrUpdateCore({ installScheduler: false }, f.opts);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(evolverCoreInstallRpc.output.parse(result), result);
+  assert.equal(result.installedVersion, "0.9.0");
+  assert.equal(result.packVersion, "1.0.0");
+  assert.equal(result.scheduler, "skipped (--no-scheduler)");
+  assert.ok(result.syncedTargets.includes("claude"));
+  assert.equal(result.doctor?.ok, true);
+  assert.ok(result.doctor?.checks.length);
+  assert.equal(result.cliPath, path.join(f.opts.evolverHome, "core", "dist", "cli.js"));
+  assert.ok(result.shimPath);
+  assert.match(await readFile(result.shimPath, "utf8"), /agent-evolver-managed-shim/);
+  assert.match(await readFile(path.join(f.claude, "rules", "agent-methodology.md"), "utf8"), /Managed by agent-evolver \(v1\.0\.0\)/);
+
+  const status = await getEvolverStatus(f.opts);
+  assert.equal(status.installed, true);
+  assert.equal(status.coreVersion, "0.9.0");
+  assert.equal(status.managedCorePath, result.cliPath);
+  if (process.platform === "win32") {
+    assert.equal(unwrapWindowsCmdShim(result.shimPath)?.entry, result.cliPath);
+    assert.equal((await getEvolverStatus({ ...f.opts, cliPath: result.shimPath })).coreVersion, "0.9.0");
+  }
+  const configBefore = await readFile(f.config);
+  const preserve = path.join(f.privateDir, "user-state.txt");
+  await writeFile(preserve, "retain");
+  const upgrade = await installOrUpdateCore({ source: path.resolve(import.meta.dirname, "..", ".."), installScheduler: false }, f.opts);
+  assert.equal(upgrade.ok, true, JSON.stringify(upgrade));
+  assert.equal(upgrade.installedVersion, "0.9.0");
+  assert.deepEqual(await readFile(f.config), configBefore);
+  assert.equal(await readFile(preserve, "utf8"), "retain");
+});
+
+test("guided uninstall keeps config and data by default, then purges only requested default paths", { timeout: 180_000 }, async (t) => {
+  const f = await lifecycleFixture(t);
+  const installed = await installOrUpdateCore({ installScheduler: false }, f.opts);
+  assert.equal(installed.ok, true, JSON.stringify(installed));
+  assert.ok(installed.shimPath);
+  assert.ok(installed.cliPath);
+  const configBefore = await readFile(f.config);
+  const authored = path.join(f.claude, "CLAUDE.md");
+  await writeFile(authored, "User content");
+  const keep = await uninstallCoreFromPlugin({}, f.opts);
+  assert.equal(keep.ok, true, JSON.stringify(keep));
+  assert.deepEqual(evolverCoreUninstallRpc.output.parse(keep), keep);
+  assert.equal(keep.configRemoved, false);
+  assert.equal(keep.dataRemoved, false);
+  assert.equal(keep.coreRemoved, true);
+  assert.deepEqual(new Set(keep.preservedPaths), new Set([f.config, f.privateDir, f.pack]));
+  assert.deepEqual(keep.removedShims, [installed.shimPath]);
+  await assert.rejects(readFile(installed.cliPath), { code: "ENOENT" });
+  await assert.rejects(readFile(installed.shimPath), { code: "ENOENT" });
+  assert.deepEqual(await readFile(f.config), configBefore);
+  assert.equal(await readFile(authored, "utf8"), "User content");
+
+  const reinstall = await installOrUpdateCore({ installScheduler: false }, f.opts);
+  assert.equal(reinstall.ok, true, JSON.stringify(reinstall));
+  const externalPack = path.join(f.root, "external pack");
+  await cp(f.pack, externalPack, { recursive: true });
+  const config = JSON.parse(configBefore.toString("utf8"));
+  config.pack.localRepo = externalPack;
+  await writeFile(f.config, JSON.stringify(config) + "\n");
+  const purge = await uninstallCoreFromPlugin({ deleteConfig: true, deleteData: true }, f.opts);
+  assert.equal(purge.ok, true, JSON.stringify(purge));
+  assert.equal(purge.configRemoved, true);
+  assert.equal(purge.dataRemoved, true);
+  assert.equal(purge.coreRemoved, true);
+  assert.deepEqual(new Set(purge.removedDataPaths), new Set([f.privateDir, f.pack]));
+  assert.ok(purge.preservedPaths.includes(externalPack));
+  for (const entry of [f.config, path.join(f.privateDir, "runtime.json"), path.join(f.pack, "manifest.json")]) {
+    await assert.rejects(readFile(entry), { code: "ENOENT" });
+  }
+  assert.equal(await readFile(authored, "utf8"), "User content");
+  assert.equal(JSON.parse(await readFile(path.join(externalPack, "manifest.json"), "utf8")).packVersion, "1.0.0");
+});
+
+test("serializes an install and a following uninstall in the same plugin process", { timeout: 180_000 }, async (t) => {
+  const f = await lifecycleFixture(t);
+  const [installed, removed] = await Promise.all([
+    installOrUpdateCore({ installScheduler: false }, f.opts),
+    uninstallCoreFromPlugin({}, f.opts),
+  ]);
+  assert.equal(installed.ok, true, JSON.stringify(installed));
+  assert.equal(removed.ok, true, JSON.stringify(removed));
+  assert.equal(removed.coreRemoved, true, JSON.stringify(removed));
+  assert.ok(installed.cliPath);
+  await assert.rejects(readFile(installed.cliPath), { code: "ENOENT" });
+  assert.ok(removed.preservedPaths.includes(f.config));
+});
+
+for (const stop of ["abort", "timeout", "overflow"] as const) {
+  test("lifecycle " + stop + " stops both writers before starting the next queued operation", { timeout: 20_000 }, async (t) => {
+    const f = await lifecycleFixture(t);
+    const ready = path.join(f.root, "writer.pids");
+    const lock = path.join(f.root, "writer.lock");
+    const observed = path.join(f.root, "next-observed.json");
+    const writer = path.join(f.root, "writer.mjs");
+    const overflow = path.join(f.root, "overflow");
+    await writeFile(writer, [
+      "import fs from 'node:fs';",
+      "const fd = fs.openSync(" + JSON.stringify(lock) + ", 'w');",
+      "const write = () => fs.writeSync(fd, 'writing\\n');",
+      "write();",
+      "setInterval(write, 20);",
+      "const finish = () => { fs.closeSync(fd); process.exit(0); };",
+      "process.on('SIGTERM', () => setTimeout(finish, 180));",
+      "setTimeout(finish, 8000).unref();",
+      "fs.writeFileSync(" + JSON.stringify(ready) + ", JSON.stringify([process.ppid, process.pid]));",
+      ...(stop === "overflow" ? [
+        "while (!fs.existsSync(" + JSON.stringify(overflow) + ")) await new Promise(r => setTimeout(r, 20));",
+        "process.stdout.write(Buffer.alloc(5 * 1024 * 1024, 65));",
+      ] : []),
+    ].join("\n"));
+    const slow = await fakeInstaller(path.join(f.root, "slow source"), [
+      "import { spawn } from 'node:child_process';",
+      "const child = spawn(process.execPath, [" + JSON.stringify(writer) + "], {stdio:['ignore','inherit','ignore']});",
+      "process.on('SIGTERM', () => {});", // POSIX parent reaps the writer before exiting.
+      "child.on('exit', () => process.exit(0));",
+    ].join("\n"));
+    const next = await fakeInstaller(path.join(f.root, "next source"), [
+      "import fs from 'node:fs';",
+      "const pids = JSON.parse(fs.readFileSync(" + JSON.stringify(ready) + ", 'utf8'));",
+      "const alive = pids.map((pid) => { try { return process.kill(pid, 0); } catch (error) { if (error.code !== 'ESRCH') throw error; return false; } });",
+      "const size = fs.statSync(" + JSON.stringify(lock) + ").size;",
+      "fs.writeFileSync(" + JSON.stringify(observed) + ", JSON.stringify({ alive, size }));",
+      "console.log(JSON.stringify({ok:true,packageVersion:'0.9.0',cliEntryPath:'mock-cli.js',doctor:{ok:true,checks:[]}}));",
+    ].join("\n"));
+    const controller = new AbortController();
+    const installing = installOrUpdateCore({ source: slow, installScheduler: false }, {
+      ...f.opts, signal: controller.signal, timeoutMs: stop === "timeout" ? 3000 : 10_000,
+    });
+    await readWhenReady(ready);
+    const queued = installOrUpdateCore({ source: next, installScheduler: false }, f.opts);
+    if (stop === "abort") controller.abort();
+    if (stop === "overflow") await writeFile(overflow, "");
+    const [cancelled, following] = await Promise.all([installing, queued]);
+    assert.equal(cancelled.ok, false);
+    assert.equal(cancelled.error, {
+      abort: "安装已取消，请刷新状态确认实际结果",
+      timeout: "安装核心超时，请刷新状态确认实际结果",
+      overflow: "安装核心输出超出限制，请刷新状态确认实际结果",
+    }[stop]);
+    assert.equal(following.ok, true, JSON.stringify(following));
+    const checked = JSON.parse(await readFile(observed, "utf8"));
+    assert.deepEqual(checked.alive, [false, false]);
+    assert.ok(checked.size > 0);
+    assert.equal(fs.statSync(lock).size, checked.size);
+  });
+}
+
+test("cancelling an exited lifecycle child drains inherited pipes and releases the queue", { timeout: 15_000 }, async (t) => {
+  const f = await lifecycleFixture(t);
+  const ready = path.join(f.root, "inherited pipe owner");
+  const controller = new AbortController();
+  const detached = await fakeInstaller(path.join(f.root, "inherited pipes"), [
+    "import { spawn } from 'node:child_process';",
+    "import fs from 'node:fs';",
+    "const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 9000)'], {",
+    "  detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'],",
+    "});",
+    "holder.on('spawn', () => {",
+    "  fs.writeFileSync(" + JSON.stringify(ready) + ", JSON.stringify([process.pid, holder.pid]));",
+    "  holder.unref();",
+    "});",
+  ].join("\n"));
+  const next = await fakeInstaller(path.join(f.root, "next installer"),
+    "console.log(JSON.stringify({ok:true,packageVersion:'0.9.0',cliEntryPath:'mock-cli.js',doctor:{ok:true,checks:[]}}));");
+  const installing = installOrUpdateCore({ source: detached }, { ...f.opts, signal: controller.signal, timeoutMs: 12_000 });
+  const alive = (pid: number) => {
+    try { process.kill(pid, 0); return true; }
+    catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+  };
+  let holder: number | undefined;
+  try {
+    const [parentPid, holderPid] = JSON.parse(await readWhenReady(ready));
+    holder = holderPid;
+    for (let i = 0; i < 100 && alive(parentPid); i++) await delay(20);
+    assert.equal(alive(parentPid), false);
+    assert.equal(await Promise.race([installing.then(() => "settled"), delay(100, "waiting")]), "waiting");
+    const following = installOrUpdateCore({ source: next }, f.opts);
+    controller.abort();
+    const pair = await Promise.race([
+      Promise.all([installing, following]),
+      delay(3000, null, { ref: false }),
+    ]);
+    assert.ok(pair, "queue released while the detached pipe holder was still alive");
+    assert.equal(pair[0].error, "安装已取消，请刷新状态确认实际结果");
+    assert.equal(pair[1].ok, true, JSON.stringify(pair[1]));
+    assert.equal(alive(holderPid), true);
+  } finally {
+    if (holder !== undefined && alive(holder)) process.kill(holder, "SIGKILL");
+    controller.abort();
+    await installing;
+  }
+});
+
+test("install redacts source variants, arbitrary SCP remotes, credentials and raw commands from every detail", async (t) => {
+  const f = await lifecycleFixture(t);
+  const source = path.join(f.root, "private checkout");
+  const pack = path.join(f.root, "private pack");
+  const withDot = (value: string) => path.dirname(value) + path.sep + "." + path.sep + path.basename(value);
+  const scp = "git@host.example:org/repo.git";
+  const scpAbsolute = "deploy@host.example:/srv/pack.git";
+  const url = "https://fake-user:fake-pass@example.test/repo?token=fake-query#fake-fragment";
+  const detail = [withDot(source), source, source.replaceAll("\\", "/"), withDot(pack), pack, pack.replaceAll("\\", "/"),
+    scp, scpAbsolute, url].join(" | ");
+  const warnings = [detail, "Command failed: node --auth=not-for-view", "spawnSync(powershell -secret not-for-view)"];
+  const receipt = {
+    ok: false, error: detail, warnings,
+    init: { sync: { warnings: [detail + " [sync]"] } },
+    doctor: { ok: false, checks: [{ name: "pack", status: "fail", detail }] },
+  };
+  await fakeInstaller(source, "console.log(" + JSON.stringify(JSON.stringify(receipt)) + "); process.exitCode=1;");
+  const result = await installOrUpdateCore({ source: withDot(source), packUrl: withDot(pack), installScheduler: false }, f.opts);
+  assert.equal(result.ok, false);
+  assert.ok(result.error?.includes("[来源地址]"));
+  assert.ok(result.doctor?.checks[0]?.detail.includes("[来源地址]"));
+  assert.ok(result.warnings.some((warning) => warning.includes("[来源地址]") && warning.endsWith("[sync]")));
+  assert.ok(result.warnings.includes("子进程执行失败"));
+  const returned = JSON.stringify([result.error, result.warnings, result.doctor]);
+  assert.match(returned, /https:\/\/example\.test\/repo/);
+  assert.doesNotMatch(returned, /private checkout|private pack|host\.example|fake-user|fake-pass|fake-query|fake-fragment|not-for-view/);
+});
+
+test("clone path is redacted even when plugin temporary source cleanup fails", async (t) => {
+  const f = await lifecycleFixture(t);
+  const source = await fakeInstaller(path.join(f.root, "remote fixture"), [
+    "const clone = process.argv[process.argv.indexOf('--source') + 1];",
+    "const detail = 'clone detail ' + clone;",
+    "console.log(JSON.stringify({ok:false,error:detail,warnings:[detail],doctor:{ok:false,checks:[{name:'source',status:'fail',detail}]}}));",
+    "process.exitCode=1;",
+  ].join("\n"));
+  writeGitFixtureHead(source, "scripts/install.mjs");
+  const removed = { clone: "" };
+  const realRm = fs.rmSync;
+  const mock = t.mock.method(fs, "rmSync", (target: Parameters<typeof fs.rmSync>[0], options?: Parameters<typeof fs.rmSync>[1]) => {
+    if (typeof target === "string" && path.dirname(target) === os.tmpdir() && path.basename(target).startsWith("evolver-plugin-source-")) {
+      removed.clone = target;
+      throw new Error("fixture cleanup refused");
+    }
+    realRm(target, options);
+  });
+  let result;
+  try {
+    result = await installOrUpdateCore({ source: pathToFileURL(source).href, installScheduler: false }, f.opts);
+  } finally {
+    mock.mock.restore();
+    if (removed.clone) await rm(removed.clone, { recursive: true, force: true });
+  }
+  assert.ok(removed.clone, "cleanup path was exercised");
+  assert.equal(result.error, "clone detail [来源地址]");
+  assert.deepEqual(result.warnings, ["clone detail [来源地址]", "未能清理临时安装源"]);
+  assert.equal(result.doctor?.checks[0]?.detail, "clone detail [来源地址]");
+});
+
+test("SemVer orders numeric versions and prereleases without treating invalid versions as upgrades", () => {
+  assert.equal(compareSemver("0.9.0", "0.10.0"), -1);
+  assert.equal(compareSemver("0.10.0", "0.9.0"), 1);
+  assert.equal(compareSemver("v0.9.0-rc.1", "0.9.0"), -1);
+  assert.equal(compareSemver("0.9.0-rc.10", "0.9.0-rc.2"), 1);
+  assert.equal(compareSemver("0.9.0-alpha.1", "0.9.0-alpha.a"), -1);
+  assert.equal(compareSemver("0.9.0-alpha", "0.9.0-alpha.1"), -1);
+  assert.equal(compareSemver("v0.9.0+build.2", "0.9.0+build.1"), 0);
+  assert.equal(compareSemver("0.9.0-rc.01", "0.9.0"), null);
+  assert.equal(compareSemver("0.09.0", "0.9.0"), null);
+  assert.equal(isOlderSemver("0.9.0-rc.1", "0.9.0"), true);
+  assert.equal(isOlderSemver("0.10.0", "0.9.0"), false);
+  assert.equal(isOlderSemver(null, "0.9.0"), false);
+  assert.equal(isOlderSemver("unknown", "0.9.0"), false);
+});
+
+test("sibling, explicit local and remote clone installs refuse downgrade before invoking the installer", { timeout: 180_000 }, async (t) => {
+  const f = await lifecycleFixture(t);
+  const first = await installOrUpdateCore({ installScheduler: false }, f.opts);
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const pkgPath = path.join(f.opts.evolverHome, "core", "package.json");
+  const metaPath = path.join(f.opts.evolverHome, "core", "install-meta.json");
+  const newer = JSON.stringify({ ...JSON.parse(await readFile(pkgPath, "utf8")), version: "0.10.0" });
+  await writeFile(pkgPath, newer);
+  await writeFile(metaPath, JSON.stringify({ ...JSON.parse(await readFile(metaPath, "utf8")), packageVersion: "0.10.0" }));
+  const config = JSON.parse(await readFile(f.config, "utf8"));
+  config.pack.syncTtlHours = 23;
+  const original = Buffer.from(JSON.stringify(config, null, 4) + "\n\n");
+  await writeFile(f.config, original);
+  const ran = path.join(f.root, "unexpected installer execution");
+  const candidate = await fakeInstaller(path.join(f.root, "downgrade candidate"),
+    "import fs from 'node:fs'; fs.writeFileSync(" + JSON.stringify(ran) + ", 'ran');");
+  await writeFile(path.join(candidate, "package.json"), '{"version":"0.9.0"}\n');
+  writeGitFixtureHead(candidate, "package.json", "scripts/install.mjs");
+  for (const input of [{ force: true }, { source: candidate }, { source: pathToFileURL(candidate).href }]) {
+    const blocked = await installOrUpdateCore({ ...input, installScheduler: false }, f.opts);
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error ?? "", /0\.10\.0.*0\.9\.0.*拒绝降级.*allowDowngrade: true/);
+    assert.equal(await readFile(pkgPath, "utf8"), newer);
+    assert.deepEqual(await readFile(f.config), original);
+    assert.equal(fs.existsSync(ran), false);
+  }
+  const allowed = await installOrUpdateCore({ allowDowngrade: true, installScheduler: false }, f.opts);
+  assert.equal(allowed.ok, true, JSON.stringify(allowed));
+  assert.equal(allowed.installedVersion, "0.9.0");
+  assert.equal(JSON.parse(await readFile(pkgPath, "utf8")).version, "0.9.0");
+  assert.deepEqual(await readFile(f.config), original);
+});
+
+async function standaloneLifecycle(root: string) {
+  const plugin = path.resolve(import.meta.dirname, "..");
+  const copy = path.join(root, "plugin only");
+  for (const dir of ["server", "shared"]) await mkdir(path.join(copy, dir), { recursive: true });
+  for (const file of ["server/core-lifecycle.ts", "server/cli-process.ts", "server/bridge-fs.ts", "shared/contracts.ts", "shared/version.ts", "package.json"]) {
+    await copyFile(path.join(plugin, file), path.join(copy, file));
+  }
+  await symlink(path.join(plugin, "node_modules"), path.join(copy, "node_modules"), process.platform === "win32" ? "junction" : "dir");
+  const standalone: typeof import("../server/core-lifecycle.ts") = await import(pathToFileURL(path.join(copy, "server", "core-lifecycle.ts")).href);
+  return standalone;
+}
+
+test("plugin-only uninstall never executes a core without valid install ownership metadata", async (t) => {
+  const f = await lifecycleFixture(t);
+  const standalone = await standaloneLifecycle(f.root);
+  const core = path.join(f.opts.evolverHome, "core");
+  const cli = path.join(core, "dist", "cli.js");
+  const meta = path.join(core, "install-meta.json");
+  const ran = path.join(f.root, "unowned core executed");
+  const program = "require('node:fs').writeFileSync(" + JSON.stringify(ran) + ", 'ran');\n";
+  await mkdir(path.dirname(cli), { recursive: true });
+  await writeFile(cli, program);
+  for (const corrupt of [false, true]) {
+    if (corrupt) await writeFile(meta, "{not valid JSON");
+    const result = await standalone.uninstallCoreFromPlugin({ deleteData: true, deleteConfig: true }, f.opts);
+    assert.equal(result.ok, false);
+    assert.equal(result.coreRemoved, false);
+    assert.match(result.error ?? "", /无法确认托管核心归属/);
+    assert.deepEqual(result.preservedPaths, [core]);
+    assert.deepEqual(result.warnings, ["无法安全确认托管核心的归属，已保留：" + core]);
+    assert.equal(await readFile(cli, "utf8"), program);
+    assert.equal(fs.existsSync(ran), false);
+  }
+});
+
+test("plugin-only uninstall refuses a configured pack aliased into the managed core", async (t) => {
+  const f = await lifecycleFixture(t);
+  const standalone = await standaloneLifecycle(f.root);
+  const core = path.join(f.opts.evolverHome, "core");
+  const cli = path.join(core, "dist", "cli.js");
+  const pack = path.join(core, "nested pack");
+  const alias = path.join(f.root, "pack alias");
+  const ran = path.join(f.root, "core executed");
+  await mkdir(path.dirname(cli), { recursive: true });
+  await mkdir(pack);
+  await writeFile(path.join(pack, "CORE.md"), "preserved pack\n");
+  await symlink(pack, alias, process.platform === "win32" ? "junction" : "dir");
+  await writeFile(f.config, JSON.stringify({ pack: { localRepo: alias } }));
+  await writeFile(path.join(core, "install-meta.json"), JSON.stringify({
+    schemaVersion: 1, coreDir: core, cliEntryPath: cli, installId: "owned core",
+  }));
+  await writeFile(cli, "require('node:fs').writeFileSync(" + JSON.stringify(ran) + ", 'ran');\n");
+  const result = await standalone.uninstallCoreFromPlugin({ deleteData: true, deleteConfig: true }, f.opts);
+  assert.equal(result.ok, false);
+  assert.equal(result.coreRemoved, false);
+  assert.match(result.error ?? "", /配置的方法论包路径与托管核心目录重叠/);
+  assert.deepEqual(result.preservedPaths, [core]);
+  assert.equal(await readFile(path.join(alias, "CORE.md"), "utf8"), "preserved pack\n");
+  assert.equal(fs.existsSync(ran), false);
+  assert.equal(fs.existsSync(path.join(f.opts.evolverHome, ".lifecycle.lock")), false);
+});
+
+test("plugin-only uninstall waits for the installer lock, recovers its stale reaper and preserves a replacement core", { timeout: 20_000 }, async (t) => {
+  const f = await lifecycleFixture(t);
+  const standalone = await standaloneLifecycle(f.root);
+  const core = path.join(f.opts.evolverHome, "core");
+  const cli = path.join(core, "dist", "cli.js");
+  const meta = path.join(core, "install-meta.json");
+  const lock = path.join(f.opts.evolverHome, ".lifecycle.lock");
+  const ready = path.join(f.root, "uninstall started");
+  const release = path.join(f.root, "allow uninstall result");
+  const original = { schemaVersion: 1, coreDir: core, cliEntryPath: cli, installId: "first install" };
+  const live = { pid: process.pid, token: "live lock holder", createdAt: Date.now() };
+  const dead = spawnSync(process.execPath, ["-e", ""], { cwd: f.root, windowsHide: true });
+  assert.equal(dead.status, 0);
+  assert.throws(() => process.kill(dead.pid, 0), { code: "ESRCH" });
+  await mkdir(path.dirname(cli), { recursive: true });
+  await writeFile(meta, JSON.stringify(original));
+  await writeFile(lock, JSON.stringify(live));
+  await writeFile(cli, [
+    "const fs = require('node:fs');",
+    "fs.writeFileSync(" + JSON.stringify(ready) + ", fs.readFileSync(" + JSON.stringify(lock) + "));",
+    "const timer = setInterval(() => {",
+    "  if (!fs.existsSync(" + JSON.stringify(release) + ")) return;",
+    "  clearInterval(timer);",
+    "  console.log(JSON.stringify({ok:true,configRemoved:false,dataRemoved:false,removedDataPaths:[],preservedPaths:[]}));",
+    "}, 20);",
+  ].join("\n"));
+  const operation = standalone.uninstallCoreFromPlugin({}, { ...f.opts, cliPath: cli, timeoutMs: 10_000 });
+  try {
+    assert.equal(await Promise.race([operation.then(() => "settled"), delay(300, "waiting")]), "waiting");
+    assert.equal(fs.existsSync(ready), false);
+    assert.deepEqual(JSON.parse(await readFile(lock, "utf8")), live);
+    // Simulate the competing installer and reaper both crashing without cleanup.
+    await writeFile(lock + ".reap", JSON.stringify({ pid: dead.pid, token: "crashed reaper", createdAt: Date.now() }));
+    await writeFile(lock, JSON.stringify({ pid: dead.pid, token: "crashed holder", createdAt: Date.now() }));
+    const owner = JSON.parse(await readWhenReady(ready));
+    assert.equal(owner.pid, process.pid);
+    assert.notEqual(owner.token, live.token);
+    assert.equal(fs.existsSync(lock + ".reap"), false);
+    const replacement = { ...original, installId: "replacement install" };
+    await writeFile(meta, JSON.stringify(replacement));
+    await writeFile(path.join(core, "replacement"), "leave intact");
+    await writeFile(release, "");
+    const result = await operation;
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.coreRemoved, false);
+    assert.deepEqual(result.preservedPaths, [core]);
+    assert.match(result.warnings.join("\n"), /无法安全确认托管核心的归属/);
+    assert.deepEqual(JSON.parse(await readFile(meta, "utf8")), replacement);
+    assert.equal(await readFile(path.join(core, "replacement"), "utf8"), "leave intact");
+    assert.equal(fs.existsSync(lock), false);
+  } finally {
+    await writeFile(release, "");
+    if (fs.existsSync(lock) && JSON.parse(fs.readFileSync(lock, "utf8")).token === live.token) await rm(lock);
+    await operation;
+  }
+});
+
+test("plugin-only uninstall rejects renamed POSIX and Windows managed launchers into an unowned core", async (t) => {
+  const f = await lifecycleFixture(t);
+  const standalone = await standaloneLifecycle(f.root);
+  const core = path.join(f.opts.evolverHome, "core");
+  const cli = path.join(core, "nested%'fixture", "other-cli.js");
+  const ran = path.join(f.root, "renamed launcher executed");
+  await mkdir(path.dirname(cli), { recursive: true });
+  await writeFile(cli, "require('node:fs').writeFileSync(" + JSON.stringify(ran) + ", 'ran');\n");
+  const posix = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const cmd = (value: string) => '"' + value.replaceAll("%", "%%") + '"';
+  const launchers = [
+    ["renamed posix", "#!/bin/sh\n# agent-evolver-managed-shim\nexec " + posix(process.execPath) + " " + posix(cli) + ' "$@"\n'],
+    // No batch extension: the normal Windows CLI resolver cannot unwrap it.
+    ["renamed windows", "@echo off\r\nrem agent-evolver-managed-shim\r\n" + cmd(process.execPath) + " " + cmd(cli) + " %*\r\n"],
+  ] as const;
+  for (const [name, body] of launchers) {
+    const launcher = path.join(f.root, name);
+    await writeFile(launcher, body, { mode: 0o755 });
+    const launcherLink = path.join(f.root, name + " link");
+    await symlink(launcher, launcherLink, "file");
+    for (const candidate of [launcher, launcherLink]) {
+      const result = await standalone.uninstallCoreFromPlugin({}, { ...f.opts, cliPath: candidate });
+      assert.equal(result.ok, false);
+      assert.match(result.error ?? "", /无法确认托管核心归属/);
+      assert.deepEqual(result.preservedPaths, [core]);
+      assert.equal(await readFile(launcher, "utf8"), body);
+      assert.equal(fs.existsSync(ran), false);
+    }
+  }
+});
+
+test("sibling uninstall surfaces the refused linked-home receipt and preserves the link and destination", async (t) => {
+  const f = await lifecycleFixture(t);
+  const external = path.join(f.root, "retained destination");
+  await mkdir(path.join(external, "core"), { recursive: true });
+  await writeFile(path.join(external, "config.json"), '{"preserve":true}\n');
+  await writeFile(path.join(external, "core", "marker"), "keep");
+  await symlink(external, f.opts.evolverHome, process.platform === "win32" ? "junction" : "dir");
+  const result = await uninstallCoreFromPlugin({ deleteConfig: true, deleteData: true }, f.opts);
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /linked or non-directory evolver home/);
+  assert.deepEqual(result.preservedPaths, [f.opts.evolverHome]);
+  assert.deepEqual(result.warnings, [result.error]);
+  assert.equal(await readFile(path.join(external, "config.json"), "utf8"), '{"preserve":true}\n');
+  assert.equal(await readFile(path.join(external, "core", "marker"), "utf8"), "keep");
+  assert.ok(fs.lstatSync(f.opts.evolverHome).isSymbolicLink());
+});
+
+test("configured pack remote is redacted in install doctor details and uninstall failure receipts", async (t) => {
+  const f = await lifecycleFixture(t);
+  const remoteUrl = "https://fixture-name:fixture-secret@example.test/private-pack-path?key=fixture-query";
+  await mkdir(f.opts.evolverHome);
+  await writeFile(f.config, JSON.stringify({ pack: { remoteUrl } }));
+  const project = path.join(f.root, "registered project");
+  const canonical = "https://example.test/private-pack-path";
+  const detail = "Pack " + remoteUrl + " (" + canonical + ") for " + f.opts.evolverHome + " and " + project;
+  const source = await fakeInstaller(path.join(f.root, "diagnostic source"), "console.log(" + JSON.stringify(JSON.stringify({
+    ok: false, error: detail, warnings: [detail], doctor: { ok: false, checks: [{ name: "pack", status: "fail", detail }] },
+  })) + "); process.exitCode=1;");
+  const install = await installOrUpdateCore({ source }, f.opts);
+  const expected = detail.replace(remoteUrl, "[来源地址]").replace(canonical, "[来源地址]");
+  assert.equal(install.error, expected);
+  assert.deepEqual(install.warnings, [expected]);
+  assert.equal(install.doctor?.checks[0]?.detail, expected);
+  await mkdir(path.join(f.root, "scripts"));
+  await writeFile(path.join(f.root, "scripts", "uninstall.mjs"), "console.log(" + JSON.stringify(JSON.stringify({
+    ok: false, error: detail, warnings: [detail], preservedPaths: [f.opts.evolverHome, remoteUrl],
+  })) + "); process.exitCode=1;");
+  const standalone = await standaloneLifecycle(f.root);
+  const uninstall = await standalone.uninstallCoreFromPlugin({}, f.opts);
+  assert.equal(uninstall.ok, false);
+  assert.equal(uninstall.error, expected);
+  assert.deepEqual(uninstall.warnings, [expected]);
+  assert.deepEqual(uninstall.preservedPaths, [f.opts.evolverHome, "[来源地址]"]);
+});
+
+test("lifecycle diagnostics redact query quotes without swallowing surrounding quotes or punctuation", async (t) => {
+  const f = await lifecycleFixture(t);
+  const redacted = "https://example.test/repo";
+  const privateUrl = "https://fixture-user:fixture-password@example.test/repo";
+  const detail = "plain " + privateUrl + "?a=1'&token=fixture-query#fixture-fragment; " +
+    "quoted '" + privateUrl + "?a=1', colon '" + privateUrl + "?a=1': next, adjacent " +
+    privateUrl + "?first=1," + privateUrl + "?second=2, and (" + privateUrl + "?a=1'&token=fixture-query#fixture-fragment). " +
+    "quoted with an inner quote '" + privateUrl + "?a=1'&token=fixture-query#fixture-fragment'";
+  const expected = "plain " + redacted + "; quoted '" + redacted + "', colon '" + redacted + "': next, adjacent " +
+    redacted + "," + redacted + ", and (" + redacted + "). " +
+    "quoted with an inner quote '" + redacted + "'";
+  const source = await fakeInstaller(path.join(f.root, "quoted URL source"), "console.log(" + JSON.stringify(JSON.stringify({
+    ok: false, error: detail, warnings: [detail], doctor: { ok: false, checks: [{ name: "fixture", status: "fail", detail }] },
+  })) + "); process.exitCode=1;");
+  const result = await installOrUpdateCore({ source }, f.opts);
+  assert.equal(result.ok, false);
+  assert.equal(result.error, expected);
+  assert.deepEqual(result.warnings, [expected]);
+  assert.equal(result.doctor?.checks[0]?.detail, expected);
+});
+
+test("plugin-only uninstall preserves unmanaged and similarly-prefixed foreign shims", { timeout: 180_000 }, async (t) => {
+  const f = await lifecycleFixture(t);
+  const exactPath = path.join(f.root, "owned launchers");
+  const installed = await installOrUpdateCore({ installScheduler: false }, { ...f.opts, binDir: exactPath });
+  assert.equal(installed.ok, true, JSON.stringify(installed));
+  assert.ok(installed.shimPath);
+  assert.ok(installed.cliPath);
+  const standalone = await standaloneLifecycle(f.root);
+  const original = await readFile(installed.shimPath, "utf8");
+  const quote = (value: string) => process.platform === "win32" ? value.replaceAll("%", "%%") : value.replaceAll("'", "'\\''");
+  const foreign = original.replace(quote(installed.cliPath), quote(installed.cliPath + "-foreign"));
+  assert.notEqual(foreign, original);
+  const foreignPath = path.join(f.opts.binDir, path.basename(installed.shimPath));
+  await mkdir(f.opts.binDir);
+  await writeFile(foreignPath, foreign);
+  const otherDir = path.join(f.root, "user launchers");
+  await mkdir(otherDir);
+  const unmanagedPath = path.join(otherDir, path.basename(installed.shimPath));
+  await writeFile(unmanagedPath, "Unmanaged user launcher");
+  const metaPath = path.join(f.opts.evolverHome, "core", "install-meta.json");
+  const meta = JSON.parse(await readFile(metaPath, "utf8"));
+  meta.managedShims.push(unmanagedPath);
+  await writeFile(metaPath, JSON.stringify(meta));
+  const result = await standalone.uninstallCoreFromPlugin({}, f.opts);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.coreRemoved, true);
+  assert.equal(result.configRemoved, false);
+  assert.equal(result.dataRemoved, false);
+  assert.deepEqual(result.removedShims, [installed.shimPath]);
+  assert.ok(result.preservedPaths.includes(foreignPath));
+  assert.ok(result.preservedPaths.includes(unmanagedPath));
+  assert.match(result.warnings.join("\n"), /归属不明/);
+  assert.equal(await readFile(foreignPath, "utf8"), foreign);
+  assert.equal(await readFile(unmanagedPath, "utf8"), "Unmanaged user launcher");
+  assert.ok(result.preservedPaths.includes(f.config));
 });
 
 test("unwraps npm shim and runs a non-npm Windows batch wrapper", async (t) => {
@@ -1480,7 +2144,7 @@ test("mutating RPCs refuse both unreadable and invalid settings before spawning 
   } as unknown as Parameters<typeof contribute>[0]);
   t.after(dispose);
   const targets: Array<[string, unknown]> = [
-    ["sync", {}], ["record-mistake", { summary: "Fixture" }], ["config-save", { patch: {} }],
+    ["core-install", {}], ["core-uninstall", {}], ["sync", {}], ["record-mistake", { summary: "Fixture" }], ["config-save", { patch: {} }],
     ["subscribe", { remoteUrl: "fixture", installScheduler: false }],
     ["evolve", { action: "start", mode: "daily", scope: "global" }],
     ["rollback", { reason: "Fixture" }], ["scheduler", { action: "uninstall" }],
@@ -1805,6 +2469,22 @@ test("Wave 11B Paseo UI guards approval identity and displays save failures with
   assert.match(settings!, /toast\.error\(settings\.saveError\)/);
   assert.match(settings!, /<SettingsRow[^>]*error=\{settings\.saveError\}/);
   assert.match(core!, /仅项目（全部已启用）/);
+});
+
+test("guided lifecycle UI shows version, verification and safe uninstall choices", async () => {
+  const readSection = (file: string) => readFile(path.join(import.meta.dirname, "..", "client", "sections", file), "utf8");
+  const [overview, settings, controls] = await Promise.all([
+    readSection("overview.tsx"), readSection("plugin-settings.tsx"), readSection("core-lifecycle.tsx"),
+  ]);
+  assert.match(overview, /label="核心版本" hint=\{status\?\.coreVersion/);
+  assert.match(overview, /isOlderSemver\(status\.coreVersion, pluginVersion\)/);
+  assert.match(overview, /核心版本高于当前插件.*无需降级/);
+  assert.match(controls, /useRpc\(evolverCoreInstallRpc\)/);
+  assert.match(controls, /doctor\?\.checks\.map/);
+  assert.match(settings, /\[deleteConfig, setDeleteConfig\] = useState\(false\)/);
+  assert.match(settings, /\[deleteData, setDeleteData\] = useState\(false\)/);
+  assert.match(settings, /<Confirm title="确认卸载独立核心"/);
+  assert.match(settings, /useRpc\(evolverCoreUninstallRpc\)/);
 });
 
 test("runEvolverRollback surfaces incomplete targets in summary", async (t) => {

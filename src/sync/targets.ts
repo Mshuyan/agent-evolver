@@ -17,6 +17,7 @@ import {
   installClaudeHook,
   removeAntigravityHooks,
   removeClaudeHook,
+  removeClaudeHookScript,
 } from "./hooks.js";
 
 const MANAGED_SKILL_PREFIX = "methodology-";
@@ -318,6 +319,8 @@ export function uninstallTargets(paths: EvolverPaths): UninstallResult {
     if (removeClaudeHook(paths.claudeSettingsFile)) {
       cleanedFiles.push(paths.claudeSettingsFile);
     }
+    const script = removeClaudeHookScript(paths.evolverHome, paths.syncStateFile);
+    if (script) removedPaths.push(script);
   } catch {
     // Corrupt user settings: leave them untouched rather than fail uninstall.
   }

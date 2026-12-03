@@ -389,3 +389,37 @@ export function removeClaudeHook(settingsFile: string): boolean {
   writeJsonAtomic(settingsFile, settings);
   return true;
 }
+
+/** Retire a generated Claude script, including older versions without a marker. */
+export function removeClaudeHookScript(evolverHome: string, syncStateFile: string): string | null {
+  const hooksDir = path.join(evolverHome, "hooks");
+  const dir = fs.lstatSync(hooksDir, { throwIfNoEntry: false });
+  if (!dir?.isDirectory() || dir.dev !== fs.statSync(evolverHome).dev ||
+      path.relative(fs.realpathSync(evolverHome), fs.realpathSync(hooksDir)) !== "hooks") return null;
+  const script = path.join(hooksDir, CLAUDE_HOOK_TAG + ".mjs");
+  if (!fs.lstatSync(script, { throwIfNoEntry: false })?.isFile()) return null;
+
+  const original = fs.readFileSync(script, "utf8").replace(/\r\n/g, "\n");
+  const field = (name: string): unknown => JSON.parse(original.match(new RegExp("^const " + name + " = (.*);$", "m"))?.[1] ?? "null");
+  let expected: string;
+  try {
+    const cliEntryPath = field("CLI_ENTRY");
+    const recordedHome = field("EVOLVER_HOME");
+    const recordedState = field("SYNC_STATE_FILE");
+    const homeDir = field("HOME_DIR");
+    const ttlMs = field("TTL_MS");
+    if (typeof cliEntryPath !== "string" || typeof recordedHome !== "string" ||
+        typeof recordedState !== "string" || (homeDir !== null && typeof homeDir !== "string") ||
+        typeof ttlMs !== "number" || !Number.isFinite(ttlMs) || ttlMs < 3_600_000 ||
+        path.relative(evolverHome, recordedHome) !== "" || path.relative(syncStateFile, recordedState) !== "") return null;
+    expected = buildSessionSyncScript({
+      cliEntryPath, syncStateFile: recordedState, evolverHome: recordedHome,
+      homeDir: homeDir ?? undefined, ttlHours: 1, printJsonAck: false,
+    }).replace("const TTL_MS = 3600000;", "const TTL_MS = " + ttlMs + ";");
+  } catch { return null; }
+  if (original !== expected) return null;
+
+  fs.unlinkSync(script);
+  if (fs.readdirSync(hooksDir).length === 0) fs.rmdirSync(hooksDir);
+  return script;
+}

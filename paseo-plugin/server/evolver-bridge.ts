@@ -11,6 +11,7 @@ export {
   inspectEvolverMethodology, applyEvolverGlobalReview,
 } from "./control-plane.ts";
 export type { EvolverBridgeOptions, PaseoApi, SyncMethodologyOptions } from "./types.ts";
+export { installOrUpdateCore, uninstallCoreFromPlugin, type EvolverCoreLifecycleOptions } from "./core-lifecycle.ts";
 export { getEvolverStatus } from "./status.ts";
 export { lookupMethodology } from "./lookup.ts";
 export { syncMethodology } from "./remote-sync.ts";

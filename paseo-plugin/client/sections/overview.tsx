@@ -7,6 +7,8 @@ import {
   evolverDoctorRpc, evolverEvolveDryRunRpc, evolverEvolveRpc, evolverInspectRpc, evolverReviewApplyRpc,
   evolverRollbackRpc, evolverSyncRpc, type EvolverStatusResult, type PendingGlobalReview,
 } from "../../shared/contracts.ts";
+import { compareSemver, isOlderSemver, pluginVersion } from "../../shared/version.ts";
+import { CoreInstallControls, useCoreLifecycleBusy } from "./core-lifecycle.tsx";
 import { choice, Confirm, formatTime, JsonText, message, queryRoot, Result, useAction, type Theme } from "./common.tsx";
 import { MethodologyModal } from "./methodology-modal.tsx";
 
@@ -41,6 +43,7 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
   const evolveRpc = useRpc(evolverEvolveRpc);
   const cache = useQueryClient();
   const cliReady = Boolean(status?.cliPath);
+  const lifecycleBusy = useCoreLifecycleBusy(host);
   const inspectRpc = useRpc(evolverInspectRpc);
   const inspect = useQuery({
     queryKey: [...queryRoot(host), "inspect"],
@@ -76,7 +79,7 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
 
   const evolving = evolve.isPending || activeRun?.pending === true;
   const busy = sync.isPending || preview.isPending || doctor.isPending || evolving || rollback.isPending || approve.isPending;
-  const disabled = busy || !cliReady;
+  const disabled = busy || lifecycleBusy || !cliReady;
   const projects = (status?.projects ?? []).filter((item) => item.enabled);
   const selectedProject = projects.some((item) => item.rootPath === projectDir) ? projectDir : "";
   const tags = status?.rollbackTags ?? [];
@@ -95,8 +98,11 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
     <SettingsSection title="核心状态">
       <SettingsCard>
         <SettingsRow label={cliReady ? "已找到独立核心" : loading ? "正在查找独立核心…" : "未找到独立核心"}
-          hint={status?.cliPath ?? "请在守护进程机器上初始化核心，或在插件设置中指定 CLI 路径。"}
+          hint={status?.cliPath ?? "可在这里安装独立核心，或在插件设置中指定已有的 CLI 路径。"}
           error={error ?? status?.error} />
+        {cliReady && <SettingsRow label="核心版本" hint={status?.coreVersion ?? "未知"} />}
+        {status?.coreVersion && compareSemver(status.coreVersion, pluginVersion) === 1 &&
+          <SettingsRow label={"核心版本高于当前插件（" + pluginVersion + "），无需降级"} />}
         {!cliReady && <SettingsAction label="更改查找路径" actionLabel="打开插件设置" onPress={openPlugin} />}
         {cliReady && !status?.installed && <SettingsRow label="尚未初始化" hint="可在核心配置里订阅方法论包，保存本机核心配置。" />}
         <SettingsAction label="重新读取本机状态" actionLabel="刷新"
@@ -111,6 +117,9 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
         <SettingsRow label="固化建议与运行记录" hint={(status?.hardenSuggestionsCount ?? 0) + " 条建议 · " + (status?.recentRunCount ?? 0) + " 次运行"} />
         {status?.recentRetros.map((retro) => <SettingsRow key={retro.date} label={"复盘 · " + retro.date} hint={retro.summary} />)}
       </SettingsCard>
+      <CoreInstallControls card host={host} evolverHome={status?.evolverHome} disabled={busy || !status?.ok}
+        mode={!status?.ok ? "none" : !cliReady ? "setup" :
+          isOlderSemver(status.coreVersion, pluginVersion) ? "upgrade" : "none"} />
     </SettingsSection>
 
     <SettingsSection title="快捷操作">

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { hasUnsafeUninstallHome } from "../commands/uninstall.js";
 import { createDefaultConfig, loadConfig } from "../config.js";
 import { expandTilde, resolvePaths, type EvolverPaths } from "../paths.js";
 import { installScheduler } from "../sync/scheduler.js";
@@ -36,7 +37,9 @@ export function createCliContext(cmd: string, parsed: ParsedFlags, cliEntryPath:
   const paths = resolvePaths({ evolverHome: textFlag(flags, "evolver-home") });
   if (cmd === "init") rejectUnsupportedDryRun(flags, "init");
   const initializeConfig = cmd === "init" && (Boolean(flags.force) || !fs.existsSync(paths.configFile));
-  const config = initializeConfig ? createDefaultConfig(paths) : loadConfig(paths);
+  const unsafeUninstall = cmd === "uninstall" && hasUnsafeUninstallHome(paths.evolverHome);
+  const config = unsafeUninstall ? createDefaultConfig(paths, { detectRunner: false })
+    : initializeConfig ? createDefaultConfig(paths) : loadConfig(paths);
   const context: CliContext = {
     ...parsed,
     trigger,

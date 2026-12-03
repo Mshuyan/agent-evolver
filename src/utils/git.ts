@@ -10,6 +10,7 @@ export interface GitRunOptions {
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   input?: string;
+  maxBuffer?: number;
 }
 
 export function runGit(args: string[], opts?: GitRunOptions): string {
@@ -20,14 +21,15 @@ export function runGit(args: string[], opts?: GitRunOptions): string {
     encoding: "utf8",
     input: opts?.input,
     timeout: opts?.timeoutMs ?? 15000,
+    ...(opts?.maxBuffer === undefined ? {} : { maxBuffer: opts.maxBuffer }),
     stdio: [opts?.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   }).trim();
 }
 
-export function isGitRepo(dirPath: string): boolean {
+export function isGitRepo(dirPath: string, opts?: Pick<GitRunOptions, "env">): boolean {
   if (!fs.existsSync(path.join(dirPath, ".git"))) return false;
   try {
-    return runGit(["rev-parse", "--is-inside-work-tree"], { cwd: dirPath }) === "true";
+    return runGit(["rev-parse", "--is-inside-work-tree"], { cwd: dirPath, env: opts?.env }) === "true";
   } catch {
     return false;
   }
@@ -39,9 +41,9 @@ export function isBareGitRepo(dirPath: string): boolean {
   catch { return false; }
 }
 
-export function gitInit(dirPath: string, branch = "main"): void {
+export function gitInit(dirPath: string, branch = "main", opts?: Pick<GitRunOptions, "env">): void {
   fs.mkdirSync(dirPath, { recursive: true });
-  runGit(["init", "-b", branch], { cwd: dirPath });
+  runGit(["init", "-b", branch], { cwd: dirPath, env: opts?.env });
 }
 
 export interface RemoteTagRef {
@@ -329,8 +331,8 @@ function gitIndexEntries(repoDir: string): Buffer {
   });
 }
 
-export function gitLsTrackedSymlinks(repoDir: string): string[] {
-  return gitIndexEntries(repoDir).toString("utf8").split("\0")
+export function gitLsTrackedSymlinks(dirPath: string, opts?: Pick<GitRunOptions, "env">): string[] {
+  return runGit(["ls-files", "--stage", "-z"], { cwd: dirPath, env: opts?.env, maxBuffer: GIT_EXPORT_MAX_BUFFER }).split("\0")
     .filter((entry) => entry.startsWith("120000 "))
     .map((entry) => entry.slice(entry.indexOf("\t") + 1));
 }

@@ -286,6 +286,35 @@ export const evolverRollbackRpc = defineRpc({
   name: "evolver.rollback", input: z.object({ toTag: text.optional(), reason: text }),
   output: z.object({ ok: z.boolean(), rolledBackTo: z.string().optional(), summary: z.string(), error }),
 });
+export const evolverCoreInstallRpc = defineRpc({
+  name: "evolver.core-install",
+  input: z.object({
+    source: z.string().optional(), packUrl: z.string().optional(),
+    installScheduler: z.boolean().optional(), force: z.boolean().optional(),
+    allowDowngrade: z.boolean().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(), installedVersion: error, cliPath: error, evolverHome: z.string(),
+    coreDir: error, shimPath: error, packVersion: error, syncedTargets: z.array(z.string()),
+    scheduler: error, doctor: z.object({ ok: z.boolean(), checks: z.array(doctorCheckSchema) }).nullable(),
+    warnings: z.array(z.string()), error,
+  }),
+});
+export const evolverCoreUninstallRpc = defineRpc({
+  name: "evolver.core-uninstall",
+  input: z.object({ deleteConfig: z.boolean().optional(), deleteData: z.boolean().optional(), keepCore: z.boolean().optional() }),
+  output: z.object({
+    ok: z.boolean(), configRemoved: z.boolean(), dataRemoved: z.boolean(), coreRemoved: z.boolean(),
+    removedDataPaths: z.array(z.string()), removedShims: z.array(z.string()), preservedPaths: z.array(z.string()),
+    warnings: z.array(z.string()), error,
+  }),
+});
+
+export type EvolverCoreInstallInput = z.input<typeof evolverCoreInstallRpc.input>;
+export type EvolverCoreInstallResult = z.output<typeof evolverCoreInstallRpc.output>;
+export type EvolverCoreUninstallInput = z.input<typeof evolverCoreUninstallRpc.input>;
+export type EvolverCoreUninstallResult = z.output<typeof evolverCoreUninstallRpc.output>;
+
 export const evolverDoctorRpc = defineRpc({
   name: "evolver.doctor", input: emptyInput,
   output: z.object({ ok: z.boolean(), reportOk: z.boolean(), checks: z.array(doctorCheckSchema), error }),
@@ -331,6 +360,8 @@ export const evolverStatusRpc = defineRpc({
     ok: z.boolean(),
     installed: z.boolean(),
     cliPath: z.string().nullable(),
+    coreVersion: z.string().nullable().optional(),
+    managedCorePath: z.string().nullable().optional(),
     evolverHome: z.string(),
     packVersion: z.string().nullable(),
     lastSyncedAt: z.string().nullable(),
