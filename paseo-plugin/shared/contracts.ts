@@ -137,6 +137,10 @@ export const runLogEntrySchema = z.object({
   trigger: z.enum(runTriggers), status: z.enum(runStatuses),
   versionBefore: z.string().nullable().optional(), versionAfter: z.string().nullable().optional(),
   summary: z.string(), error: z.string().nullable().optional(), details: record.optional(),
+  runnerFailure: z.object({
+    runner: runnerAdapterSchema, exitCode: z.number().int().nullable(),
+    code: z.string().optional(), signal: z.string().optional(), stderrTail: z.string(),
+  }).optional(),
 });
 export const projectListEntrySchema = projectEntrySchema.extend({
   packVersion: z.string().nullable(),

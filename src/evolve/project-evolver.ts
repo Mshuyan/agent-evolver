@@ -414,7 +414,7 @@ async function runProjectEvolveInner(
     manifest: currentManifest, incidents, candidates, scorecard, recentScorecards, recentRetros,
   });
   const run = await runWithOptionalFallback(config.runner, prompt, {
-    mockHandler: opts.mockHandler, parseAndValidate: parseEvolutionProposal,
+    paths, mockHandler: opts.mockHandler, parseAndValidate: parseEvolutionProposal,
   });
   const originalProposal = run.parsed ?? parseEvolutionProposal(run.output);
   const gate = () => {
@@ -454,7 +454,7 @@ async function runProjectEvolveInner(
         const repair = await runLintRepair(config.runner, {
           mode: opts.mode, date, originalProposal: proposal, lintIssues: staged.lint.issues,
           coreMarkdown: core, manifest: currentManifest,
-        }, { mockHandler: opts.mockHandler });
+        }, { paths, mockHandler: opts.mockHandler });
         const repaired = repair.parsed!;
         staged = stageProjectProposal(stageContext, "repair", repaired);
         proposal = repaired;
@@ -471,7 +471,7 @@ async function runProjectEvolveInner(
       proposal, currentCore: core, stagedCore: fs.readFileSync(path.join(stagingPack, "CORE.md"), "utf8"),
       stagedManifest, scorecard, incidents, candidates: gated.candidates,
       redactOpts: { homeDir: paths.homeDir, denylistPatterns: config.redaction.denylistPatterns },
-    }), { mockHandler: opts.mockHandler });
+    }), { paths, mockHandler: opts.mockHandler });
     if (reviewerOutcome && !reviewerOutcome.approved) {
       return finish("reviewer_rejected", { ...details, lint, reviewerOutcome }, "Independent reviewer blocked publishing");
     }

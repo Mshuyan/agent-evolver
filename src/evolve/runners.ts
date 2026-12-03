@@ -1,13 +1,17 @@
 import fs from "node:fs";
+import path from "node:path";
+import { resolvePaths, type EvolverPaths } from "../paths.js";
 import type { EvolverConfig, ReviewerFeedback, RunnerSpec } from "../types.js";
 import { execCliSync } from "../utils/proc.js";
+import { runnerProcessError } from "./runner-diagnostics.js";
 import { acceptLintRepair, buildLintRepairPrompt, parseEvolutionProposal, parseReviewerFeedback, type LintRepairContext } from "./prompts.js";
 
 export interface RunnerExecutionOptions {
   mockHandler?: (prompt: string) => string;
   execCli?: typeof execCliSync;
-  /** A disposable working directory for runners consuming untrusted pack text. */
-  isolatedCwd?: string;
+  paths?: EvolverPaths;
+  /** Keep merge prompts detached from the user's Codex configuration. */
+  ignoreCodexUserConfig?: boolean;
 }
 
 function runnerEffort(spec: RunnerSpec): string | undefined {
@@ -15,7 +19,11 @@ function runnerEffort(spec: RunnerSpec): string | undefined {
   return value && !/^(auto|default)$/i.test(value) ? value : undefined;
 }
 
-export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string, isolated = false) {
+export function runnerWorkRoot(paths: EvolverPaths): string {
+  return path.join(paths.privateDir, "runner-work");
+}
+
+export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string, cwd: string, ignoreCodexUserConfig = false) {
   const effort = runnerEffort(spec);
   const cli = (command: string, args: string[], stdinArgs?: string[]) =>
     ({ command, args, windowsPrompt: { text: prompt, stdinArgs } });
@@ -52,8 +60,9 @@ export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string, isola
   }
 
   if (spec.adapter === "codex-cli") {
-    const args = ["exec"];
-    if (isolated) args.push("--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config");
+    // Codex returns the proposal on stdout. The core alone stages and publishes it.
+    const args = ["exec", "--cd", cwd, "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check"];
+    if (ignoreCodexUserConfig) args.push("--ignore-user-config");
     if (spec.model && spec.model !== "default") {
       args.push("-m", spec.model);
     }
@@ -81,14 +90,29 @@ export async function invokeRunner(
     throw new Error("Mock runner requires either mockHandler or valid mockResponsePath");
   }
 
-  const cli = buildRunnerCliInvocation(spec, prompt, opts?.isolatedCwd !== undefined);
+  const root = runnerWorkRoot(opts?.paths ?? resolvePaths());
+  const cli = buildRunnerCliInvocation(spec, prompt, root, opts?.ignoreCodexUserConfig);
   if (cli) {
-    return (opts?.execCli ?? execCliSync)(cli.command, cli.args, {
-      timeout: timeoutMs,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsPrompt: cli.windowsPrompt,
-      ...(opts?.isolatedCwd === undefined ? {} : { cwd: opts.isolatedCwd }),
-    });
+    let cwd: string | undefined;
+    try {
+      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+      cwd = fs.mkdtempSync(path.join(root, "run-"));
+      const invocation = buildRunnerCliInvocation(spec, prompt, cwd, opts?.ignoreCodexUserConfig)!;
+      return (opts?.execCli ?? execCliSync)(invocation.command, invocation.args, {
+        cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        timeout: timeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+        windowsPrompt: invocation.windowsPrompt,
+      });
+    } catch (error) {
+      throw runnerProcessError(spec.adapter, error, prompt);
+    } finally {
+      if (cwd) {
+        try { fs.rmSync(cwd, { recursive: true, force: true }); }
+        catch { /* A process may still own a file. Never reuse this directory. */ }
+      }
+    }
   }
 
   if (spec.adapter === "openai-compatible") {

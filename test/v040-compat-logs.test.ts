@@ -97,14 +97,20 @@ test("npm JS shims and a native Windows batch fallback transport arguments", (t)
   }
 });
 
-test("all five runner adapters preserve short arguments and use supported Windows long-prompt transports", async (t) => {
-  const { home } = fixture(t);
+test("all five runner adapters isolate a non-Git caller and preserve short and long prompt transports", async (t) => {
+  const previous = process.cwd();
+  t.after(() => process.chdir(previous));
+  const { home, paths } = fixture(t);
+  const caller = path.join(home, "System32");
+  fs.mkdirSync(caller);
+  process.chdir(caller);
+  assert.equal(fs.existsSync(path.join(caller, ".git")), false);
   const bin = path.join(home, "bin");
   const js = write(path.join(bin, "node_modules", "cli-fixture", "cli.cjs"), [
     'const args = process.argv.slice(2);',
     'const useStdin = args.includes("-") || (args[0] === "-p" && args[1] === "--output-format") ||',
     '  (args[0] === "run" && args.length === 5);',
-    'console.log(JSON.stringify({ args, input: useStdin ? require("node:fs").readFileSync(0, "utf8") : null }));',
+    'console.log(JSON.stringify({ cwd: process.cwd(), args, input: useStdin ? require("node:fs").readFileSync(0, "utf8") : null }));',
   ].join("\n"));
   for (const cmd of ["claude", "agy", "opencode", "dsh", "codex"]) {
     if (process.platform === "win32") {
@@ -126,12 +132,23 @@ test("all five runner adapters preserve short arguments and use supported Window
   ] as const;
   for (const [adapter, shortArgs, stdinArgs] of adapters) {
     const spec: RunnerSpec = { adapter, model: "fixture", timeoutSeconds: 10, effort: "high" };
-    assert.deepEqual(JSON.parse(await invokeRunner(spec, short)), { args: shortArgs, input: null });
+    const codexArgs = (cwd: string, args: readonly string[]) => adapter === "codex-cli"
+      ? ["exec", "--cd", cwd, "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", ...args.slice(1)] : args;
+    const a = JSON.parse(await invokeRunner(spec, short, { paths }));
+    const b = JSON.parse(await invokeRunner(spec, long, { paths }));
+    assert.deepEqual(a, { cwd: a.cwd, args: codexArgs(a.cwd, shortArgs), input: null });
     const useStdin = stdinArgs !== null;
-    assert.deepEqual(JSON.parse(await invokeRunner(spec, long)), {
-      args: useStdin ? stdinArgs : shortArgs.map((arg) => arg === short ? long : arg),
+    assert.deepEqual(b, {
+      cwd: b.cwd,
+      args: codexArgs(b.cwd, useStdin ? stdinArgs : shortArgs.map((arg) => arg === short ? long : arg)),
       input: useStdin ? long : null,
     });
+    for (const cwd of [a.cwd, b.cwd]) {
+      assert.equal(path.dirname(cwd), fs.realpathSync(path.join(paths.privateDir, "runner-work")));
+      assert.notEqual(cwd, caller);
+      assert.equal(fs.existsSync(cwd), false);
+    }
+    assert.notEqual(a.cwd, b.cwd);
   }
 });
 

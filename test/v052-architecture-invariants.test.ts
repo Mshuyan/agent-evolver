@@ -264,8 +264,9 @@ test("all evolution prompts keep line 2 internal, compact inputs and retain prot
 
 test("runner transport uses stdin consistently, retaining a native argv budget", () => {
   const text = "fixture\n".repeat(1800);
+  const cwd = path.resolve("runner-work", "run-XXXXXX");
   for (const platform of ["win32", "linux", "darwin"] as const) {
-    const dsh = buildRunnerCliInvocation({ adapter: "dsh-cli", model: "default", timeoutSeconds: 5 }, text)!;
+    const dsh = buildRunnerCliInvocation({ adapter: "dsh-cli", model: "default", timeoutSeconds: 5 }, text, cwd)!;
     const plan = planCliInvocation("fixture.exe", dsh.args, dsh.windowsPrompt, platform);
     assert.deepEqual(plan.args, ["headless", "-"]);
     assert.equal(plan.input, text);
@@ -275,7 +276,7 @@ test("runner transport uses stdin consistently, retaining a native argv budget",
     assert.equal(option.input, "-fixture");
   }
   const agy = buildRunnerCliInvocation({ adapter: "antigravity-cli", model: "default", timeoutSeconds: 5 },
-    "x".repeat(MAX_EVOLUTION_PROMPT_CHARS))!;
+    "x".repeat(MAX_EVOLUTION_PROMPT_CHARS), cwd)!;
   assert.equal(planCliInvocation("fixture.exe", agy.args, agy.windowsPrompt, "win32").viaShell, false);
   assert.throws(() => planCliInvocation("fixture.cmd", agy.args, agy.windowsPrompt, "win32"), /batch command-line limit/);
 });

@@ -2,13 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { hasUnsafeUninstallHome } from "../commands/uninstall.js";
 import { createDefaultConfig, loadConfig } from "../config.js";
+import { withRunnerFailureSink } from "../evolve/runner-diagnostics.js";
 import { expandTilde, resolvePaths, type EvolverPaths } from "../paths.js";
 import { installScheduler } from "../sync/scheduler.js";
 import type { EvolutionScope, EvolverConfig, RunLogCommand, RunLogEntry, RunTrigger, SchedulerBackend } from "../types.js";
 import { appendRunLog, recordRuntimeMetadata, resolveRunTrigger } from "../utils/run-log.js";
 import { logErrorMessage, messageOf, readPackageVersion, rejectUnsupportedDryRun, textFlag, versionAt, type ParsedFlags } from "./args.js";
 
-type RunOutcome = Pick<RunLogEntry, "summary" | "status" | "error" | "details" | "versionAfter">;
+type RunOutcome = Pick<RunLogEntry, "summary" | "status" | "error" | "details" | "versionAfter" | "runnerFailure">;
 
 interface LogRunOptions {
   disabled?: boolean;
@@ -83,7 +84,7 @@ export async function logRun<T>(
   let result: T;
   try {
     if (options.runtime) runtime();
-    result = await execute(outcome);
+    result = await withRunnerFailureSink((failure) => { outcome.runnerFailure = failure; }, () => execute(outcome));
   } catch (error) {
     outcome.summary = label + " failed";
     outcome.status = "error";

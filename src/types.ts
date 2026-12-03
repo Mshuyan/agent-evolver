@@ -54,6 +54,14 @@ export interface RuntimeMetadata {
   updatedAt: string;
 }
 
+export interface RunnerFailure {
+  runner: RunnerAdapterName;
+  exitCode: number | null;
+  code?: string;
+  signal?: string;
+  stderrTail: string;
+}
+
 export interface RunLogEntry {
   id: string;
   startedAt: string;
@@ -68,6 +76,7 @@ export interface RunLogEntry {
   versionAfter?: string | null;
   summary: string;
   error?: string | null;
+  runnerFailure?: RunnerFailure;
   details?: Record<string, unknown>;
 }
 
