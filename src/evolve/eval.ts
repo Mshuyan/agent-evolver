@@ -486,6 +486,8 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
   });
   const minCutoff = cutoffs.every((version): version is string => version !== undefined)
     ? cutoffs.sort(compareSemverStrings)[0] : undefined;
+  const revertVersion = minCutoff && cutoffs.every((version) => version !== undefined &&
+    compareSemverStrings(version, minCutoff) === 0) ? minCutoff : undefined;
   const targetRollbackVersion = activeVersion && minCutoff
     ? opts.listRollbackVersions()
         .filter((version) => parseSemverTuple(version) && compareSemverStrings(version, minCutoff) < 0 &&
@@ -498,6 +500,7 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
         shouldRollback: true,
         tier: immediateOffenders.length > 0 ? "immediate" : "windowed",
         targetVersion: targetRollbackVersion,
+        ...(revertVersion ? { revertVersion } : {}),
         offendingPrincipleIds,
         reason:
           immediateOffenders.length > 0

@@ -379,11 +379,11 @@ async function runProjectEvolveInner(
   const manifest = optionalManifest(project);
   const rollback = scorecard.rollbackDecision;
   const lintOptions = { extraDenylist: config.redaction.denylistPatterns, layout: "staged" as const };
-  if (rollback.shouldRollback && !evidenceNote && project.publishMode === "auto" && !opts.dryRun) {
+  if (rollback.shouldRollback && rollback.revertVersion && !evidenceNote && project.publishMode === "auto" && !opts.dryRun) {
     const restored = withFileLockSync(privatePaths.lockFile, () => {
       assertCurrentBase();
       const result = rollbackProjectFromSnapshot(project, privatePaths, {
-        toVersion: rollback.targetVersion ?? undefined,
+        revertVersion: rollback.revertVersion,
         reason: rollback.reason,
         ...lintOptions,
       });

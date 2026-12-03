@@ -29,7 +29,8 @@ export async function doctor({ config, paths }: CliContext): Promise<void> {
 
 export async function project({ positional, flags, config, paths, logRun }: CliContext): Promise<void> {
   const sub = positional[1];
-  const mutating = sub !== undefined && ["enable", "disable", "apply", "rollback", "uninstall"].includes(sub);
+  const mutating = sub !== undefined && ["enable", "disable", "apply", "rollback", "uninstall"].includes(sub)
+    && !(sub === "rollback" && flags.preview === true);
   if (mutating) rejectUnsupportedDryRun(flags, "project " + sub);
   const flaggedDir = textFlag(flags, "project");
   const positionalDir = positional[2];
@@ -60,7 +61,9 @@ export async function project({ positional, flags, config, paths, logRun }: CliC
       case "apply":
         return applyProjectReview(config, paths, { dirOrId: dir, reviewPath: textFlag(flags, "review"), expectedDigest: textFlag(flags, "digest") });
       case "rollback":
-        return rollbackProject(config, paths, { dirOrId: dir, toVersion: textFlag(flags, "to"), reason: textFlag(flags, "reason") });
+        return rollbackProject(config, paths, { dirOrId: dir, toVersion: textFlag(flags, "to"),
+          revertVersion: textFlag(flags, "revert"), preview: flags.preview === true, expectedPreview: textFlag(flags, "expect-preview"),
+          reason: textFlag(flags, "reason") });
       case "uninstall":
         return uninstallProject(config, paths, {
           dirOrId: dir, keepConfig: flags["keep-config"] === true, removePrivate: flags["remove-private"] === true,

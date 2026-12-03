@@ -39,6 +39,7 @@ export interface PushReadinessResult {
 
 export interface PushReadinessOptions {
   timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
   runPushDryRun?: (args: {
     repoDir: string;
     destination: string;
@@ -311,7 +312,7 @@ export function checkPackPushReadiness(
 
   const timeoutMs = Math.max(1, opts?.timeoutMs ?? DEFAULT_PUSH_PROBE_TIMEOUT_MS);
   // Classifiers below depend on Git's stable English transport diagnostics.
-  const env = { ...nonInteractivePushEnv(), LC_ALL: "C" };
+  const env = { ...nonInteractivePushEnv(opts?.env), LC_ALL: "C" };
   const refspec = `${srcRef}:refs/heads/${branch}`;
 
   try {

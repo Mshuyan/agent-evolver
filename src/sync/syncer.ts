@@ -2,8 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { getGlobalDenylistPatterns, saveConfig } from "../config.js";
-import { fingerprintPackTree } from "../pack/review-content.js";
+import { getGlobalDenylistPatterns, loadConfig, loadSyncModelConfig, runtimeConfigFromView, saveConfig, saveSyncModelConfig } from "../config.js";
+import { fingerprintPackTree, sha256 } from "../pack/review-content.js";
+import { inspectRuleRemote, requireRuleRemote, ruleGitEnv, validateRuleRemote } from "../pack/git-transport.js";
+import { checkPackPushReadiness } from "../pack/push-check.js";
 import { lintPack } from "../pack/lint.js";
 import { readManifest } from "../pack/manifest.js";
 import type { EvolverPaths } from "../paths.js";
@@ -11,6 +13,7 @@ import { expandTilde } from "../paths.js";
 import type {
   DeploymentRecord,
   EvolverConfig,
+  EvolverConfigV2,
   SyncState,
   TargetName,
 } from "../types.js";
@@ -26,14 +29,19 @@ import {
 } from "../utils/fs.js";
 import {
   gitClone,
+  gitCommitAll,
+  gitCurrentBranch,
   gitFetchAndPull,
   gitHeadHash,
+  gitInit,
   gitLatestSemverTag,
   gitLsRemoteHead,
   gitLsRemoteTags,
+  gitPush,
   isBareGitRepo,
   isGitRepo,
   resolveGitRemote,
+  runGit,
 } from "../utils/git.js";
 import { withFileLockSync } from "../utils/lock.js";
 import { appendRunLog, resolveRunTrigger } from "../utils/run-log.js";
@@ -87,6 +95,11 @@ const EMPTY_STATE: SyncStateExtended = {
   remoteHash: null,
   lastRemoteTag: null,
 };
+
+export function isRuleGitSource(sourceLocation: string): boolean {
+  const source = resolveGitRemote(sourceLocation);
+  return isGitRepo(source) || isBareGitRepo(source) || !fs.existsSync(source);
+}
 
 export function isSyncStateStale(
   syncStateFile: string,
@@ -214,6 +227,183 @@ function stageAndActivatePack(
   }
 }
 
+interface RuleConnectionOptions {
+  branch?: string;
+  preview?: boolean;
+  confirmation?: string;
+  cliEntryPath?: string;
+  persist?: boolean;
+  useCurrentTarget?: boolean;
+  checkOnOpen?: boolean;
+  legacyRuntime?: EvolverConfig;
+}
+
+function snapshotRuleDirectory(localRepo: string, paths: EvolverPaths): string {
+  const id = Date.now() + "-connection-" + randomUUID();
+  const backup = path.join(paths.privateDir, "recovery", id);
+  const physicalRepo = fs.realpathSync(localRepo);
+  ensureDir(paths.privateDir);
+  const physicalPrivate = fs.realpathSync(paths.privateDir);
+  const overlaps = (from: string, to: string) => {
+    const relative = path.relative(from, to);
+    return !relative || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
+  };
+  if (overlaps(physicalRepo, physicalPrivate) || overlaps(physicalPrivate, physicalRepo)) {
+    throw new Error("Rule repository overlaps its recovery directory");
+  }
+  copyTreePreservingLinks(localRepo, path.join(backup, "pack"));
+  writeJsonAtomic(path.join(backup, "snapshot.json"), { id, reason: "rule-source-connection" });
+  return id;
+}
+
+function configureOrigin(repo: string, source: string): void {
+  const remotes = runGit(["remote"], { cwd: repo }).split(/\r?\n/);
+  runGit(remotes.includes("origin") ? ["remote", "set-url", "origin", source] :
+    ["remote", "add", "origin", source], { cwd: repo });
+  if (runGit(["config", "--get-all", "remote.origin.url"], { cwd: repo }).split(/\r?\n/).length !== 1) {
+    throw new Error("Origin has multiple configured addresses");
+  }
+  try { runGit(["config", "--unset-all", "remote.origin.pushurl"], { cwd: repo }); }
+  catch (error) { if ((error as { status?: number }).status !== 5) throw error; }
+}
+
+/** Preparations operate on an isolated candidate. Only validated content reaches the live directory. */
+async function prepareRuleConnection(
+  staging: string, localRepo: string, hasLocal: boolean, target: EvolverConfig,
+  paths: EvolverPaths, source: string, head: string, env: NodeJS.ProcessEnv,
+): Promise<ReconcileResult> {
+  if (!hasLocal) {
+    try { gitClone(source, staging, target.pack.branch, env); }
+    catch { throw new Error("Cannot clone the subscribed rule branch"); }
+    if (gitHeadHash(staging) !== head) throw new Error("Rule repository preview changed; retry");
+    return { status: "fast-forward", aiMergedFiles: [], autoMergedFiles: [], warnings: [], pushed: false };
+  }
+  const hasGit = isGitRepo(localRepo);
+  if (hasGit && !fs.lstatSync(path.join(localRepo, ".git")).isDirectory()) {
+    throw new Error("Cannot import from a linked local Git worktree during rule source connection");
+  }
+  copyTreePreservingLinks(localRepo, staging);
+  if (!hasGit) {
+    const invalid = lintErrors(staging, target);
+    if (invalid) throw new Error("Local rule directory cannot be imported safely: " + invalid);
+    gitInit(staging, target.pack.branch);
+    gitCommitAll(staging, "Import existing local rule content");
+  } else if (gitCurrentBranch(staging) !== target.pack.branch) {
+    // Reconcile the observed checkout, not a stale local branch sharing the new remote's name.
+    const current = gitHeadHash(staging);
+    if (!current) throw new Error("Cannot identify the current local rule commit");
+    const targetRef = "refs/heads/" + target.pack.branch;
+    const oldTarget = runGit(["for-each-ref", "--format=%(objectname)", targetRef], { cwd: staging });
+    if (oldTarget && oldTarget !== current) {
+      runGit(["update-ref", "refs/agent-evolver/connection/" + randomUUID(), oldTarget], { cwd: staging });
+    }
+    runGit(["update-ref", targetRef, current], { cwd: staging });
+    runGit(["symbolic-ref", "HEAD", targetRef], { cwd: staging });
+  }
+  const prepared = await reconcilePackLocked({ ...target, pack: { ...target.pack, localRepo: staging } },
+    { ...paths, privateDir: path.join(path.dirname(staging), "private") },
+    { push: false, reason: "connect", strictPull: true, expectedRemoteHead: head, gitEnv: env });
+  if (prepared.result.status === "failed" || prepared.result.status === "skipped" || prepared.bootstrap) {
+    throw new Error("Rule source not connected: local and remote rules could not be reconciled");
+  }
+  return prepared.result;
+}
+
+export async function connectRuleSource(sourceLocation: string, paths: EvolverPaths, opts: RuleConnectionOptions = {}) {
+  const execute = async () => {
+    const recorded = loadSyncModelConfig(paths);
+    const live = opts.legacyRuntime && fs.existsSync(paths.configFile) ? loadConfig(paths) : undefined;
+    const legacy = live?.schemaVersion !== 2 ? opts.legacyRuntime : undefined;
+    const view = legacy ? {
+      ...recorded,
+      pack: { ...legacy.pack, credentials: recorded.pack.credentials },
+      syncModel: {
+        evolve: { enabled: true },
+        pull: { enabled: Boolean(legacy.pack.remoteUrl), checkOnOpen: legacy.targets.syncHooks },
+        push: { enabled: Boolean(legacy.pack.remoteUrl && legacy.publish.autoGitPush) },
+      },
+      targets: legacy.targets,
+      runner: legacy.runner,
+    } : recorded;
+    const localRepo = expandTilde(view.pack.localRepo, paths.homeDir);
+    if (opts.useCurrentTarget && (!view.syncModel.pull.enabled || !view.pack.remoteUrl ||
+        (opts.checkOnOpen && !view.syncModel.pull.checkOnOpen))) return { status: "pull-disabled" };
+    const source = resolveGitRemote(opts.useCurrentTarget ? view.pack.remoteUrl! : sourceLocation);
+    const branch = opts.useCurrentTarget ? view.pack.branch : opts.branch ?? view.pack.branch;
+    validateRuleRemote(source, branch);
+    if (path.resolve(localRepo) === source) throw new Error("Local rule directory cannot be its own remote");
+    const stat = fs.lstatSync(localRepo, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw new Error("Local rule repository must be a real directory");
+    const hasLocal = Boolean(stat && fs.readdirSync(localRepo).length);
+    if (hasLocal && !hasUsableLocalPack(localRepo) && !isGitRepo(localRepo)) {
+      throw new Error("Refusing to replace a path not owned by the methodology pack");
+    }
+    const sourceChanged = view.pack.remoteUrl !== source || view.pack.branch !== branch;
+    const confirmRequired = hasLocal && view.syncModel.pull.enabled && sourceChanged;
+    const env = ruleGitEnv(source, paths, view.pack.credentials);
+    const probe = inspectRuleRemote(source, branch, env);
+    if (probe.status !== "empty") requireRuleRemote(probe);
+    const incoming = probe.status === "ready" ? probe.head : null;
+    const local = hasLocal && isGitRepo(localRepo) ? gitHeadHash(localRepo) : null;
+    const checkout = local ? gitCurrentBranch(localRepo) : null;
+    const tree = hasLocal ? fingerprintPackTree(localRepo, { includeExecutable: true }) : null;
+    const index = local ? runGit(["ls-files", "--stage"], { cwd: localRepo }) : null;
+    const confirmation = sha256(JSON.stringify([view, source, branch, local, checkout, tree, index, incoming]));
+    if (opts.preview) return { status: "preview", local, incoming, confirmRequired, confirmation };
+    if (confirmRequired && !opts.confirmation) throw new Error("Rule source change requires confirmation from a preview");
+    if (opts.confirmation && opts.confirmation !== confirmation) throw new Error("Rule source preview changed; request a new preview");
+
+    const next: EvolverConfigV2 = { ...view, pack: { ...view.pack, remoteUrl: source, branch },
+      syncModel: { ...view.syncModel, pull: { ...view.syncModel.pull, enabled: true } } };
+    const runtime = runtimeConfigFromView(next);
+    if (incoming === null) {
+      if (next.syncModel.push.enabled && sourceChanged && hasLocal) {
+        if (!checkPackPushReadiness(runtime, paths, { env }).ok) throw new Error("New rule source failed push readiness check");
+      }
+      if (opts.persist !== false) saveSyncModelConfig(paths, next);
+      return { status: "waiting-for-initialization", local, incoming };
+    }
+
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), "evolver-rule-connect-"));
+    const staging = path.join(work, "pack");
+    try {
+      const reconciliation = await prepareRuleConnection(staging, localRepo, hasLocal, runtime, paths, source, incoming, env);
+      const invalid = lintErrors(staging, runtime);
+      if (invalid) throw new Error("Incoming rules failed validation: " + invalid);
+      configureOrigin(staging, source);
+      if (next.syncModel.push.enabled && sourceChanged) {
+        if (!checkPackPushReadiness({ ...runtime, pack: { ...runtime.pack, localRepo: staging } }, paths, { env }).ok) {
+          throw new Error("New rule source failed push readiness check");
+        }
+      }
+      const checked = inspectRuleRemote(source, branch, env);
+      if (checked.status !== "ready" || checked.head !== incoming ||
+          JSON.stringify(loadSyncModelConfig(paths)) !== JSON.stringify(recorded) ||
+          (!hasLocal && fs.existsSync(localRepo) && fs.readdirSync(localRepo).length > 0) ||
+          (hasLocal && fingerprintPackTree(localRepo, { includeExecutable: true }) !== tree) ||
+          (local && (gitHeadHash(localRepo) !== local || gitCurrentBranch(localRepo) !== checkout ||
+            runGit(["ls-files", "--stage"], { cwd: localRepo }) !== index))) {
+        throw new Error("Rule source preview changed; request a new preview");
+      }
+      const recoveryId = hasLocal ? snapshotRuleDirectory(localRepo, paths) : undefined;
+      const previousSkills = legacySkillSnapshot(localRepo, readJson<SyncStateExtended>(paths.syncStateFile, EMPTY_STATE));
+      copyDirAtomic(staging, localRepo);
+      const outcome = { result: reconciliation, remote: { head: incoming, tag: null, source } };
+      const synced = syncNowUnlocked(runtime, paths, { noPull: true, cliEntryPath: opts.cliEntryPath }, outcome, previousSkills);
+      if (synced.incompleteTargets.length) {
+        throw new Error("Rule repository updated but deployment was incomplete; configuration unchanged" +
+          (recoveryId ? " (recovery " + recoveryId + ")" : ""));
+      }
+      if (opts.persist !== false) saveSyncModelConfig(paths, next);
+      return { ...synced, status: "connected", local: gitHeadHash(localRepo), incoming, recoveryId };
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  };
+  // Preview is read only. Application always takes the pack lock and recomputes the preview.
+  return opts.preview ? execute() : withPackReconcileLock(paths, execute);
+}
+
 /**
  * Subscribe to a pack source safely: clone/copy into a staging directory and
  * lint it there FIRST, then atomically replace localRepo. A failed clone or
@@ -233,6 +423,14 @@ export function subscribePack(
     if (path.resolve(localRepo) !== resolvedSource) {
       const gitSource = isGitRepo(resolvedSource) || isBareGitRepo(resolvedSource) || !fs.existsSync(resolvedSource);
       const local = fs.lstatSync(localRepo, { throwIfNoEntry: false });
+      const names = local?.isDirectory() ? fs.readdirSync(localRepo) : [];
+      // The explicit legacy archive operation remains available for genuinely
+      // unowned folders. Any recognizable rule payload needs safe reconciliation.
+      const archiveOnly = gitSource && local?.isDirectory() && !isGitRepo(localRepo) &&
+        !names.some((name) => ["manifest.json", "core.md", "skills", ".git"].includes(name.toLowerCase()));
+      if (names.length && !archiveOnly) {
+        throw new Error("Existing rule content must use the safe rule source connection");
+      }
       if (gitSource && local?.isDirectory() && !isGitRepo(localRepo)) {
         recovery = bootstrapWithRecovery(localRepo, { ...config, pack: { ...config.pack, remoteUrl: resolvedSource } }, paths);
       }
@@ -249,17 +447,31 @@ export function subscribePack(
       }
     }
 
-    config.pack.remoteUrl = resolvedSource;
-    saveConfig(paths, config);
-
     // Already holding the file lock: call the unlocked core directly.
     if (recovery) logRecovery(paths, config, [recovery]);
-    const result = syncNowUnlocked(config, paths, {
+    const next = { ...config, pack: { ...config.pack, remoteUrl: resolvedSource } };
+    const result = syncNowUnlocked(next, paths, {
       noPull: true,
       cliEntryPath: opts?.cliEntryPath,
     });
+    if (!result.incompleteTargets.length) {
+      saveConfig(paths, next);
+      config.pack.remoteUrl = resolvedSource;
+    }
     return recovery ? { ...result, warnings: [...(result.warnings ?? []), recovery] } : result;
   });
+}
+
+/** Publish only a rollback which has already passed its local application gate. */
+export function pushAppliedRollback(config: EvolverConfig, paths: EvolverPaths, tag: string): boolean {
+  if (!config.publish.autoGitPush || (config.schemaVersion !== 2 && !config.publish.autoGitCommitTag)) return false;
+  const localRepo = expandTilde(config.pack.localRepo, paths.homeDir);
+  const remote = config.pack.remoteUrl && resolveGitRemote(config.pack.remoteUrl);
+  const transport = remote ? ruleGitEnv(remote, paths, config.pack.credentials) : undefined;
+  if (config.schemaVersion === 2 && (!remote || !checkPackPushReadiness(config, paths, { env: transport }).ok)) {
+    throw new Error("Applied rollback is waiting for push readiness verification");
+  }
+  return gitPush(localRepo, config.pack.branch, tag, remote, transport);
 }
 
 export function syncNow(
@@ -274,7 +486,15 @@ export function syncNow(
 export function withPackWriteLock<T>(
   config: EvolverConfig, paths: EvolverPaths, action: (sync: (options?: SyncNowOptions) => SyncNowResult) => T,
 ): T {
-  return withFileLockSync(paths.lockFile, () => action((options) => syncNowUnlocked(config, paths, options)));
+  return withFileLockSync(paths.lockFile, () => {
+    if (fs.existsSync(paths.configFile)) {
+      const live = loadConfig(paths);
+      if (live.schemaVersion === 2 && JSON.stringify([live.pack, live.syncModel]) !== JSON.stringify([config.pack, config.syncModel])) {
+        throw new Error("Rule configuration changed before acquiring the write lock; retry");
+      }
+    }
+    return action((options) => syncNowUnlocked(config, paths, options));
+  });
 }
 
 function remoteTtlFresh(config: EvolverConfig, paths: EvolverPaths, opts: SyncNowOptions | undefined, state: SyncStateExtended): boolean {
@@ -347,10 +567,31 @@ function bootstrapWithRecovery(localRepo: string, config: EvolverConfig, paths: 
 }
 
 /** Re-check the TTL inside the same lock used for reconciliation and deployment. */
-export function syncWithReconciliation(
+export async function syncWithReconciliation(
   config: EvolverConfig, paths: EvolverPaths, opts: SyncNowOptions, reconcile: ReconcileOptions,
 ): Promise<SyncNowResult> {
+  const view = config.syncModel;
+  const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
+  if (!opts.noPull && config.pack.remoteUrl && isRuleGitSource(config.pack.remoteUrl) && !isGitRepo(packDir) &&
+      (view || hasUsableLocalPack(packDir))) {
+    const connected = await connectRuleSource(config.pack.remoteUrl, paths, { branch: config.pack.branch,
+      cliEntryPath: opts.cliEntryPath, persist: false, useCurrentTarget: true, checkOnOpen: opts.ifStale,
+      legacyRuntime: view ? undefined : config });
+    if ("syncedTargets" in connected && connected.syncedTargets) return connected;
+    return { skipped: true, reason: connected.status, pulled: false, version: null,
+      syncedTargets: [], incompleteTargets: [], skippedTargets: [] };
+  }
   return withPackReconcileLock(paths, async () => {
+    if (fs.existsSync(paths.configFile)) {
+      const live = loadConfig(paths);
+      // V1 callers may use a deliberate in-memory pack override (e.g. legacy callers),
+      // but once an on-disk v2 policy is present it is authoritative for pulls.
+      if (live.schemaVersion === 2) config = live;
+    }
+    if (config.syncModel && (!config.syncModel.pull.enabled || (opts.ifStale && !config.syncModel.pull.checkOnOpen))) {
+      return { skipped: true, reason: "pull-disabled", pulled: false, version: null,
+        syncedTargets: [], incompleteTargets: [], skippedTargets: [] };
+    }
     const state = readJson<SyncStateExtended>(paths.syncStateFile, EMPTY_STATE);
     const fresh = ttlSkip(config, paths, opts, state);
     if (fresh) return fresh;
@@ -362,8 +603,13 @@ export function syncWithReconciliation(
     }
     const localRepo = expandTilde(config.pack.localRepo, paths.homeDir);
     const legacy = legacySkillSnapshot(localRepo, state);
-    const outcome = await reconcilePackLocked(config, paths, reconcile);
+    const outcome = await reconcilePackLocked(config, paths, config.schemaVersion === 2 ? { ...reconcile, push: false } : reconcile);
+    if (outcome.result.reason === "waiting-for-initialization" && !hasUsableLocalPack(localRepo)) {
+      return { skipped: true, reason: outcome.result.reason, pulled: false, version: null, syncedTargets: [],
+        incompleteTargets: [], skippedTargets: [], reconcile: outcome.result };
+    }
     if (outcome.bootstrap) {
+      if (config.schemaVersion === 2) throw new Error("Rule source became uninitialized; retry the safe connection");
       const warning = bootstrapWithRecovery(localRepo, config, paths);
       if (!warning) return { ...syncNowUnlocked(config, paths, opts), reconcile: outcome.result };
       const result: ReconcileResult = { ...outcome.result, status: "fast-forward", reason: undefined,

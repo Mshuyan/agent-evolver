@@ -311,6 +311,7 @@ test("end-to-end daily evolve: lint rejects leaky proposal, auto-publishes valid
     assert.equal(rbRes.newVersion, "1.1.1");
 
     const postRbManifest = readManifest(paths.defaultPackRepo);
+    assert.match(postRbManifest.changelogSummary, /^Revert v1\.1\.0:/);
     assert.equal(postRbManifest.principles.length, basePrincipleCount);
     assert.equal(
       postRbManifest.principles.some((p) => p.id === "P-VERF-03"),

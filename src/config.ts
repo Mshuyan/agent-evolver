@@ -145,6 +145,10 @@ export function loadConfig(paths: EvolverPaths): EvolverConfig {
     // Only probe the environment when we actually need to generate defaults.
     return createDefaultConfig(paths);
   }
+  if (loaded.schemaVersion === 2) return runtimeConfigFromView(resolveSyncModelConfig(paths, loaded));
+  if (Object.hasOwn(loaded, "schemaVersion") && loaded.schemaVersion !== 1) {
+    throw new Error("Unsupported local config schemaVersion: expected 1 or 2");
+  }
   try {
     return mergeConfigPatch(loaded, createDefaultConfig(paths, { detectRunner: false }), "", "load") as EvolverConfig;
   } catch (error) {
@@ -177,7 +181,16 @@ function readConfigDocument(paths: EvolverPaths): PatchObject | undefined {
 }
 
 export function saveConfig(paths: EvolverPaths, config: EvolverConfig): void {
-  writeJsonAtomic(paths.configFile, config);
+  if (config.schemaVersion === 2) {
+    const { targets: { syncHooks, ...targets }, publish: { autoGitPush, ...publish } } = config;
+    const view = { syncModel: config.syncModel, pack: { ...config.pack, credentials: config.pack.credentials } };
+    validateSyncModel(view);
+    if (syncHooks !== (view.syncModel.pull.enabled && view.syncModel.pull.checkOnOpen) ||
+        autoGitPush !== view.syncModel.push.enabled) {
+      throw new Error("Legacy Git and hook settings cannot change sync model v2");
+    }
+    saveSyncModelConfig(paths, { ...config, ...view, schemaVersion: 2, targets, publish });
+  } else writeJsonAtomic(paths.configFile, config);
 }
 
 export function getGlobalDenylistPatterns(config: EvolverConfig): string[] {
@@ -369,7 +382,7 @@ function assertPackCredentials(value: unknown): asserts value is PackCredentials
 
 type UnvalidatedSyncModel = {
   syncModel: unknown;
-  pack: EvolverConfig["pack"] & { credentials: unknown };
+  pack: Omit<EvolverConfig["pack"], "credentials"> & { credentials: unknown };
 };
 
 /** Validate the completed local state. Transport readiness is a separate gate. */
@@ -390,7 +403,10 @@ export function validateSyncModel(config: UnvalidatedSyncModel): asserts config 
  * Legacy operation continues to use loadConfig until the runtime is migrated.
  */
 export function loadSyncModelConfig(paths: EvolverPaths): EvolverConfigV2 {
-  const loaded = readConfigDocument(paths);
+  return resolveSyncModelConfig(paths, readConfigDocument(paths));
+}
+
+function resolveSyncModelConfig(paths: EvolverPaths, loaded?: PatchObject): EvolverConfigV2 {
   const version = loaded && Object.hasOwn(loaded, "schemaVersion") ? loaded.schemaVersion : 1;
   if (version !== 1 && version !== 2) {
     throw new Error("Unsupported local config schemaVersion: expected 1 or 2");
@@ -409,6 +425,19 @@ export function loadSyncModelConfig(paths: EvolverPaths): EvolverConfigV2 {
   const view = { syncModel, pack: { ...packSettings, credentials: credentialModes } };
   validateSyncModel(view);
   return { ...merged, schemaVersion: 2, targets, publish, ...view };
+}
+
+export function runtimeConfigFromView(view: EvolverConfigV2): EvolverConfig {
+  return {
+    ...view,
+    targets: { ...view.targets, syncHooks: view.syncModel.pull.enabled && view.syncModel.pull.checkOnOpen },
+    publish: { ...view.publish, autoGitPush: view.syncModel.push.enabled },
+  };
+}
+
+export function saveSyncModelConfig(paths: EvolverPaths, view: EvolverConfigV2): void {
+  validateSyncModel(view);
+  writeJsonAtomic(paths.configFile, view);
 }
 
 export function applyConfigPatch(config: EvolverConfig, patchJson: string): EvolverConfig {

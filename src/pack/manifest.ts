@@ -252,6 +252,37 @@ export function formatPrincipleCardBody(change: ProposedPrincipleChange): string
   ].join("\n");
 }
 
+/** Replace known card fields in place without rebuilding surrounding Markdown blocks. */
+export function patchCoreCards(original: string, finalCards: ParsedCoreCard[]): string {
+  const known = new Map(finalCards.map((card) => [card.id, card]));
+  const sections = [...original.matchAll(/^#{1,3} [^\r\n]+/gm)];
+  const field = /^- \*\*(触发|动作|反模式|自检)\*\*[:：][^\r\n]*/gm;
+  let output = original.slice(0, sections[0]?.index ?? original.length);
+  for (let index = 0; index < sections.length; index++) {
+    const heading = sections[index]!;
+    const span = original.slice(heading.index, sections[index + 1]?.index);
+    const identity = /^### ((?:P|PP)-[A-Z]+-\d{2})\s+(.+)$/.exec(heading[0]);
+    if (!identity) { output += span; continue; }
+    const card = known.get(identity[1]!);
+    if (!card) continue;
+    known.delete(card.id);
+    const body = span.slice(heading[0].length);
+    const changes = new Map([...card.body.matchAll(field)].map((match) => [match[1]!, match[0]]));
+    const updated = body.replace(field, (line, key: string) => {
+      const change = changes.get(key);
+      changes.delete(key);
+      return change ?? line;
+    });
+    output += `### ${card.id} ${card.title}` + (changes.size
+      ? updated.trimEnd() + "\n" + [...changes.values()].join("\n") + "\n\n" : updated);
+  }
+  if (known.size) {
+    output = output.trimEnd() + "\n\n" + [...known.values()]
+      .map((card) => `### ${card.id} ${card.title}\n${card.body}`).join("\n\n") + "\n";
+  }
+  return output;
+}
+
 const DEMOTED_SECTION_HEADING = "## 下沉细则（从 CORE.md 迁入）";
 const DEMOTED_SECTION_RE = /^## 下沉细则（从 CORE\.md 迁入）[ \t]*$/m;
 
@@ -348,7 +379,7 @@ export function applyCoreAndManifestChanges(
   const corePath = path.join(packDir, "CORE.md");
   const manifest = readManifest(packDir);
   const coreText = fs.readFileSync(corePath, "utf8");
-  const { preamble, cards } = parseCoreSections(coreText);
+  const { cards } = parseCoreSections(coreText);
 
   const cardMap = new Map<string, ParsedCoreCard>(cards.map((c) => [c.id, c]));
   const orderedIds = cards.map((c) => c.id);
@@ -389,6 +420,7 @@ export function applyCoreAndManifestChanges(
     }
 
     metaMap.set(ch.id, {
+      ...existingMeta,
       id: ch.id,
       title: ch.title,
       domain: ch.domain,
@@ -411,15 +443,11 @@ export function applyCoreAndManifestChanges(
     }
   }
 
-  const updatedPreamble = preamble.replace(
+  const updatedCore = patchCoreCards(coreText, finalCards).replace(
     /(`CORE\.md`\s+v)\d+\.\d+\.\d+/,
     `$1${nextVersion}`
   );
-  const renderedCards = finalCards
-    .map((c) => `### ${c.id} ${c.title}\n${c.body}`)
-    .join("\n\n");
-
-  writeFileAtomic(corePath, `${updatedPreamble}\n\n${renderedCards}\n`);
+  writeFileAtomic(corePath, updatedCore);
 
   manifest.packVersion = nextVersion;
   manifest.updatedAt = new Date().toISOString();

@@ -21,7 +21,8 @@ export function parseArgs(argv: string[]): ParsedFlags {
   const projectBooleans = new Set(["claude-rules", "skills", "keep-config", "remove-private", "keep-default-scope"]);
   const freeText = new Set(["summary", "context", "reason", "patch", "set", "name", "digest", "evolver-home"]);
   const textOptions = new Set([...freeText, "backend", "command", "limit", "review", "status", "trigger",
-    "scope", "mode", "project", "publish-mode", "to", "severity", "principle", "session-id", "source",
+    "scope", "mode", "project", "publish-mode", "to", "revert", "expect-head", "expect-preview", "branch", "confirm",
+    "severity", "principle", "session-id", "source",
     "since", "date", "runner", "set-runner", "set-fallback", "set-reviewer", "sources", "targets", "pack", "id"]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -90,7 +91,7 @@ Commands:
          [--set-runner adapter/model] Configure single primary runner (and optional --set-fallback / --set-reviewer)
          [--sources a,b,c] [--targets a,b,c] Shortcut list updates
          [--patch <json>] [--reload-scheduler]
-  subscribe <pack-path-or-git-url>    Subscribe to a methodology-pack repo and sync now
+  subscribe <pack-path-or-git-url>    Connect and reconcile rules (active changes use --preview / --confirm)
             [--no-scheduler]          (installs the OS scheduler by default)
   sync [--if-stale] [--no-pull]       Sync CORE.md and skills to enabled targets
        [--project <dir>] [--quiet] [--force] [--dry-run]
@@ -119,10 +120,11 @@ Commands:
   project list                       List registered projects and private pack status
   project status [dir]               Inspect the charter, snapshots, reviews, and scorecard
   project apply [dir] [--review <path>] [--digest <sha256>]
-  project rollback [dir] [--to <version>] [--reason <msg>]
+  project rollback [dir] [--revert <version> | --to <version> [--preview]] [--reason <msg>]
   project uninstall [dir] [--keep-config] [--remove-private]
   lint [pack-dir]                     Validate pack budgets, schema, SKILL frontmatter, and zero leakage
-  rollback [--to <tag>] --reason <m>  Roll back pack to prior stable semver tag and sync
+  rollback --revert <tag>            Undo one published rule change and sync
+  rollback --to <tag> [--preview]    Restore a release or preview the publications this would undo
   record-mistake --summary <text>     Record a manual incident into today's evolution pool
                  [--severity high|normal] [--principle <ID>] [--source <name>]
                  [--scope global|project] [--project <dir>]

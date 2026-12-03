@@ -9,6 +9,7 @@ import { loadRecentIncidents, loadRecentScorecards } from "../evolve/eval.js";
 import {
   applyProjectReviewArtifact,
   ensureProjectPackSeeded,
+  fingerprintProjectPack,
   lintProjectPack,
   listProjectSnapshots,
   readProjectManifest,
@@ -17,6 +18,7 @@ import {
   stageCurrentProjectPack,
   uninstallProjectArtifacts,
 } from "../pack/project-pack.js";
+import { fingerprintReviewBundle, sha256 } from "../pack/review-content.js";
 import {
   computeProjectId,
   resolveProjectPrivatePaths,
@@ -239,16 +241,32 @@ export function applyProjectReview(
 export function rollbackProject(
   config: EvolverConfig,
   paths: EvolverPaths,
-  opts?: { dirOrId?: string; toVersion?: string; reason?: string }
+  opts?: { dirOrId?: string; toVersion?: string; revertVersion?: string; preview?: boolean; expectedPreview?: string; reason?: string }
 ) {
   const entry = requireProject(config, opts?.dirOrId);
   const privatePaths = resolveProjectPrivatePaths(paths, entry.id);
+  const preview = (version?: string) => {
+    if (!version || opts?.revertVersion) throw new Error("Project rollback preview requires --to <version>");
+    const snapshots = listProjectSnapshots(privatePaths);
+    const target = "v" + version.replace(/^v/, "");
+    if (!snapshots.includes(target)) throw new Error("Requested project rollback snapshot does not exist");
+    const state = fingerprintProjectPack(entry);
+    const releases = snapshots.filter((tag) => compareSemverStrings(tag, target) > 0 &&
+      compareSemverStrings(tag, state.version) <= 0);
+    const backups = [target, ...releases].map((tag) => [tag, fingerprintReviewBundle(path.join(privatePaths.snapshotsDir, tag))]);
+    return { target, current: state.version, releases, confirmation: sha256(JSON.stringify([state, backups])) };
+  };
+  if (opts?.preview) return preview(opts.toVersion);
   return withFileLockSync(privatePaths.lockFile, () => {
     if (listProjectSnapshots(privatePaths).length === 0) {
       throw new Error("No project snapshots found for " + entry.name);
     }
+    if (opts?.expectedPreview && preview(opts.toVersion).confirmation !== opts.expectedPreview) {
+      throw new Error("Project rollback publications changed since preview");
+    }
     return rollbackProjectFromSnapshot(entry, privatePaths, {
       toVersion: opts?.toVersion,
+      revertVersion: opts?.revertVersion,
       reason: opts?.reason,
       extraDenylist: config.redaction.denylistPatterns,
     });

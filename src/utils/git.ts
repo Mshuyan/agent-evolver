@@ -70,8 +70,8 @@ export function compareSemverStrings(a: string, b: string): number {
   return 0;
 }
 
-export function gitLsRemoteTags(remoteUrl: string, cwd?: string, peel = false): RemoteTagRef[] {
-  const out = runGit(["ls-remote", "--tags", ...(peel ? [] : ["--refs"]), "--", remoteUrl], { cwd, timeoutMs: 8000 });
+export function gitLsRemoteTags(remoteUrl: string, cwd?: string, peel = false, env?: NodeJS.ProcessEnv): RemoteTagRef[] {
+  const out = runGit(["ls-remote", "--tags", ...(peel ? [] : ["--refs"]), "--", remoteUrl], { cwd, env, timeoutMs: 8000 });
   if (!out) return [];
   const refs = new Map<string, RemoteTagRef>();
   for (const line of out.split("\n")) {
@@ -106,10 +106,11 @@ export function gitHeadHash(repoDir: string): string | null {
   }
 }
 
-export function gitLsRemoteHead(remoteUrl: string, branch = "main", cwd?: string): string | null {
+export function gitLsRemoteHead(remoteUrl: string, branch = "main", cwd?: string, env?: NodeJS.ProcessEnv): string | null {
   try {
     const out = runGit(["ls-remote", "--", remoteUrl, `refs/heads/${branch}`], {
       cwd,
+      env,
       timeoutMs: 8000,
     });
     const hash = out.split(/\s+/)[0];
@@ -119,9 +120,9 @@ export function gitLsRemoteHead(remoteUrl: string, branch = "main", cwd?: string
   }
 }
 
-export function gitClone(remoteUrl: string, destDir: string, branch = "main"): void {
+export function gitClone(remoteUrl: string, destDir: string, branch = "main", env?: NodeJS.ProcessEnv): void {
   fs.mkdirSync(path.dirname(destDir), { recursive: true });
-  runGit(["clone", "--branch", branch, "--", remoteUrl, destDir], { timeoutMs: 30000 });
+  runGit(["clone", "--branch", branch, "--", remoteUrl, destDir], { env, timeoutMs: 30000 });
 }
 
 export function gitFetchAndPull(repoDir: string, branch = "main", remoteUrl = "origin"): string {
@@ -247,20 +248,22 @@ export function resolveGitRemote(remote: string): string {
 }
 
 /** Push only the release branch and, when supplied, its exact tag. */
-export function gitPush(repoDir: string, branch = "main", tag?: string, remote?: string | null): boolean {
-  return pushReleaseRefs(repoDir, branch, tag, remote);
+export function gitPush(repoDir: string, branch = "main", tag?: string, remote?: string | null, transport?: NodeJS.ProcessEnv): boolean {
+  return pushReleaseRefs(repoDir, branch, tag, remote, undefined, transport);
 }
 
 /** Reconciliation never allows a branch update without its selected release tag. */
-export function gitPushReconciled(repoDir: string, branch: string, head: string, tag: string | undefined, remote: string): void {
-  pushReleaseRefs(repoDir, branch, tag, remote, head);
+export function gitPushReconciled(
+  repoDir: string, branch: string, head: string, tag: string | undefined, remote: string, transport?: NodeJS.ProcessEnv,
+): void {
+  pushReleaseRefs(repoDir, branch, tag, remote, head, transport);
 }
 
 /** Build non-interactive env vars for Git push / push --dry-run probes. */
-export function nonInteractivePushEnv(): NodeJS.ProcessEnv {
-  const index = Number(process.env.GIT_CONFIG_COUNT ?? "0");
+export function nonInteractivePushEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const index = Number(base.GIT_CONFIG_COUNT ?? "0");
   return {
-    ...process.env,
+    ...base,
     GIT_TERMINAL_PROMPT: "0",
     GCM_INTERACTIVE: "never",
     GIT_CONFIG_COUNT: String(index + 1),
@@ -269,7 +272,9 @@ export function nonInteractivePushEnv(): NodeJS.ProcessEnv {
   };
 }
 
-function pushReleaseRefs(repoDir: string, branch: string, tag?: string, remote?: string | null, head?: string): boolean {
+function pushReleaseRefs(
+  repoDir: string, branch: string, tag?: string, remote?: string | null, head?: string, transport?: NodeJS.ProcessEnv,
+): boolean {
   const destination = resolveGitRemote(remote ?? "origin");
   // URLs, SCP-style URLs, and filesystem paths are not Git remote names.
   if (!/[/:\\]/.test(destination) && !gitHasRemote(repoDir, destination)) {
@@ -277,7 +282,7 @@ function pushReleaseRefs(repoDir: string, branch: string, tag?: string, remote?:
     throw new Error("Git remote is not configured: " + destination);
   }
   // A configured push.followTags must not expand the caller's explicit refs.
-  const env = nonInteractivePushEnv();
+  const env = nonInteractivePushEnv(transport);
   const branchRef = "refs/heads/" + branch;
   const tagRef = tag ? "refs/tags/" + tag : undefined;
   runGit(["push", ...(head && tag ? ["--atomic"] : []), "--", destination, (head ?? branchRef) + ":" + branchRef,

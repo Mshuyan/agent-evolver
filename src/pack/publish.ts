@@ -35,7 +35,8 @@ import {
   writeManifest,
 } from "./manifest.js";
 
-import { fingerprintPackTree, fingerprintReviewBundle, reviewArtifactStem } from "./review-content.js";
+import { fingerprintPackTree, fingerprintReviewBundle, reviewArtifactStem, sha256 } from "./review-content.js";
+import { reversePackTree, singleRevertedVersion } from "./forward-revert.js";
 export { fingerprintPackTree } from "./review-content.js";
 
 export function assertPublishBranch(packDir: string, branch?: string): void {
@@ -123,9 +124,13 @@ export function publishPackChanges(
 
 export interface RollbackOptions {
   toTag?: string;
+  revertTag?: string;
+  expectedHead?: string;
+  expectedPreview?: string;
   reason: string;
   autoGitCommitTag?: boolean;
   autoGitPush?: boolean;
+  deferPush?: boolean;
   extraDenylist?: string[];
   /** Allow rolling "forward" to a tag newer than the current version. */
   force?: boolean;
@@ -138,6 +143,7 @@ export interface RollbackResult {
   restoredFromTag: string;
   newVersion: string;
   newTag: string;
+  revertedReleases?: string[];
 }
 
 /**
@@ -154,6 +160,31 @@ function normalizeRollbackTarget(toTag: string | undefined, tags: string[]): str
   const withoutV = trimmed.replace(/^v/, "");
   if (tags.includes(withoutV)) return withoutV;
   return trimmed;
+}
+
+function taggedCommit(packDir: string, tag: string): string {
+  return runGit(["rev-parse", "--verify", "refs/tags/" + tag + "^{commit}"], { cwd: packDir });
+}
+
+function ancestorOf(packDir: string, parent: string, child: string): boolean {
+  try { runGit(["merge-base", "--is-ancestor", parent, child], { cwd: packDir }); return true; }
+  catch (error) {
+    if ((error as { status?: number }).status === 1) return false;
+    throw error;
+  }
+}
+
+export function previewPackRollback(packDir: string, toTag: string): {
+  head: string; target: string; releases: string[]; confirmation: string;
+} {
+  const tags = gitListSemverTags(packDir);
+  const target = normalizeRollbackTarget(toTag, tags);
+  if (!target || !tags.includes(target)) throw new Error("Requested rollback tag does not exist");
+  const head = runGit(["rev-parse", "HEAD"], { cwd: packDir });
+  const releases = tags.filter((tag) => compareSemverStrings(tag, target) > 0 &&
+    ancestorOf(packDir, taggedCommit(packDir, tag), head));
+  const confirmation = sha256(JSON.stringify([head, [target, ...releases].map((tag) => [tag, taggedCommit(packDir, tag)])]));
+  return { head, target, releases, confirmation };
 }
 
 /** Replace owned pack content, preserving Git metadata and untracked paths. */
@@ -263,37 +294,57 @@ export function rollbackPack(
   if (tags.length === 0) {
     throw new Error("No semver tags found in methodology pack repository");
   }
+  if (opts.toTag && opts.revertTag) throw new Error("--to and --revert select different rollback operations");
+  const head = runGit(["rev-parse", "HEAD"], { cwd: packDir });
+  if (opts.expectedHead !== undefined && head !== opts.expectedHead) {
+    throw new Error("Local pack changed since rollback preview");
+  }
 
   const safeReason = sanitizePublicRollbackReason(opts.reason);
   let targetTag = normalizeRollbackTarget(opts.toTag, tags);
+  const selectedTag = normalizeRollbackTarget(opts.revertTag, tags);
+  let selected: { tag: string; commit: string; parent: string } | undefined;
+  if (selectedTag) {
+    if (!tags.includes(selectedTag)) throw new Error("Selected rollback release does not exist");
+    if (isRevertedVersion(selectedTag, currentManifest.revertedVersionRanges)) throw new Error("Selected release is already reverted");
+    const commit = taggedCommit(packDir, selectedTag);
+    if (!ancestorOf(packDir, commit, head)) throw new Error("Selected rollback release is not in the current pack history");
+    let parent: string;
+    try { parent = runGit(["rev-parse", "--verify", commit + "^1"], { cwd: packDir }); }
+    catch { throw new Error("Cannot revoke a publication without a predecessor"); }
+    selected = { tag: selectedTag, commit, parent };
+  }
+  if (opts.expectedPreview && (!targetTag || selected || previewPackRollback(packDir, targetTag).confirmation !== opts.expectedPreview)) {
+    throw new Error("Rollback publications changed since preview");
+  }
   const localTag = "v" + currentVersion;
   const previousRollback = /^Rollback to (v?\d+\.\d+\.\d+): /.exec(currentManifest.changelogSummary)?.[1];
-  if ((opts.autoGitCommitTag ?? true) && opts.autoGitPush && previousRollback &&
+  if (!selected && (opts.autoGitCommitTag ?? true) && opts.autoGitPush && previousRollback &&
       (!targetTag || targetTag === previousRollback) &&
       currentManifest.changelogSummary === `Rollback to ${previousRollback}: ${safeReason}` &&
       gitTagExists(packDir, localTag) &&
       runGit(["rev-parse", `refs/tags/${localTag}^{commit}`], { cwd: packDir }) === runGit(["rev-parse", "HEAD"], { cwd: packDir }) &&
       runGit(["log", "-1", "--format=%s"], { cwd: packDir }) ===
         `revert(pack): rollback to ${previousRollback} as ${localTag} (${safeReason})`) {
-    gitPush(packDir, opts.branch ?? "main", localTag, opts.remote);
+    if (!opts.deferPush) gitPush(packDir, opts.branch ?? "main", localTag, opts.remote);
     return { restoredFromTag: previousRollback, newVersion: currentVersion, newTag: localTag };
   }
-  if (!targetTag) {
+  if (!selected && !targetTag) {
     const older = tags.filter(
       (t) => compareSemverStrings(t, `v${currentVersion}`) < 0 &&
         !isRevertedVersion(t, currentManifest.revertedVersionRanges)
     );
     targetTag = older[older.length - 1];
   }
-  if (!targetTag) {
+  if (!selected && !targetTag) {
     throw new Error(
       `No previous semver tag earlier than v${currentVersion} found to roll back to`
     );
   }
-  if (!tags.includes(targetTag)) {
+  if (targetTag && !tags.includes(targetTag)) {
     throw new Error(`Target rollback tag "${targetTag}" does not exist`);
   }
-  if (compareSemverStrings(targetTag, `v${currentVersion}`) > 0 && !opts.force) {
+  if (targetTag && compareSemverStrings(targetTag, `v${currentVersion}`) > 0 && !opts.force) {
     throw new Error(
       `Refusing forward rollback: target ${targetTag} is newer than current v${currentVersion}. Pass force:true to override.`
     );
@@ -309,9 +360,26 @@ export function rollbackPack(
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-rollback-"));
   const stagingDir = path.join(stagingRoot, "pack");
   try {
-    gitExportRefToDir(packDir, "refs/tags/" + targetTag, stagingDir, { rejectSymlinksUnder: "skills" });
+    const exportPack = (ref: string, dir: string) => gitExportRefToDir(packDir, ref, dir, { rejectSymlinksUnder: "skills" });
+    let revertedReleases: string[];
+    if (selected) {
+      const before = path.join(stagingRoot, "before");
+      const publication = path.join(stagingRoot, "selected");
+      exportPack(head, stagingDir);
+      exportPack(selected.parent, before);
+      exportPack(selected.commit, publication);
+      reversePackTree(stagingDir, publication, before, stagingRoot, readManifest);
+      targetTag = "v" + readManifest(before).packVersion.replace(/^v/, "");
+      revertedReleases = [selected.tag];
+    } else {
+      if (!targetTag) throw new Error("Missing rollback target");
+      revertedReleases = opts.force && compareSemverStrings(targetTag, currentVersion) > 0
+        ? [] : previewPackRollback(packDir, targetTag).releases;
+      exportPack("refs/tags/" + targetTag, stagingDir);
+    }
 
     const restoredManifest = readManifest(stagingDir);
+    const summary = selected ? `Revert ${selected.tag}: ${safeReason}` : `Rollback to ${targetTag}: ${safeReason}`;
 
     // Update CORE.md header version to the monotonic rollback release version.
     const corePath = path.join(stagingDir, "CORE.md");
@@ -324,19 +392,19 @@ export function rollbackPack(
       writeFileAtomic(corePath, updatedCore);
     }
 
-    restoredManifest.revertedVersionRanges = mergeRevertedVersionRanges(
-      currentManifest, restoredManifest, newVersion,
-    );
+    restoredManifest.revertedVersionRanges = selected
+      ? [...(currentManifest.revertedVersionRanges ?? []), singleRevertedVersion(selected.tag)]
+      : mergeRevertedVersionRanges(currentManifest, restoredManifest, newVersion);
     restoredManifest.packVersion = newVersion;
     restoredManifest.updatedAt = new Date().toISOString();
-    restoredManifest.changelogSummary = `Rollback to ${targetTag}: ${safeReason}`;
+    restoredManifest.changelogSummary = summary;
     writeManifest(stagingDir, restoredManifest);
 
     prependChangelogEntry(
       path.join(stagingDir, "CHANGELOG.md"),
       newVersion,
       today,
-      [`Rolled back methodology content to ${targetTag}: ${safeReason}`],
+      [summary],
       "Rollback"
     );
 
@@ -351,12 +419,13 @@ export function rollbackPack(
       const ownedPaths = mirror(stagingDir);
       if (opts.autoGitCommitTag ?? true) {
         const expected = gitIndexTreeOid(packDir, packDir, ownedPaths);
-        gitCommitPaths(packDir, `revert(pack): rollback to ${targetTag} as ${newTag} (${safeReason})`, ownedPaths);
+        gitCommitPaths(packDir, selected ? `revert(pack): undo ${selected.tag} as ${newTag} (${safeReason})` :
+          `revert(pack): rollback to ${targetTag} as ${newTag} (${safeReason})`, ownedPaths);
         if (gitTreeOid(packDir, "HEAD") !== expected) throw new Error("Rollback commit does not match the intended pack tree");
-        gitTag(packDir, newTag, `Rollback to ${targetTag}: ${safeReason}`);
+        gitTag(packDir, newTag, summary);
       }
     });
-    if ((opts.autoGitCommitTag ?? true) && opts.autoGitPush) {
+    if ((opts.autoGitCommitTag ?? true) && opts.autoGitPush && !opts.deferPush) {
       gitPush(packDir, opts.branch ?? "main", newTag, opts.remote);
     }
 
@@ -364,6 +433,7 @@ export function rollbackPack(
       restoredFromTag: targetTag,
       newVersion,
       newTag,
+      revertedReleases,
     };
   } finally {
     fs.rmSync(stagingRoot, { recursive: true, force: true });

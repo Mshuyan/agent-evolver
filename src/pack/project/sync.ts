@@ -36,9 +36,11 @@ import {
   formatPrincipleCardBody,
   isRevertedVersion,
   mergeRevertedVersionRanges,
+  patchCoreCards,
   type ParsedCoreCard,
 } from "../manifest.js";
 import { fingerprintReviewBundle } from "../review-content.js";
+import { reversePackTree, singleRevertedVersion } from "../forward-revert.js";
 import { lintProjectPack } from "./lint.js";
 import {
   createInitialProjectManifest,
@@ -71,12 +73,10 @@ export function stageCurrentProjectPack(
   if (fs.existsSync(repoPaths.agentsMdFile)) {
     charterBody = extractProjectBlockBody(fs.readFileSync(repoPaths.agentsMdFile, "utf8"));
   }
-  const { cards } = parseProjectCoreCards(charterBody);
-  const coreText = renderProjectCharterMarkdown(
-    project.name,
-    manifest.packVersion,
-    cards
-  );
+  // Managed blocks trim their envelope on extraction; snapshots use a staged
+  // file with a final newline. Normalize only that representation, not blocks.
+  const coreText = charterBody.trim() ? charterBody.replace(/\r\n/g, "\n").trimEnd() + "\n" :
+    renderProjectCharterMarkdown(project.name, manifest.packVersion, []);
   writeFileAtomic(path.join(stagingDir, "CORE.md"), coreText);
   const repoRoot = path.resolve(project.rootPath);
   for (const skill of manifest.skills) {
@@ -223,6 +223,7 @@ export function applyProjectChangesToStaging(
     }
 
     metaMap.set(ch.id, {
+      ...existingMeta,
       id: ch.id,
       title: ch.title,
       domain: ch.domain,
@@ -267,11 +268,8 @@ export function applyProjectChangesToStaging(
     }
   }
 
-  const nextCore = renderProjectCharterMarkdown(
-    manifest.projectName,
-    nextVersion,
-    finalCards
-  );
+  const nextCore = patchCoreCards(coreText || renderProjectCharterMarkdown(manifest.projectName, nextVersion, []),
+    finalCards).replace(/(\bv)\d+\.\d+\.\d+\b/, `$1${nextVersion}`);
   writeFileAtomic(corePath, nextCore);
 
   manifest.packVersion = nextVersion;
@@ -455,12 +453,13 @@ export function syncProjectArtifacts(
 export function rollbackProjectFromSnapshot(
   project: ProjectEvolutionEntry,
   privatePaths: ProjectPrivatePaths,
-  opts?: { toVersion?: string; reason?: string; extraDenylist?: string[] }
+  opts?: { toVersion?: string; revertVersion?: string; reason?: string; extraDenylist?: string[] }
 ): {
   newVersion: string;
   restoredFromVersion: string;
   lint: LintResult;
   updatedFiles: string[];
+  revertedReleases: string[];
 } {
   const repoPaths = resolveProjectRepoPaths(project.rootPath);
   const currentManifest = fs.existsSync(repoPaths.manifestFile)
@@ -473,9 +472,18 @@ export function rollbackProjectFromSnapshot(
   }
 
   const currentTag = `v${currentManifest.packVersion}`;
+  if (opts?.toVersion && opts?.revertVersion) throw new Error("--to and --revert select different rollback operations");
+  const normalized = (version: string) => version.startsWith("v") ? version : "v" + version;
+  const selectedTag = opts?.revertVersion ? normalized(opts.revertVersion) : undefined;
   let targetTag: string | undefined;
-  if (opts?.toVersion) {
-    const norm = opts.toVersion.startsWith("v") ? opts.toVersion : `v${opts.toVersion}`;
+  if (selectedTag) {
+    if (!snapshots.includes(selectedTag) || compareSemverStrings(selectedTag, currentTag) > 0 ||
+        isRevertedVersion(selectedTag, currentManifest.revertedVersionRanges)) {
+      throw new Error("Selected project release is not available for rollback");
+    }
+    targetTag = snapshots.filter((tag) => compareSemverStrings(tag, selectedTag) < 0).at(-1);
+  } else if (opts?.toVersion) {
+    const norm = normalized(opts.toVersion);
     if (!snapshots.includes(norm)) {
       throw new Error(`Requested snapshot ${norm} not found for project ${project.name}`);
     }
@@ -501,23 +509,23 @@ export function rollbackProjectFromSnapshot(
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-proj-rb-"));
   const stagingDir = path.join(stagingRoot, "pack");
   try {
-    copyDirAtomic(path.join(privatePaths.snapshotsDir, targetTag), stagingDir, { preserveSymlinks: true });
+    if (selectedTag) {
+      stageCurrentProjectPack(project, stagingDir);
+      reversePackTree(stagingDir, path.join(privatePaths.snapshotsDir, selectedTag),
+        path.join(privatePaths.snapshotsDir, targetTag), stagingRoot, (dir) => readProjectManifest(path.join(dir, "manifest.json")));
+    } else {
+      copyDirAtomic(path.join(privatePaths.snapshotsDir, targetTag), stagingDir, { preserveSymlinks: true });
+    }
     const restoredManifest = readProjectManifest(path.join(stagingDir, "manifest.json"));
     const restoredCorePath = path.join(stagingDir, "CORE.md");
-    const cards = fs.existsSync(restoredCorePath)
-      ? parseProjectCoreCards(fs.readFileSync(restoredCorePath, "utf8")).cards
-      : [];
-
-    writeFileAtomic(
-      restoredCorePath,
-      renderProjectCharterMarkdown(project.name, newVersion, cards)
-    );
-    restoredManifest.revertedVersionRanges = mergeRevertedVersionRanges(
-      currentManifest, restoredManifest, newVersion,
-    );
+    const text = fs.readFileSync(restoredCorePath, "utf8");
+    writeFileAtomic(restoredCorePath, text.replace(/(\bv)\d+\.\d+\.\d+\b/, `$1${newVersion}`));
+    restoredManifest.revertedVersionRanges = selectedTag
+      ? [...(currentManifest.revertedVersionRanges ?? []), singleRevertedVersion(selectedTag)]
+      : mergeRevertedVersionRanges(currentManifest, restoredManifest, newVersion);
     restoredManifest.packVersion = newVersion;
     restoredManifest.updatedAt = new Date().toISOString();
-    restoredManifest.changelogSummary = `Rollback to ${targetTag}: ${opts?.reason ?? "Automated rollback"}`;
+    restoredManifest.changelogSummary = `${selectedTag ? "Revert " + selectedTag : "Rollback to " + targetTag}: ${opts?.reason ?? "Automated rollback"}`;
     writeJsonAtomic(path.join(stagingDir, "manifest.json"), restoredManifest);
 
     const lint = lintProjectPack(stagingDir, { extraDenylist: opts?.extraDenylist, layout: "staged" });
@@ -533,6 +541,8 @@ export function rollbackProjectFromSnapshot(
       restoredFromVersion: targetTag.replace(/^v/, ""),
       lint,
       updatedFiles: synced.updatedFiles,
+      revertedReleases: selectedTag ? [selectedTag] : snapshots.filter((tag) => compareSemverStrings(tag, targetTag) > 0 &&
+        compareSemverStrings(tag, currentTag) <= 0),
     };
   } finally {
     fs.rmSync(stagingRoot, { recursive: true, force: true });

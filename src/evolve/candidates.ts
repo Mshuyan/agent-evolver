@@ -10,7 +10,7 @@ import type {
 } from "../types.js";
 import { matchesTargetMistakeClass } from "../collect/detectors.js";
 import { writeFileAtomic } from "../utils/fs.js";
-import { parseCandidatesYaml, stringifyCandidatesYaml } from "../utils/yaml.js";
+import { parseCandidatesYaml, patchCandidatesYaml, stringifyCandidatesYaml } from "../utils/yaml.js";
 
 export function loadCandidates(candidatesFile: string): CandidateItem[] {
   if (!fs.existsSync(candidatesFile)) return [];
@@ -18,7 +18,10 @@ export function loadCandidates(candidatesFile: string): CandidateItem[] {
 }
 
 export function saveCandidates(candidatesFile: string, items: CandidateItem[]): void {
-  writeFileAtomic(candidatesFile, stringifyCandidatesYaml(items));
+  const content = fs.existsSync(candidatesFile)
+    ? patchCandidatesYaml(fs.readFileSync(candidatesFile, "utf8"), items, mistakeClassKey)
+    : stringifyCandidatesYaml(items);
+  writeFileAtomic(candidatesFile, content);
 }
 
 /**

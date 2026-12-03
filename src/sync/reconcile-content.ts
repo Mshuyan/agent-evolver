@@ -24,6 +24,94 @@ function threeWay<T>(base: T, local: T, remote: T, conflict: () => T): T {
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+const own = (object: Record<string, unknown>, key: string) => Object.hasOwn(object, key) ? object[key] : undefined;
+
+const manifestRootFields = ["schemaVersion", "packVersion", "updatedAt", "changelogSummary"] as const;
+const budgetFields = ["maxChineseChars", "maxPrinciples", "maxBytes"] as const;
+const principleFields = ["id", "title", "domain", "status", "introducedIn", "lastTouchedIn", "targetMistakeClass", "playbook"] as const;
+const skillFields = ["name", "path", "description"] as const;
+
+function pick(value: unknown, fields: readonly string[]): Record<string, unknown> {
+  return record(value) ? Object.fromEntries(fields.filter((key) => Object.hasOwn(value, key)).map((key) => [key, value[key]])) : {};
+}
+
+function rawManifest(text: string | null | undefined): Record<string, unknown> {
+  if (!text) return {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return record(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+
+function entriesOf(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter(record) : [];
+}
+
+/** Fields outside the repair contract never need to be sent to a model. */
+export function repairManifestProjection(text: string | null | undefined): string | null | undefined {
+  if (!text) return text;
+  const value = rawManifest(text);
+  return JSON.stringify({
+    ...pick(value, manifestRootFields),
+    coreBudget: pick(value.coreBudget, budgetFields),
+    principles: entriesOf(value.principles).map((entry) => pick(entry, principleFields)),
+    skills: entriesOf(value.skills).map((entry) => pick(entry, skillFields)),
+    revertedVersionRanges: entriesOf(value.revertedVersionRanges).map((entry) => pick(entry, ["after", "before"])),
+  });
+}
+
+function overlayRaw(left: Record<string, unknown>, right: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries([...new Set([...Object.keys(left), ...Object.keys(right)])].map((key) => {
+    const old = Object.hasOwn(left, key) ? left[key] : undefined;
+    const exists = Object.hasOwn(right, key);
+    const value = exists ? right[key] : old;
+    return [key, record(old) && record(value) ? overlayRaw(old, value) : value];
+  }));
+}
+
+/**
+ * A damaged side may still carry intact metadata. Keep the original structure
+ * even when it does not pass the typed manifest reader (e.g. duplicate IDs).
+ * The model can repair supported fields, not manufacture future metadata.
+ */
+export function applyManifestRepair(draft: PackManifest, rawSources: Array<string | null>): PackManifest {
+  const sources = rawSources.map(rawManifest);
+  const raw = sources.reduce(overlayRaw, {});
+  const healthy = (key: string, value: unknown) => {
+    if (key === "status") return value === "active" || value === "probation" || value === "deprecated";
+    if (key === "introducedIn" || key === "lastTouchedIn") return typeof value === "string" && Boolean(parseSemverTuple(value));
+    if (key === "path") return typeof value === "string" && /^skills\/[^/]+\/SKILL\.md$/.test(value);
+    return typeof value === "string" && (value.trim().length > 0 || key === "description");
+  };
+  const corrected = (kind: "principles" | "skills", identity: string, fields: readonly string[]) => {
+    const originals = new Map<unknown, Record<string, unknown>>();
+    for (const source of sources) for (const item of entriesOf(source[kind])) {
+      const id = item[identity];
+      if (typeof id === "string") originals.set(id, overlayRaw(originals.get(id) ?? {}, item));
+    }
+    const repairs = new Map(entriesOf(draft[kind]).map((item) => [item[identity], item]));
+    const ids = originals.size ? [...originals.keys()] : [...repairs.keys()];
+    return ids.map((id) => {
+      const original = originals.get(id) ?? {};
+      const fix = pick(repairs.get(id), fields);
+      const permitted = Object.fromEntries(Object.entries(fix).filter(([field]) => !healthy(field, own(original, field))));
+      return { ...original, ...permitted };
+    });
+  };
+  const budget = record(raw.coreBudget) ? raw.coreBudget : {};
+  const ceilings = { maxChineseChars: 2200, maxPrinciples: 15, maxBytes: 12000 };
+  const missingBudget = Object.fromEntries(budgetFields.filter((field) => {
+    const value = own(budget, field);
+    return typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > ceilings[field];
+  }).map((field) => [field, draft.coreBudget[field]]));
+  return {
+    ...raw,
+    ...pick(draft, manifestRootFields),
+    coreBudget: { ...budget, ...missingBudget },
+    principles: corrected("principles", "id", principleFields),
+    skills: corrected("skills", "name", skillFields),
+  } as unknown as PackManifest;
+}
 
 interface MetadataMerge {
   conflicts: string[];
@@ -31,12 +119,43 @@ interface MetadataMerge {
   collidingBodies?: ReadonlySet<string>;
 }
 
+function modelField(field: string): boolean {
+  const [scope, key, property, ...rest] = field.split(".");
+  if (rest.length) return false;
+  if (scope === "manifest") return key === "coreBudget"
+    ? property === undefined || (budgetFields as readonly string[]).includes(property)
+    : property === undefined && (manifestRootFields as readonly string[]).includes(key ?? "");
+  if (scope === "revertedVersionRanges") return true;
+  const fields = scope === "principles" ? principleFields : scope === "skills" ? skillFields : [];
+  return property === undefined || (fields as readonly string[]).includes(property);
+}
+
+function mergeOpaque(base: unknown, local: unknown, remote: unknown): unknown {
+  if (equal(local, base)) return remote;
+  if (equal(remote, base) || equal(local, remote)) return local;
+  if (record(local) && record(remote)) {
+    const prior = record(base) ? base : {};
+    return Object.fromEntries([...new Set([...Object.keys(local), ...Object.keys(remote)])]
+      .map((key) => [key, mergeOpaque(own(prior, key), own(local, key), own(remote, key))])
+      .filter(([, value]) => value !== undefined));
+  }
+  return local === undefined ? remote : local;
+}
+
+function matchesKnown(value: unknown, draft: unknown, field: string): boolean {
+  if (equal(value, draft)) return true;
+  if (!record(value) || !record(draft)) return false;
+  return [...new Set([...Object.keys(value), ...Object.keys(draft)])].every((key) =>
+    !modelField(field + "." + key) || matchesKnown(own(value, key), own(draft, key), field + "." + key));
+}
+
 function fixed(value: unknown, draft: unknown, field: string, ctx: MetadataMerge): unknown {
-  if (ctx.validating && !equal(value, draft)) throw new Error("Preserve automatically merged manifest field " + field);
+  if (ctx.validating && !matchesKnown(value, draft, field)) throw new Error("Preserve automatically merged manifest field " + field);
   return value;
 }
 
 function mergeMetadata(base: unknown, local: unknown, remote: unknown, field: string, ctx: MetadataMerge, draft: unknown): unknown {
+  if (!modelField(field)) return mergeOpaque(base, local, remote);
   if (equal(local, base)) return fixed(remote, draft, field, ctx);
   if (equal(remote, base) || equal(local, remote)) return fixed(local, draft, field, ctx);
   if (record(base) && record(local) && record(remote)) {

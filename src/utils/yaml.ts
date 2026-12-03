@@ -1,4 +1,5 @@
 import type { CandidateItem } from "../types.js";
+import { isDeepStrictEqual } from "node:util";
 
 export interface ParsedFrontmatter {
   keys: string[];
@@ -118,6 +119,78 @@ export function stringifyCandidatesYaml(items: CandidateItem[]): string {
     if (item.evidenceAfter) lines.push(`    evidenceAfter: ${stringifyYamlScalar(item.evidenceAfter)}`);
   }
   return `${lines.join("\n")}\n`;
+}
+
+const candidateKeys = new Set<keyof CandidateItem>([
+  "mistakeClass", "severity", "occurrences", "sessionIds", "firstSeen", "lastSeen",
+  "status", "proposedDomain", "summary", "l3RootCause", "evidenceAfter",
+]);
+
+function splitAtMatches(text: string, starts: number[]): string[] {
+  return starts.map((start, index) => text.slice(start, starts[index + 1]));
+}
+
+function candidateFields(item: string): Array<{ name: string; raw: string }> {
+  const starts = [...item.matchAll(/^(?: {2}- | {4})([^ \t#][^\n]*?):/gm)];
+  return splitAtMatches(item, starts.map(({ index }) => index))
+    .map((raw, index) => ({ name: starts[index]![1]!, raw }));
+}
+
+/** Keep unknown YAML as opaque original text. Only known fields of retained IDs are writable. */
+export function patchCandidatesYaml(
+  input: string, items: CandidateItem[], stableId: (name: string) => string,
+): string {
+  const newline = input.includes("\r\n") ? "\r\n" : "\n";
+  const source = input.replace(/\r\n/g, "\n");
+  const section = /^candidates:[ \t]*(\[\])?([ \t]*(?:#.*)?)$/m.exec(source);
+  if (!section) throw new Error("Cannot safely rewrite candidates YAML without a supported candidates section");
+  const listStart = section.index + section[0].length + (source[section.index + section[0].length] === "\n" ? 1 : 0);
+  const rest = source.slice(listStart);
+  const nextRoot = /^[^ \t\r\n#][^\r\n]*:/m.exec(rest);
+  const body = rest.slice(0, nextRoot?.index);
+  const tail = rest.slice(body.length);
+  const starts = [...body.matchAll(/^ {2}- /gm)].map(({ index }) => index);
+  const blocks = splitAtMatches(body, starts);
+  const original = new Map<string, { raw: string; item: CandidateItem }>();
+  for (const raw of blocks) {
+    const [item] = parseCandidatesYaml("candidates:\n" + raw);
+    if (!item) throw new Error("Cannot safely rewrite an unidentified candidate");
+    const id = stableId(item.mistakeClass);
+    if (!id || original.has(id)) throw new Error("Cannot safely rewrite duplicate candidate IDs");
+    original.set(id, { raw, item });
+  }
+  const patches = new Map<string, string>();
+  for (const item of items) {
+    const key = stableId(item.mistakeClass);
+    if (!key || patches.has(key)) throw new Error("Cannot save duplicate or empty candidate IDs");
+    const canonical = stringifyCandidatesYaml([item]).split("\n").slice(2).join("\n");
+    const previous = original.get(key);
+    if (!previous) {
+      patches.set(key, canonical);
+      continue;
+    }
+    const rendered = new Map(candidateFields(canonical).map(({ name, raw }) => [name, raw]));
+    const updated = candidateFields(previous.raw).map(({ name, raw }) => {
+      const field = name as keyof CandidateItem;
+      if (!candidateKeys.has(field) || isDeepStrictEqual(previous.item[field], item[field])) {
+        rendered.delete(name);
+        return raw;
+      }
+      const comments = raw.split("\n").slice(1).filter((line) => /^\s*#/.test(line)).map((line) => line + "\n").join("");
+      const prefix = raw.startsWith("  - ") ? "  - " : "    ";
+      const replacement = (rendered.get(name) ?? "").replace(/^(?: {2}- | {4})/, prefix);
+      rendered.delete(name);
+      return replacement + comments;
+    });
+    patches.set(key, updated.join("") + [...rendered].filter(([name]) =>
+      !isDeepStrictEqual(previous.item[name as keyof CandidateItem], item[name as keyof CandidateItem]))
+      .map(([, raw]) => raw).join(""));
+  }
+  const ordered = [...new Set([...original.keys(), ...patches.keys()])].map((id) => patches.get(id) ?? "").join("");
+  const prefix = body.slice(0, starts[0] ?? body.length);
+  const comment = section[2]?.trim();
+  const header = (items.length ? "candidates:" : "candidates: []") + (comment ? " " + comment : "");
+  return (source.slice(0, section.index) + header + "\n" + prefix + ordered + tail).replaceAll("\n", newline);
 }
 
 export function parseCandidatesYaml(raw: string): CandidateItem[] {

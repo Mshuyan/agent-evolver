@@ -8,10 +8,12 @@ import { describeEvolutionFailure, renderEvolutionReport, type ReportRun } from 
 import { writeReport } from "../../evolve/reports.js";
 import { pruneRetros } from "../../evolve/retros.js";
 import { lintPack } from "../../pack/lint.js";
-import { rollbackPack } from "../../pack/publish.js";
+import { inspectRuleRemote, requireRuleRemote, ruleGitEnv } from "../../pack/git-transport.js";
+import { previewPackRollback, rollbackPack } from "../../pack/publish.js";
 import { expandTilde, resolveProjectPrivatePaths, resolveProjectRepoPaths } from "../../paths.js";
-import { withPackWriteLock } from "../../sync/syncer.js";
+import { pushAppliedRollback, withPackWriteLock } from "../../sync/syncer.js";
 import type { EvolutionScope } from "../../types.js";
+import { resolveGitRemote, runGit } from "../../utils/git.js";
 import { readRunLogs } from "../../utils/run-log.js";
 import { formatDateInTimezone } from "../../utils/time.js";
 import { asString, oneOfFlag, rejectUnsupportedDryRun, textFlag, validateDateFlag, versionAt } from "../args.js";
@@ -178,20 +180,56 @@ export async function rollback({ flags, config, paths, logRun, globalVersion, cl
   rejectUnsupportedDryRun(flags, "rollback");
   const packDir = expandTilde(config.pack.localRepo, paths.homeDir);
   const reason = asString(flags.reason) ?? "Manual rollback requested via CLI";
+  const toTag = asString(flags.to);
+  const revertTag = asString(flags.revert);
+  if ((flags.to && !toTag) || (flags.revert && !revertTag)) throw new Error("Rollback selection requires a version");
+  const remote = config.pack.remoteUrl && resolveGitRemote(config.pack.remoteUrl);
+  const checkRemoteBase = () => {
+    if (!config.syncModel?.pull.enabled || !remote) return;
+    const probe = inspectRuleRemote(remote, config.pack.branch, ruleGitEnv(remote, paths, config.pack.credentials));
+    if (probe.status === "empty") return;
+    requireRuleRemote(probe);
+    try { runGit(["merge-base", "--is-ancestor", probe.head, "HEAD"], { cwd: packDir }); }
+    catch { throw new Error("Remote rules have not been incorporated; sync before rolling back"); }
+  };
+  if (flags.preview === true) {
+    if (!toTag || revertTag) throw new Error("Rollback preview requires --to <tag>");
+    checkRemoteBase();
+    process.stdout.write(JSON.stringify(previewPackRollback(packDir, toTag), null, 2) + "\n");
+    return;
+  }
   const result = await logRun("rollback", { version: globalVersion }, (log) => withPackWriteLock(config, paths, (sync) => {
+    checkRemoteBase();
     const rb = rollbackPack(packDir, {
-      toTag: asString(flags.to),
+      toTag,
+      revertTag,
+      expectedHead: asString(flags["expect-head"]),
+      expectedPreview: asString(flags["expect-preview"]),
       reason,
-      autoGitCommitTag: config.publish.autoGitCommitTag,
+      autoGitCommitTag: config.schemaVersion === 2 || config.publish.autoGitCommitTag,
       autoGitPush: config.publish.autoGitPush,
+      deferPush: true,
       branch: config.pack.branch,
       remote: config.pack.remoteUrl,
       extraDenylist: getGlobalDenylistPatterns(config),
     });
     const synced = sync({ noPull: true, cliEntryPath, force: true });
+    let pushed = false;
+    if (!synced.incompleteTargets.length && config.publish.autoGitPush &&
+        (config.schemaVersion === 2 || config.publish.autoGitCommitTag)) {
+      try {
+        pushed = pushAppliedRollback(config, paths, rb.newTag);
+      } catch (error) {
+        if (config.schemaVersion === 1) {
+          const denied = /pre-receive hook declined/i.test(String((error as { stderr?: unknown }).stderr ?? ""));
+          throw new Error("Rollback applied locally; Git push failed" + (denied ? " (pre-receive hook declined)" : ""));
+        }
+        synced.warnings = [...(synced.warnings ?? []), "Rollback applied locally; ordinary Git push was not confirmed"];
+      }
+    }
     log.status = synced.warnings?.length ? "warn" : "ok";
     log.versionAfter = rb.newVersion;
-    return { rollback: rb, synced };
+    return { rollback: rb, synced, pushed };
   }));
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }

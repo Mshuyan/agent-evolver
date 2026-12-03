@@ -8,12 +8,12 @@ import { countChineseChars, lintPack } from "../pack/lint.js";
 import { readManifest } from "../pack/manifest.js";
 import { assertPublishBranch, fingerprintPackTree, publishReviewArtifact, publishStagedPack, rollbackPack } from "../pack/publish.js";
 import { expandTilde, type EvolverPaths } from "../paths.js";
-import { reconcilePublishedPack, syncWithReconciliation, withPackWriteLock } from "../sync/syncer.js";
+import { pushAppliedRollback, reconcilePublishedPack, syncWithReconciliation, withPackWriteLock } from "../sync/syncer.js";
 import type {
   EvolveResult as CanonicalEvolveResult, CrossProjectSignal, EvolverConfig, EvolutionProposal,
   EvolutionScope, LintResult, ReviewerFeedback,
 } from "../types.js";
-import { gitTagExists, isGitRepo } from "../utils/git.js";
+import { isGitRepo } from "../utils/git.js";
 import { withFileLock, withFileLockSync } from "../utils/lock.js";
 import { formatDateInTimezone, isValidDateString } from "../utils/time.js";
 import {
@@ -248,6 +248,7 @@ function tryGlobalRollback(context: GlobalRun): EvolveResult | undefined {
   // eval detects net negative regression (auto mode, real runs only).
   if (
     scorecard.rollbackDecision.shouldRollback &&
+    scorecard.rollbackDecision.revertVersion &&
     !evidenceNote &&
     config.publish.mode === "auto" &&
     !opts.dryRun
@@ -259,10 +260,11 @@ function tryGlobalRollback(context: GlobalRun): EvolveResult | undefined {
     const rb = withPackWriteLock(config, paths, (sync) => {
       assertCurrentBase();
       const rollback = rollbackPack(packDir, {
-        toTag: scorecard.rollbackDecision.targetVersion ?? undefined,
+        revertTag: scorecard.rollbackDecision.revertVersion,
         reason: scorecard.rollbackDecision.reason,
-        autoGitCommitTag: config.publish.autoGitCommitTag,
+        autoGitCommitTag: config.schemaVersion === 2 || config.publish.autoGitCommitTag,
         autoGitPush: config.publish.autoGitPush,
+        deferPush: true,
         extraDenylist: getGlobalDenylistPatterns(config),
         branch: config.pack.branch,
         remote: config.pack.remoteUrl,
@@ -277,7 +279,11 @@ function tryGlobalRollback(context: GlobalRun): EvolveResult | undefined {
         new Date().toISOString(),
       );
       saveCandidates(paths.candidatesFile, returned);
-      try { assertCompleteSync(sync({ noPull: true, force: true })); }
+      try {
+        assertCompleteSync(sync({ noPull: true, force: true }));
+        try { pushAppliedRollback(config, paths, rollback.newTag); }
+        catch { syncNote = " Rollback applied locally; ordinary Git push was not confirmed."; }
+      }
       catch (err) { syncNote = ` Post-rollback sync failed: ${(err as Error).message}`; }
       return rollback;
     });
@@ -658,10 +664,11 @@ async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGloba
   // Keep publish, deployment, and compensation serialized against pulls and review applies.
   const published = withPackWriteLock<EvolveResult>(config, paths, (sync) => {
     assertCurrentBase();
-    if (config.publish.autoGitCommitTag && isGitRepo(packDir)) assertPublishBranch(packDir, config.pack.branch);
+    const commitPublication = config.schemaVersion === 2 || config.publish.autoGitCommitTag;
+    if (commitPublication && isGitRepo(packDir)) assertPublishBranch(packDir, config.pack.branch);
     assertCleanPackRepo(packDir);
     const pub = publishStagedPack(packDir, stagingPack, {
-      autoGitCommitTag: config.publish.autoGitCommitTag,
+      autoGitCommitTag: commitPublication,
       autoGitPush: false,
       extraDenylist: getGlobalDenylistPatterns(config),
       commitMessage: `chore(pack): evolve ${pubLabel(opts.mode)} v${nextVersion}`,
@@ -674,14 +681,14 @@ async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGloba
     } catch (syncErr) {
       // Never leave a "published but unsynced" dirty state: roll back to the
       // previous stable tag immediately (auto mode).
-      const prevTag = `v${baseVersion}`;
       let rb;
       try {
         rb = rollbackPack(packDir, {
-          toTag: gitTagExists(packDir, prevTag) ? prevTag : undefined,
+          revertTag: pub.tag,
           reason: "Post-publish sync failed; automatically rolled back to previous stable release",
-          autoGitCommitTag: config.publish.autoGitCommitTag,
+          autoGitCommitTag: config.schemaVersion === 2 || config.publish.autoGitCommitTag,
           autoGitPush: config.publish.autoGitPush,
+          deferPush: true,
           extraDenylist: getGlobalDenylistPatterns(config),
           branch: config.pack.branch,
           remote: config.pack.remoteUrl,
@@ -704,7 +711,12 @@ async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGloba
         throw new Error(note);
       }
       let compensationNote = "";
-      try { assertCompleteSync(sync({ noPull: true, force: true })); }
+      let rollbackPushNote = "";
+      try {
+        assertCompleteSync(sync({ noPull: true, force: true }));
+        try { pushAppliedRollback(config, paths, rb.newTag); }
+        catch { rollbackPushNote = " Rollback applied locally; ordinary Git push was not confirmed."; }
+      }
       catch (error) { compensationNote = " Restored pack could not be fully synchronized: " + (error as Error).message; }
       writeRetroReport(retroPath, {
         date: dateStr,
@@ -713,7 +725,7 @@ async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGloba
         scorecard,
         proposal,
         lint: pub.lint,
-        note: `Published ${pub.tag} but post-publish sync failed (${(syncErr as Error).message}); automatically rolled back to ${rb.restoredFromTag} as ${rb.newTag}.${compensationNote}`,
+        note: `Published ${pub.tag} but post-publish sync failed (${(syncErr as Error).message}); automatically rolled back to ${rb.restoredFromTag} as ${rb.newTag}.${compensationNote}${rollbackPushNote}`,
         runnerUsed,
         usedFallback,
         reviewerOutcome,

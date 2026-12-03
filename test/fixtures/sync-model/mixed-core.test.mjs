@@ -28,7 +28,7 @@ assert.notEqual(fs.realpathSync(candidateRoot), fs.realpathSync(oldRoot), "Candi
 const imports = async (root, modules) => Object.assign({}, ...await Promise.all(
   modules.map((file) => import(pathToFileURL(path.join(root, "dist", file + ".js")).href)),
 ));
-const modules = ["config", "paths", "pack/manifest", "pack/lint", "pack/publish", "sync/syncer", "evolve/candidates"];
+const modules = ["config", "paths", "pack/manifest", "pack/project/manifest", "pack/project/sync", "pack/lint", "pack/publish", "sync/syncer", "evolve/candidates"];
 const old = { name: "v0.10.3", ...await imports(oldRoot, modules) };
 const candidate = { name: "candidate", ...await imports(candidateRoot, modules) };
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
@@ -71,6 +71,7 @@ function fixture(t, first, second, withProbe = false) {
     core.subscribePack(remote, conf, paths);
     conf.pack.remoteUrl = remote;
     conf.publish.autoGitPush = true;
+    core.saveConfig(paths, conf);
     const repo = conf.pack.localRepo;
     return {
       core, paths, repo,
@@ -88,7 +89,12 @@ function fixture(t, first, second, withProbe = false) {
         assert.equal(result.pushed, push);
         return tip(repo);
       },
-      rollback: () => core.rollbackPack(repo, { ...options, autoGitPush: true, toTag: "v1.0.0", reason: "Fixture rollback" }),
+      rollback: (selection) => core.rollbackPack(repo, { ...options, autoGitPush: true, ...selection, reason: "Fixture rollback" }),
+      cli: (...args) => JSON.parse(execFileSync(process.execPath, [path.join(
+        core === candidate ? candidateRoot : oldRoot, "dist/cli.js"), ...args], {
+        cwd: root, windowsHide: true, encoding: "utf8",
+        env: { ...process.env, AGENT_EVOLVER_TEST_HOME: paths.homeDir, AGENT_EVOLVER_HOME: paths.evolverHome },
+      })),
     };
   };
   return { root, remote, a: host(first, "a"), b: host(second, "b") };
@@ -138,7 +144,7 @@ for (const [first, second] of [[old, candidate], [candidate, old]]) {
 }
 
 for (const [core, other] of [[old, candidate], [candidate, old]]) {
-  test(`${core.name}: AI manifest repair baseline`, async (t) => {
+  test(`${core.name}: AI manifest repair preserves raw metadata on the candidate`, async (t) => {
     const { remote, a, b } = fixture(t, core, other, true);
     const valid = b.core.readManifest(b.repo);
     const draft = structuredClone(valid);
@@ -163,31 +169,39 @@ for (const [core, other] of [[old, candidate], [candidate, old]]) {
     assert.equal(result.reconcile.pushed, true);
     assert.equal(git(remote, "rev-parse", "main^"), malformed);
     assert.equal(a.lint().ok, true);
-    assert.deepEqual(present(committedManifest(remote)), absent);
+    assert.deepEqual(present(committedManifest(remote)), core === candidate ? probe : absent);
     assert.equal((await b.sync()).reconcile?.status, "fast-forward");
     assert.equal(b.lint().ok, true);
-    t.diagnostic("Committed repair was accepted and consumed, but dropped 3/3 probes");
+    t.diagnostic(core === candidate ? "Candidate repair retained 3/3 probes" : "Pinned release lost 3/3 probes");
   });
 
-  test(`${core.name}: old-tag rollback baseline`, async (t) => {
+  test(`${core.name}: release rollback with an independent later publication`, async (t) => {
     const { remote, a, b } = fixture(t, core, other);
     const original = git(remote, "rev-parse", "refs/tags/v1.0.0^{commit}");
     a.publish("1.0.1", skillA, "Selected release", true);
-    const later = a.publish("1.0.2", skillB, "Independent later change", true, addProbe);
-    assert.deepEqual(present(committedManifest(remote)), probe);
     assert.equal((await b.sync()).reconcile?.status, "fast-forward");
-    const result = a.rollback();
+    const later = b.publish("1.0.2", skillB, "Independent later change", true, addProbe);
+    assert.deepEqual(present(committedManifest(remote)), probe);
+    assert.equal((await a.sync()).reconcile?.status, "fast-forward");
+    const result = core === candidate ? a.cli("rollback", "--revert", "v1.0.1", "--reason", "Fixture rollback").rollback
+      : a.rollback({ toTag: "v1.0.0" });
     assert.equal(result.newTag, "v1.0.3");
     assert.equal(git(remote, "rev-parse", "main^"), later);
     assert.equal(git(remote, "rev-parse", "refs/tags/v1.0.0^{commit}"), original);
-    assert.deepEqual(present(committedManifest(remote)), absent);
-    assert.doesNotMatch(git(remote, "show", "main:" + skillB), /Independent later change/);
+    const manifest = committedManifest(remote);
+    assert.deepEqual(present(manifest), core === candidate ? probe : absent);
+    assert.doesNotMatch(git(remote, "show", "main:" + skillA), /Selected release/);
+    const rule = git(remote, "show", "main:" + skillB);
+    if (core === candidate) assert.match(rule, /Independent later change/);
+    else assert.doesNotMatch(rule, /Independent later change/);
+    assert.equal(core.isRevertedVersion("1.0.1", manifest.revertedVersionRanges), true);
+    assert.equal(core.isRevertedVersion("1.0.2", manifest.revertedVersionRanges), core === old);
     assert.equal((await b.sync()).reconcile?.status, "fast-forward");
     assert.equal(b.lint().ok, true);
-    t.diagnostic("Real rollback push retained existing history, but replaced 3/3 probes and an independent later edit");
+    t.diagnostic(core === candidate ? "Selective rollback retained B and its evaluation eligibility" : "Pinned legacy rollback replaced both publications");
   });
 
-  test(`${core.name}: private candidate YAML writeback baseline`, (t) => {
+  test(`${core.name}: private candidate YAML preserves raw metadata on the candidate`, (t) => {
     const { a } = fixture(t, core, other);
     const file = a.paths.candidatesFile;
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -199,7 +213,62 @@ for (const [core, other] of [[old, candidate], [candidate, old]]) {
     items[0].summary = "after";
     core.saveCandidates(file, items);
     assert.equal(core.loadCandidates(file)[0].summary, "after");
-    assert.doesNotMatch(fs.readFileSync(file, "utf8"), /testFutureRoot|testFutureEntry|marker:/);
-    t.diagnostic("Private YAML rewrite dropped root, stable-entry and nested probe data");
+    const raw = fs.readFileSync(file, "utf8");
+    if (core === candidate) assert.match(raw, /testFutureRoot:\n  marker: root[\s\S]*testFutureEntry:\n      marker: entry/);
+    else assert.doesNotMatch(raw, /testFutureRoot|testFutureEntry|marker:/);
   });
 }
+
+test("candidate: --to previews and marks both publications, without rewriting history", async (t) => {
+  const { remote, a, b } = fixture(t, candidate, old);
+  a.publish("1.0.1", skillA, "First host release", true);
+  await b.sync();
+  const later = b.publish("1.0.2", skillB, "Second host release", true);
+  await a.sync();
+  const preview = a.cli("rollback", "--to", "v1.0.0", "--preview");
+  assert.deepEqual(preview.releases, ["v1.0.1", "v1.0.2"]);
+  assert.equal(preview.head, later);
+  assert.equal(tip(remote), later);
+  const result = a.cli("rollback", "--to", "v1.0.0", "--expect-preview", preview.confirmation,
+    "--reason", "Fixture full restore").rollback;
+  assert.deepEqual(result.revertedReleases, preview.releases);
+  const manifest = committedManifest(remote);
+  for (const tag of preview.releases) assert.equal(candidate.isRevertedVersion(tag, manifest.revertedVersionRanges), true);
+  assert.equal(git(remote, "rev-parse", "main^"), later);
+  assert.doesNotMatch(git(remote, "show", "main:" + skillB), /Second host release/);
+});
+
+test("candidate: generation retains unknown nested fields in global and project stable-ID entries", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "evolver-generation-fidelity-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const global = path.join(root, "global");
+  fs.cpSync(path.join(oldRoot, "assets/starter-pack"), global, { recursive: true });
+  const manifest = candidate.readManifest(global);
+  addProbe(manifest);
+  candidate.writeManifest(global, manifest);
+  const entry = manifest.principles.find((rule) => rule.id === "P-GOAL-01");
+  const globalCore = path.join(global, "CORE.md");
+  fs.writeFileSync(globalCore, fs.readFileSync(globalCore, "utf8")
+    .replace("### P-DIAG-01", "### Future global block\n\nOpaque global content\n\n### P-DIAG-01"));
+  const change = { ...entry, action: "update", trigger: "Fixture trigger", actionText: "Keep the patch scoped",
+    antiPattern: "Drop metadata", selfCheck: "Check preserved fields" };
+  candidate.applyCoreAndManifestChanges(global, [change], "1.0.1");
+  assert.deepEqual(present(candidate.readManifest(global)), probe);
+  assert.match(fs.readFileSync(globalCore, "utf8"), /P-GOAL-01[\s\S]*Future global block[\s\S]*Opaque global content[\s\S]*P-DIAG-01/);
+
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
+  const pm = candidate.createInitialProjectManifest({ id: "fixture", name: "Fixture" });
+  const pc = { ...change, id: "PP-TEST-01", playbook: "" };
+  pm.principles.push({ ...entry, id: pc.id, playbook: "" });
+  const file = path.join(project, "manifest.json");
+  candidate.writeProjectManifest(file, pm);
+  const projectCore = path.join(project, "CORE.md");
+  fs.writeFileSync(projectCore, candidate.renderProjectCharterMarkdown("Fixture", "1.0.0",
+    [{ id: pc.id, title: pc.title, body: candidate.formatPrincipleCardBody(pc) }]) + "\n### Future project block\n\nOpaque project content\n");
+  candidate.applyProjectChangesToStaging(project, [pc], [], "1.0.1");
+  const stored = candidate.readProjectManifest(file);
+  assert.equal(stored.principles[0].lastTouchedIn, "1.0.1");
+  assert.deepEqual(stored.principles[0].testFutureEntry, probe.testFutureEntry);
+  assert.match(fs.readFileSync(projectCore, "utf8"), /PP-TEST-01[\s\S]*Future project block[\s\S]*Opaque project content/);
+});

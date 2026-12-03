@@ -105,11 +105,13 @@ export interface ProjectsConfig {
 
 export interface EvolverConfig {
   schemaVersion: number;
+  syncModel?: SyncModelConfig;
   pack: {
     localRepo: string;
     remoteUrl: string | null;
     branch: string;
     syncTtlHours: number;
+    credentials?: PackCredentialsConfig;
   };
   sources: {
     enabled: SourceName[];
@@ -453,6 +455,8 @@ export interface RollbackDecision {
   shouldRollback: boolean;
   tier: "none" | "immediate" | "windowed";
   targetVersion: string | null;
+  /** Exact publication responsible for the evaluated regression, when unambiguous. */
+  revertVersion?: string;
   offendingPrincipleIds: string[];
   reason: string;
 }
