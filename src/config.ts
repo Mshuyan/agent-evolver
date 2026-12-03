@@ -3,10 +3,13 @@ import type { EvolverPaths } from "./paths.js";
 import type {
   EvolutionScope,
   EvolverConfig,
+  EvolverConfigV2,
+  PackCredentialsConfig,
   ProjectsConfig,
   RunnerAdapterName,
   RunnerSpec,
   SourceName,
+  SyncModelConfig,
   TargetName,
 } from "./types.js";
 import { readJsonStrict, writeJsonAtomic } from "./utils/fs.js";
@@ -137,32 +140,40 @@ export function createDefaultConfig(
 }
 
 export function loadConfig(paths: EvolverPaths): EvolverConfig {
-  if (!fs.existsSync(paths.configFile)) {
+  const loaded = readConfigDocument(paths);
+  if (!loaded) {
     // Only probe the environment when we actually need to generate defaults.
     return createDefaultConfig(paths);
   }
-
-  const result = readJsonStrict<Partial<EvolverConfig>>(paths.configFile);
-  if (!result.ok) {
-    if (result.missing) {
-      // Vanished between the existence check and the read: regenerate defaults.
-      return createDefaultConfig(paths);
-    }
-    // Never silently fall back to defaults over a corrupt user config.
-    throw new Error(`Failed to load agent-evolver config: ${result.error}`);
-  }
-  const loaded = result.value;
-  if (loaded === null || typeof loaded !== "object" || Array.isArray(loaded)) {
-    throw new Error(
-      `Failed to load agent-evolver config: ${paths.configFile} must contain a JSON object`
-    );
-  }
-
   try {
     return mergeConfigPatch(loaded, createDefaultConfig(paths, { detectRunner: false }), "", "load") as EvolverConfig;
   } catch (error) {
     throw new Error("Failed to load agent-evolver config: " + (error as Error).message);
   }
+}
+
+function readConfigDocument(paths: EvolverPaths): PatchObject | undefined {
+  if (!fs.existsSync(paths.configFile)) {
+    return undefined;
+  }
+
+  const result = readJsonStrict<unknown>(paths.configFile);
+  if (!result.ok) {
+    if (result.missing) {
+      // Vanished between the existence check and the read: regenerate defaults.
+      return undefined;
+    }
+    // Never silently fall back to defaults over a corrupt user config.
+    throw new Error(`Failed to load agent-evolver config: ${result.error}`);
+  }
+  const loaded = result.value;
+  if (!isPlainObject(loaded)) {
+    throw new Error(
+      `Failed to load agent-evolver config: ${paths.configFile} must contain a JSON object`
+    );
+  }
+
+  return loaded;
 }
 
 export function saveConfig(paths: EvolverPaths, config: EvolverConfig): void {
@@ -217,7 +228,7 @@ export const VALID_TARGET_NAMES: ReadonlySet<string> = new Set<TargetName>([
 ]);
 
 type PatchObject = Record<string, unknown>;
-type ConfigAccess = "patch" | "load";
+type ConfigAccess = "patch" | "load" | "view";
 type PatchField = (value: unknown, current: unknown, key: string, access?: ConfigAccess) => unknown;
 type PatchFields = Record<string, PatchField>;
 
@@ -239,8 +250,13 @@ function object(fields: PatchFields, persisted: PatchFields = {}): PatchField {
     for (const [name, item] of Object.entries(value)) {
       const fullKey = key ? key + "." + name : name;
       const validate = Object.hasOwn(fields, name) ? fields[name] :
-        access === "load" && Object.hasOwn(persisted, name) ? persisted[name] : undefined;
+        access !== "patch" && Object.hasOwn(persisted, name) ? persisted[name] : undefined;
       if (!validate) {
+        if (access === "view") {
+          // Retain unknown JSON keys as data, including names like __proto__.
+          Object.defineProperty(merged, name, { value: item, enumerable: true, configurable: true, writable: true });
+          continue;
+        }
         if (access === "load") continue;
         throw new Error("Unknown or disallowed config patch key: " + fullKey);
       }
@@ -324,6 +340,76 @@ const mergeConfigPatch = object({
     crossProjectPromoteMinProjects: field("an integer >= 1", (v) => typeof v === "number" && Number.isInteger(v) && v >= 1),
   }, { registered: registeredProjects }),
 }, { schemaVersion: atLeastOne });
+
+function assertSyncModel(value: unknown): asserts value is SyncModelConfig {
+  if (!isPlainObject(value)) throw new Error("Invalid syncModel: expected an object");
+  for (const key of ["evolve", "pull", "push"] as const) {
+    const section = value[key];
+    if (!isPlainObject(section) || typeof section.enabled !== "boolean") {
+      throw new Error(`Invalid syncModel.${key}.enabled: expected a boolean`);
+    }
+    if (key === "pull" && typeof section.checkOnOpen !== "boolean") {
+      throw new Error("Invalid syncModel.pull.checkOnOpen: expected a boolean");
+    }
+  }
+}
+
+function assertPackCredentials(value: unknown): asserts value is PackCredentialsConfig {
+  if (!isPlainObject(value) || Object.keys(value).some((key) => key !== "https" && key !== "ssh")) {
+    throw new Error("Invalid pack.credentials: expected only https and ssh mode sections");
+  }
+  for (const key of ["https", "ssh"] as const) {
+    const entry = value[key];
+    if (!isPlainObject(entry) || Object.keys(entry).some((field) => field !== "mode") ||
+        (entry.mode !== "system" && entry.mode !== "managed")) {
+      throw new Error(`Invalid pack.credentials.${key}: expected only mode (system or managed)`);
+    }
+  }
+}
+
+type UnvalidatedSyncModel = {
+  syncModel: unknown;
+  pack: EvolverConfig["pack"] & { credentials: unknown };
+};
+
+/** Validate the completed local state. Transport readiness is a separate gate. */
+export function validateSyncModel(config: UnvalidatedSyncModel): asserts config is Pick<EvolverConfigV2, "syncModel" | "pack"> {
+  assertSyncModel(config.syncModel);
+  assertPackCredentials(config.pack.credentials);
+  const { evolve, pull, push } = config.syncModel;
+  if (push.enabled && (!evolve.enabled || !pull.enabled)) {
+    throw new Error("syncModel.push.enabled requires both evolve and pull to be enabled");
+  }
+  if (pull.enabled && !config.pack.remoteUrl?.trim()) {
+    throw new Error("syncModel.pull.enabled requires a configured pack.remoteUrl");
+  }
+}
+
+/**
+ * Build the v2 view without changing disk, Git, tasks or runtime behavior.
+ * Legacy operation continues to use loadConfig until the runtime is migrated.
+ */
+export function loadSyncModelConfig(paths: EvolverPaths): EvolverConfigV2 {
+  const loaded = readConfigDocument(paths);
+  const version = loaded && Object.hasOwn(loaded, "schemaVersion") ? loaded.schemaVersion : 1;
+  if (version !== 1 && version !== 2) {
+    throw new Error("Unsupported local config schemaVersion: expected 1 or 2");
+  }
+  const defaults = createDefaultConfig(paths, { detectRunner: false });
+  const merged = mergeConfigPatch(loaded ?? {}, defaults, "", "view") as EvolverConfig & { syncModel?: unknown };
+  const { targets: { syncHooks, ...targets }, publish: { autoGitPush, ...publish }, pack } = merged;
+  const { credentials, ...packSettings } = pack as EvolverConfig["pack"] & { credentials?: unknown };
+  const hasRemote = Boolean(pack.remoteUrl?.trim());
+  const syncModel = version === 1 ? {
+    evolve: { enabled: true },
+    pull: { enabled: hasRemote, checkOnOpen: syncHooks },
+    push: { enabled: hasRemote && autoGitPush },
+  } : merged.syncModel;
+  const credentialModes = version === 1 ? { https: { mode: "system" }, ssh: { mode: "system" } } : credentials;
+  const view = { syncModel, pack: { ...packSettings, credentials: credentialModes } };
+  validateSyncModel(view);
+  return { ...merged, schemaVersion: 2, targets, publish, ...view };
+}
 
 export function applyConfigPatch(config: EvolverConfig, patchJson: string): EvolverConfig {
   let patch: unknown;

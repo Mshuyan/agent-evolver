@@ -158,6 +158,28 @@ export interface EvolverConfig {
   projects?: ProjectsConfig;
 }
 
+export interface SyncModelConfig {
+  evolve: { enabled: boolean };
+  pull: { enabled: boolean; checkOnOpen: boolean };
+  push: { enabled: boolean };
+}
+
+export type PackCredentialMode = "system" | "managed";
+
+export interface PackCredentialsConfig {
+  https: { mode: PackCredentialMode };
+  ssh: { mode: PackCredentialMode };
+}
+
+/** Host-only sync model. Never use this schema version for a shared manifest. */
+export interface EvolverConfigV2 extends Omit<EvolverConfig, "schemaVersion" | "pack" | "targets" | "publish"> {
+  schemaVersion: 2;
+  pack: EvolverConfig["pack"] & { credentials: PackCredentialsConfig };
+  syncModel: SyncModelConfig;
+  targets: Omit<EvolverConfig["targets"], "syncHooks">;
+  publish: Omit<EvolverConfig["publish"], "autoGitPush">;
+}
+
 export type PrincipleStatus = "active" | "probation" | "deprecated";
 
 export interface CoreBudget {

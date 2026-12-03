@@ -92,7 +92,7 @@ test("capabilities returns just the read-only contract and rejects mutations or 
   const { paths, cli } = fixture(t);
   const result = cli("config", "--capabilities");
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), { ok: true, capabilities: { checkPush: true, verifyPush: true } });
+  assert.deepEqual(JSON.parse(result.stdout), { ok: true, capabilities: { checkPush: true, verifyPush: true, syncModel: 1 } });
   assert.equal(fs.existsSync(paths.evolverHome), false);
   for (const flags of [
     ["save"], ["--patch", JSON.stringify(enable)], ["--set", "publish.autoGitPush=true"],

@@ -75,7 +75,7 @@ export function config(context: CliContext): void {
     if (hasMutation || flags["check-push"] === true) {
       throw new Error("--capabilities is read-only and cannot be combined with config changes or --check-push");
     }
-    process.stdout.write(JSON.stringify({ ok: true, capabilities: { checkPush: true, verifyPush: true } }) + "\n");
+    process.stdout.write(JSON.stringify({ ok: true, capabilities: { checkPush: true, verifyPush: true, syncModel: 1 } }) + "\n");
     return;
   }
   if (flags["check-push"] === true) {

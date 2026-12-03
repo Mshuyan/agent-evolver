@@ -1,0 +1,12 @@
+{
+  "tag": "v0.10.3",
+  "tagObject": "9132a3e93abe0094a49e8c4e7b4ed6887be5121c",
+  "commit": "323ec9c800c0401b93039893fc62b3073ba521c0",
+  "fingerprints": {
+    "cliSha256": "332778e1e56ab6721227a89b0d266d2778dd71b2fd147c6b55bdafc4cd4770fd",
+    "distSha256": "d0f3c1f25efcdc33e5aa26e0930543aebba4ecf81353c999f6da7dbe3d47665b",
+    "assetsSha256": "b0bd2f9d0f0135a002237ecf2d8a1e563aee779053afcf1be67dc6c67909addc",
+    "packageSha256": "d11e30a42035210bd43456487fab45799dca1f150f1157de45cc51c7cd78a738",
+    "lockSha256": "2be4c51cf28cc9c6bdb888df2509d0260529b27dd2eab5aed36ea07083700531"
+  }
+}
