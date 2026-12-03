@@ -1,5 +1,6 @@
 import { runDoctor } from "../../commands/doctor.js";
 import { uninstallCoreState } from "../../commands/uninstall.js";
+import { checkPackPushReadiness } from "../../pack/push-check.js";
 import { seedStarterPackIfMissing } from "../../pack/starter-pack.js";
 import {
   applyConfigPatch,
@@ -60,6 +61,33 @@ export function config(context: CliContext): void {
   const { positional, flags, paths, install, warn, runtime } = context;
   let { config } = context;
   const sub = positional[1];
+  const hasMutation =
+    sub === "save" ||
+    textFlag(flags, "patch") !== undefined ||
+    asString(flags["set-runner"]) !== undefined ||
+    asString(flags["set-fallback"]) !== undefined ||
+    asString(flags["set-reviewer"]) !== undefined ||
+    asString(flags.sources) !== undefined ||
+    asString(flags.targets) !== undefined ||
+    asString(flags.set) !== undefined ||
+    Boolean(flags["reload-scheduler"]);
+  if (flags.capabilities === true) {
+    if (hasMutation || flags["check-push"] === true) {
+      throw new Error("--capabilities is read-only and cannot be combined with config changes or --check-push");
+    }
+    process.stdout.write(JSON.stringify({ ok: true, capabilities: { checkPush: true, verifyPush: true } }) + "\n");
+    return;
+  }
+  if (flags["check-push"] === true) {
+    if (hasMutation) {
+      throw new Error("--check-push is read-only and cannot be combined with config changes");
+    }
+    const push = checkPackPushReadiness(config, paths);
+    process.stdout.write(`${JSON.stringify(push, null, 2)}\n`);
+    if (!push.ok) process.exitCode = 1;
+    return;
+  }
+  const prevAutoGitPush = config.publish.autoGitPush;
   let mutated = false;
   const patch = textFlag(flags, "patch");
   if (patch !== undefined) {
@@ -109,6 +137,12 @@ export function config(context: CliContext): void {
   context.config = config;
   if (mutated || sub === "save" || flags["reload-scheduler"]) {
     rejectUnsupportedDryRun(flags, "config");
+    if (config.publish.autoGitPush && (flags["verify-push"] === true || (!prevAutoGitPush && flags["verify-push"] !== false))) {
+      const push = checkPackPushReadiness(config, paths);
+      if (!push.ok) {
+        throw new Error(push.guidance ? `${push.detail}。${push.guidance}` : push.detail);
+      }
+    }
     saveConfig(paths, config);
   }
   if (flags["reload-scheduler"]) {

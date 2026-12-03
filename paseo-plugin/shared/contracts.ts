@@ -182,8 +182,25 @@ export const evolverConfigGetRpc = defineRpc({
   }),
 });
 export const evolverConfigSaveRpc = defineRpc({
-  name: "evolver.config-save", input: z.object({ patch: record, reloadScheduler: z.boolean().optional() }),
+  name: "evolver.config-save",
+  input: z.object({ patch: record, reloadScheduler: z.boolean().optional(), verifyPush: z.boolean().optional() }),
   output: z.object({ ok: z.boolean(), config: evolverConfigSchema.nullable(), error }),
+});
+export const pushCheckSchema = z.object({
+  ok: z.boolean(),
+  code: z.enum([
+    "ok", "ok_behind", "no_remote", "no_repo", "no_commits", "auth_required",
+    "permission_denied", "host_key", "network", "timeout", "error",
+  ]),
+  protocol: z.enum(["https", "ssh", "local", "other"]),
+  remoteDisplay: z.string().nullable(),
+  branch: z.string(),
+  detail: z.string(),
+  guidance: z.string().nullable(),
+});
+export const evolverPushCheckRpc = defineRpc({
+  name: "evolver.push-check", input: emptyInput,
+  output: z.object({ ok: z.boolean(), result: pushCheckSchema.nullable(), error }),
 });
 const principleSchema = z.object({
   id: z.string(), title: z.string(), domain: z.string(),

@@ -21,7 +21,7 @@ export interface EvolverCoreLifecycleOptions extends EvolverBridgeOptions {
   runSourceGit?: (args: string[]) => Promise<void>;
 }
 
-const REPOSITORY = "https://github.com/Mshuyan/agent-evolver.git";
+const REPOSITORY = "https://github.com/mshuyan-paseo/agent-evolver.git";
 const TIMEOUT_MS = 180_000;
 const LOCK_WAIT_MS = 15_000;
 const MAX_STDOUT_BYTES = 4 * 1024 * 1024;

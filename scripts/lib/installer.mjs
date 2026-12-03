@@ -7,7 +7,7 @@ import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setImmediate as yieldThread } from "node:timers/promises";
 
-const REPOSITORY = "https://github.com/Mshuyan/agent-evolver.git";
+const REPOSITORY = "https://github.com/mshuyan-paseo/agent-evolver.git";
 const PLUGIN_ID = "agent-evolver";
 const SHIM_MARKER = "agent-evolver-managed-shim";
 const IS_WINDOWS = process.platform === "win32";

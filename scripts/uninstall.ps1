@@ -15,7 +15,7 @@ try {
         $tempRoot = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName
         $stage = Join-Path $tempRoot ('agent-evolver-' + [Guid]::NewGuid().ToString('N'))
         [IO.Directory]::CreateDirectory($stage) | Out-Null
-        & $git.Source clone --depth 1 -- 'https://github.com/Mshuyan/agent-evolver.git' $stage | Out-Host
+        & $git.Source clone --depth 1 -- 'https://github.com/mshuyan-paseo/agent-evolver.git' $stage | Out-Host
         if ($LASTEXITCODE -ne 0) { throw 'Could not download the agent-evolver installer' }
         $env:AGENT_EVOLVER_BOOTSTRAP = $stage
         $entry = Join-Path $stage 'scripts/uninstall.mjs'

@@ -15,6 +15,7 @@ import {
   evolverProjectRpc, evolverReviewApplyRpc, evolverStatusRpc, evolverSyncRpc, projectDetailsSchema,
 } from "../shared/contracts.ts";
 import { compareSemver, isOlderSemver, pluginVersion } from "../shared/version.ts";
+import * as bridge from "../server/evolver-bridge.ts";
 import {
   createEvolverTools,
   EVOLVER_TOOLS_HINT,
@@ -51,7 +52,7 @@ import {
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
-test("registers all 18 RPCs including core lifecycle and reports on the server entry", () => {
+test("registers all 19 RPCs including core lifecycle, reports and push check on the server entry", () => {
   const names: string[] = [];
   let disposed = false;
   const cleanup = contribute({
@@ -61,7 +62,7 @@ test("registers all 18 RPCs including core lifecycle and reports on the server e
   } as unknown as Parameters<typeof contribute>[0]);
   assert.deepEqual(names.sort(), [
     "config-get", "config-save", "core-install", "core-uninstall", "doctor", "evolve", "evolve-dry-run", "inspect", "logs", "project",
-    "record-mistake", "reports", "review-apply", "rollback", "scheduler", "status", "subscribe", "sync",
+    "push-check", "record-mistake", "reports", "review-apply", "rollback", "scheduler", "status", "subscribe", "sync",
   ].map((name) => "evolver." + name));
   cleanup();
   assert.equal(disposed, true);
@@ -861,6 +862,91 @@ async function makeCliFixture(t: TestContext, source: string) {
   await writeFile(cliPath, source);
   return { evolverHome, cliPath };
 }
+
+async function pushConfigCli(t: TestContext, supportsVerify: boolean) {
+  const opts = await makeCliFixture(t, [
+    'import fs from "node:fs";',
+    'import path from "node:path";',
+    'const argv = process.argv.slice(2);',
+    'const home = process.env.AGENT_EVOLVER_HOME;',
+    'fs.appendFileSync(path.join(home, "calls.jsonl"), JSON.stringify(argv) + "\\n");',
+    'const file = path.join(home, "config.json");',
+    'const config = JSON.parse(fs.readFileSync(file, "utf8"));',
+    'if (argv[1] === "--capabilities") {',
+    '  console.log(JSON.stringify(' + (supportsVerify
+      ? '{ ok: true, capabilities: { checkPush: true, verifyPush: true } }'
+      : 'config') + '));',
+    '} else if (argv[1] === "--patch") {',
+    '  const next = { ...config, ...JSON.parse(argv[2]) };',
+    '  fs.writeFileSync(file, JSON.stringify(next));',
+    '  console.log(JSON.stringify(next));',
+    '} else { process.exitCode = 2; }',
+  ].join("\n"));
+  const configFile = path.join(opts.evolverHome, "config.json");
+  const original = '{"publish":{"autoGitPush":false}}';
+  await writeFile(configFile, original);
+  const calls = async () => (await readFile(path.join(opts.evolverHome, "calls.jsonl"), "utf8"))
+    .trim().split("\n").map((line) => JSON.parse(line) as string[]);
+  return { opts, configFile, original, calls };
+}
+
+test("verified push enable blocks old cores before patch and preserves other saves", async (t) => {
+  const { opts, configFile, original, calls } = await pushConfigCli(t, false);
+  const enable = { publish: { autoGitPush: true } };
+  const verify = evolverConfigSaveRpc.input.parse({ patch: enable, verifyPush: true });
+  assert.equal(verify.verifyPush, true);
+  assert.deepEqual(await saveEvolverConfig(verify, opts), {
+    ok: false, config: null, error: "当前核心版本不支持开启自动推送前的 Git 推送校验，请先升级核心",
+  });
+  assert.deepEqual(await calls(), [["config", "--capabilities"]]);
+  assert.equal(await readFile(configFile, "utf8"), original);
+  const disable = { publish: { autoGitPush: false } };
+  const edit = { projects: { defaultScope: "all" } };
+  assert.equal((await saveEvolverConfig({ patch: disable, verifyPush: false }, opts)).ok, true);
+  assert.equal((await saveEvolverConfig({ patch: edit }, opts)).config?.projects.defaultScope, "all");
+  assert.deepEqual(await calls(), [
+    ["config", "--capabilities"],
+    ["config", "--patch", JSON.stringify(disable), "--no-verify-push"],
+    ["config", "--patch", JSON.stringify(edit)],
+  ]);
+});
+
+test("supported core gets a single capabilities call followed by one verified save", async (t) => {
+  const { opts, calls } = await pushConfigCli(t, true);
+  const patch = { publish: { autoGitPush: true } };
+  const saved = await saveEvolverConfig({ patch, verifyPush: true }, opts);
+  assert.equal(saved.config?.publish.autoGitPush, true, saved.error ?? undefined);
+  assert.equal((await saveEvolverConfig({ patch, verifyPush: false }, opts)).ok, true);
+  assert.deepEqual(await calls(), [
+    ["config", "--capabilities"],
+    ["config", "--patch", JSON.stringify(patch), "--verify-push"],
+    ["config", "--patch", JSON.stringify(patch), "--no-verify-push"],
+  ]);
+});
+
+test("push-check bridge parses success and nonzero JSON and gives old cores a compatibility message", async (t) => {
+  const success = {
+    ok: true, code: "ok", protocol: "local", remoteDisplay: "fixture.git", branch: "main",
+    detail: "dry-run 通过", guidance: null,
+  };
+  const failure = {
+    ...success, ok: false, code: "auth_required", protocol: "ssh",
+    detail: "认证失败", guidance: "请检查 SSH 密钥",
+  };
+  for (const [payload, exitStatus, expected] of [
+    [success, 0, { ok: true, result: success, error: null }],
+    [failure, 1, { ok: false, result: failure, error: "认证失败" }],
+    [{ publish: { autoGitPush: true } }, 0,
+      { ok: false, result: null, error: "当前核心版本不支持推送权限校验，请先升级核心" }],
+  ] as const) {
+    const opts = await makeCliFixture(t, [
+      'if (JSON.stringify(process.argv.slice(2)) !== \'["config","--check-push"]\') process.exit(2);',
+      'console.log(JSON.stringify(' + JSON.stringify(payload) + '));',
+      'process.exitCode = ' + exitStatus + ';',
+    ].join("\n"));
+    assert.deepEqual(await bridge.checkEvolverPush(opts), expected);
+  }
+});
 
 type TestProviderEntry = Awaited<ReturnType<PaseoApi["providers"]["snapshot"]>>["entries"][number];
 const provider = (id: string, data: Partial<TestProviderEntry> = {}): TestProviderEntry => ({
@@ -2450,7 +2536,7 @@ test("all exported RPC schemas inspect empty input and output without lazy parse
       assert.doesNotThrow(() => rpc.output.safeParse({}), rpc.name + " output schema");
     }
   }
-  assert.equal(count, 18);
+  assert.equal(count, 19);
 });
 
 test("Task B polls without historical alerts, filters and groups outcomes, and preserves the cursor on rate limit", async () => {
@@ -2646,7 +2732,7 @@ test("automatic upgrade pins the clone with an empty bundled module directory li
   assert.deepEqual(states, ["running", "succeeded"]);
   assert.equal(all.length, 1);
   assert.deepEqual(all[0]!.slice(0, -1), ["clone", "--depth", "1", "--branch", "v" + pluginVersion, "--",
-    "https://github.com/Mshuyan/agent-evolver.git"]);
+    "https://github.com/mshuyan-paseo/agent-evolver.git"]);
   assert.equal(fs.existsSync(path.dirname(all[0]!.at(-1)!)), false);
 });
 
@@ -2689,9 +2775,9 @@ test("manual installation only falls back after Git confirms the release tag is 
     });
     assert.equal(result.ok, probeExit === 2, JSON.stringify(result));
     assert.deepEqual(all[0]?.slice(0, 5), ["clone", "--depth", "1", "--branch", "v" + pluginVersion]);
-    assert.deepEqual(all[1], ["ls-remote", "--exit-code", "--refs", "--", "https://github.com/Mshuyan/agent-evolver.git",
+    assert.deepEqual(all[1], ["ls-remote", "--exit-code", "--refs", "--", "https://github.com/mshuyan-paseo/agent-evolver.git",
       "refs/tags/v" + pluginVersion]);
-    if (probeExit === 2) assert.deepEqual(all[2]?.slice(0, -1), ["clone", "--depth", "1", "--", "https://github.com/Mshuyan/agent-evolver.git"]);
+    if (probeExit === 2) assert.deepEqual(all[2]?.slice(0, -1), ["clone", "--depth", "1", "--", "https://github.com/mshuyan-paseo/agent-evolver.git"]);
     else assert.equal(all.length, 2, "network failures must not use the default branch");
     assert.equal(fs.existsSync(path.dirname(all[0]!.at(-1)!)), false);
   }

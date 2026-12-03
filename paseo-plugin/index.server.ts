@@ -14,6 +14,7 @@ import {
   syncMethodology,
   getEvolverConfig,
   saveEvolverConfig,
+  checkEvolverPush,
   subscribeEvolverPack,
   createEvolutionSession,
   runEvolverRollback,
@@ -37,6 +38,7 @@ import {
   evolverEvolveRpc,
   evolverRollbackRpc,
   evolverDoctorRpc,
+  evolverPushCheckRpc,
   evolverSchedulerRpc,
   evolverLogsRpc,
   evolverProjectRpc,
@@ -242,6 +244,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(evolverEvolveRpc, async (input) => evolution.invoke(input, await requireValues()));
   server.handle(evolverRollbackRpc, async (input) => runEvolverRollback(input, await requireValues()));
   server.handle(evolverDoctorRpc, async () => runEvolverDoctor(await readValues()));
+  server.handle(evolverPushCheckRpc, async () => checkEvolverPush(await readValues()));
   server.handle(evolverSchedulerRpc, async (input) => {
     const values = await (input.action === "status" ? readValues() : requireValues());
     const result = await manageEvolverScheduler(input, values);

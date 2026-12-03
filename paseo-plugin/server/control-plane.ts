@@ -4,16 +4,19 @@ import type { z } from "zod";
 import {
   doctorCheckSchema, evolverConfigSchema, evolverConfigGetRpc, evolverConfigSaveRpc,
   evolverDoctorRpc, evolverEvolveInputSchema, evolverEvolveRpc, evolverInspectRpc, evolverLogsRpc, evolverProjectRpc,
+  evolverPushCheckRpc, pushCheckSchema,
   evolverReviewApplyRpc, evolverRollbackRpc, inspectCliResultSchema, reviewApplyCliResultSchema, runnerAdapterSchema,
   evolverSchedulerRpc, evolverSubscribeRpc, projectDetailsSchema, scheduleSchema, schedulerHealthSchema,
   runLogEntrySchema, subscribeResultSchema, workspaceSchema, type EvolverInspectResult, type ProviderCatalog,
 } from "../shared/contracts.ts";
 import { cliFlag, resolveDataHome, runCliJson } from "./cli-process.ts";
+import { cleanDetail } from "./core-lifecycle.ts";
 import type { EvolverBridgeOptions, PaseoApi } from "./types.ts";
 import { parseRetroName } from "./retro-names.ts";
 
 type ConfigGet = z.infer<typeof evolverConfigGetRpc.output>;
 type ConfigSave = z.infer<typeof evolverConfigSaveRpc.output>;
+type PushCheck = z.infer<typeof evolverPushCheckRpc.output>;
 type Subscribe = z.infer<typeof evolverSubscribeRpc.output>;
 type Evolve = z.infer<typeof evolverEvolveRpc.output>;
 type Rollback = z.infer<typeof evolverRollbackRpc.output>;
@@ -172,10 +175,37 @@ export async function saveEvolverConfig(input: z.infer<typeof evolverConfigSaveR
   try {
     const args = ["config", "--patch", JSON.stringify(input.patch)];
     if (input.reloadScheduler) args.push("--reload-scheduler");
+    if (input.verifyPush === true) {
+      const raw = await cliRecord(["config", "--capabilities"], {
+        ...opts, timeoutMs: Math.min(opts.timeoutMs ?? 10_000, 10_000),
+      });
+      if (raw.ok !== true || record(raw.capabilities)?.verifyPush !== true) {
+        return { ok: false, config: null, error: "当前核心版本不支持开启自动推送前的 Git 推送校验，请先升级核心" };
+      }
+      args.push("--verify-push");
+    } else if (input.verifyPush === false) {
+      args.push("--no-verify-push");
+    }
     const config = evolverConfigSchema.parse(await cliRecord(args, opts));
     return { ok: true, config, error: null };
   } catch (error) {
-    return { ok: false, config: null, error: msg(error) };
+    return { ok: false, config: null, error: cleanDetail(msg(error)) };
+  }
+}
+
+export async function checkEvolverPush(opts: EvolverBridgeOptions = {}): Promise<PushCheck> {
+  try {
+    const raw = await cliRecord(["config", "--check-push"], {
+      ...opts, allowNonZeroJson: true, timeoutMs: opts.timeoutMs ?? 20_000,
+    });
+    const parsed = pushCheckSchema.safeParse(raw);
+    if (!parsed.success) {
+      return { ok: false, result: null, error: "当前核心版本不支持推送权限校验，请先升级核心" };
+    }
+    const result = parsed.data;
+    return { ok: result.ok, result, error: result.ok ? null : result.detail };
+  } catch (error) {
+    return { ok: false, result: null, error: cleanDetail(msg(error)) };
   }
 }
 

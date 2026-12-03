@@ -5,12 +5,30 @@ import { loadDeployments } from "../collect/attribution.js";
 import { getGlobalDenylistPatterns } from "../config.js";
 import { lintPack } from "../pack/lint.js";
 import { lintProjectPack } from "../pack/project-pack.js";
+import { checkPackPushReadiness, DEFAULT_PUSH_PROBE_TIMEOUT_MS } from "../pack/push-check.js";
 import type { EvolverPaths } from "../paths.js";
 import { expandTilde, resolveProjectRepoPaths } from "../paths.js";
 import { checkSchedulerHealth } from "../sync/scheduler.js";
 import type { EvolverConfig, SyncState } from "../types.js";
 import { readJson } from "../utils/fs.js";
-import { execCliSync } from "../utils/proc.js";
+import { execCliSync, findExecutable } from "../utils/proc.js";
+
+export const DEFAULT_TOOL_PROBE_TIMEOUT_MS = 5_000;
+export const DEFAULT_RUNNER_PROBE_TIMEOUT_MS = 15_000;
+
+export interface DoctorOptions {
+  toolTimeoutMs?: number;
+  runnerTimeoutMs?: number;
+  pushTimeoutMs?: number;
+  skipPushCheck?: boolean;
+  pathEnv?: string;
+}
+
+export type CommandProbeResult =
+  | { state: "ok"; executable: string; version: string | null }
+  | { state: "not_found" }
+  | { state: "timeout"; executable: string; timeoutMs: number }
+  | { state: "error"; executable: string; reason: string };
 
 export interface DoctorCheck {
   name: string;
@@ -23,18 +41,103 @@ export interface DoctorReport {
   checks: DoctorCheck[];
 }
 
-function cmdVersion(cmd: string, args = ["--version"]): string | null {
-  try {
-    return execCliSync(cmd, args, {
-      encoding: "utf8",
-      timeout: 3000,
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-      .trim()
-      .split("\n")[0] ?? null;
-  } catch {
-    return null;
+function firstNonEmptyLine(text: string): string | null {
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line) return line;
   }
+  return null;
+}
+
+function formatProbeError(error: unknown): { timeout: boolean; reason: string } {
+  const err = error as {
+    code?: unknown;
+    killed?: unknown;
+    signal?: unknown;
+    status?: unknown;
+    stderr?: unknown;
+    message?: unknown;
+  };
+  if (err?.code === "ETIMEDOUT" || (err?.killed === true && (err?.signal === "SIGTERM" || err?.signal === "SIGKILL"))) {
+    return { timeout: true, reason: "timed out" };
+  }
+  const stderrText =
+    typeof err?.stderr === "string"
+      ? err.stderr
+      : Buffer.isBuffer(err?.stderr)
+        ? err.stderr.toString("utf8")
+        : "";
+  const stderrLine = firstNonEmptyLine(stderrText)?.slice(0, 160);
+  if (typeof err?.status === "number") {
+    return {
+      timeout: false,
+      reason: stderrLine ? `exit ${err.status}: ${stderrLine}` : `exit ${err.status}`,
+    };
+  }
+  if (stderrLine) return { timeout: false, reason: stderrLine };
+  if (typeof err?.code === "string" && err.code.trim()) {
+    return { timeout: false, reason: err.code.trim() };
+  }
+  const messageLine = firstNonEmptyLine(error instanceof Error ? error.message : String(error))?.slice(0, 160);
+  return { timeout: false, reason: messageLine ?? "unknown error" };
+}
+
+/** Resolve a CLI executable on PATH first, then probe its version with distinct timeout/error states. */
+export function probeCommand(
+  cmd: string,
+  opts?: { args?: string[]; timeoutMs?: number; pathEnv?: string }
+): CommandProbeResult {
+  const executable = findExecutable(cmd, opts?.pathEnv !== undefined ? { pathEnv: opts.pathEnv } : undefined);
+  if (!executable) return { state: "not_found" };
+  const timeoutMs = Math.max(1, opts?.timeoutMs ?? DEFAULT_TOOL_PROBE_TIMEOUT_MS);
+  try {
+    const stdout = execCliSync(executable, opts?.args ?? ["--version"], {
+      encoding: "utf8",
+      timeout: timeoutMs,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { state: "ok", executable, version: firstNonEmptyLine(stdout) };
+  } catch (error) {
+    const formatted = formatProbeError(error);
+    if (formatted.timeout) {
+      return { state: "timeout", executable, timeoutMs };
+    }
+    return { state: "error", executable, reason: formatted.reason };
+  }
+}
+
+function buildCommandCheck(
+  name: string,
+  probe: CommandProbeResult,
+  spec: {
+    cmd: string;
+    subject: string;
+    failStatus: DoctorCheck["status"];
+    missingDetail: string;
+    okDetail: (result: Extract<CommandProbeResult, { state: "ok" }>) => string;
+    trailingNote?: string;
+  }
+): DoctorCheck {
+  if (probe.state === "ok") {
+    return { name, status: "ok", detail: spec.okDetail(probe) };
+  }
+  if (probe.state === "not_found") {
+    return { name, status: spec.failStatus, detail: spec.missingDetail };
+  }
+  if (probe.state === "timeout") {
+    const base = `${spec.subject} found at ${probe.executable}, but "${spec.cmd} --version" timed out after ${probe.timeoutMs}ms`;
+    return {
+      name,
+      status: spec.failStatus,
+      detail: spec.trailingNote ? `${base} (${spec.trailingNote})` : base,
+    };
+  }
+  const reason = spec.trailingNote ? `${probe.reason}; ${spec.trailingNote}` : probe.reason;
+  return {
+    name,
+    status: spec.failStatus,
+    detail: `${spec.subject} found at ${probe.executable}, but "${spec.cmd} --version" failed (${reason})`,
+  };
 }
 
 function hasManagedBlock(filePath: string): boolean {
@@ -50,9 +153,12 @@ function hasManagedBlock(filePath: string): boolean {
 
 export async function runDoctor(
   config: EvolverConfig,
-  paths: EvolverPaths
+  paths: EvolverPaths,
+  opts?: DoctorOptions
 ): Promise<DoctorReport> {
   const checks: DoctorCheck[] = [];
+  const toolTimeoutMs = opts?.toolTimeoutMs ?? DEFAULT_TOOL_PROBE_TIMEOUT_MS;
+  const runnerTimeoutMs = opts?.runnerTimeoutMs ?? DEFAULT_RUNNER_PROBE_TIMEOUT_MS;
 
   // 1. Node 24 runtime & builtins
   const major = Number(process.versions.node.split(".")[0]);
@@ -78,19 +184,26 @@ export async function runDoctor(
   }
 
   // 2. Git & CLI tools
-  const gitVer = cmdVersion("git");
-  checks.push({
-    name: "git",
-    status: gitVer ? "ok" : "fail",
-    detail: gitVer ?? "git not found",
-  });
+  checks.push(
+    buildCommandCheck("git", probeCommand("git", { timeoutMs: toolTimeoutMs, pathEnv: opts?.pathEnv }), {
+      cmd: "git",
+      subject: "git",
+      failStatus: "fail",
+      missingDetail: "git not found",
+      okDetail: (result) => result.version ?? result.executable,
+    })
+  );
 
-  const zstdVer = cmdVersion("zstd");
-  checks.push({
-    name: "zstd-fallback",
-    status: zstdVer ? "ok" : "info",
-    detail: zstdVer ?? "zstd CLI missing (pure-Node multi-frame decoder active)",
-  });
+  checks.push(
+    buildCommandCheck("zstd-fallback", probeCommand("zstd", { timeoutMs: toolTimeoutMs, pathEnv: opts?.pathEnv }), {
+      cmd: "zstd",
+      subject: "zstd",
+      failStatus: "info",
+      missingDetail: "zstd CLI missing (pure-Node multi-frame decoder active)",
+      okDetail: (result) => result.version ?? result.executable,
+      trailingNote: "pure-Node multi-frame decoder active",
+    })
+  );
 
   // 3. Config & pack repository
   const hasConfig = fs.existsSync(paths.configFile);
@@ -119,6 +232,17 @@ export async function runDoctor(
       name: "pack-repo",
       status: "info",
       detail: `No local pack repo at ${packRepo} yet`,
+    });
+  }
+
+  if (config.publish.autoGitPush && !opts?.skipPushCheck) {
+    const push = checkPackPushReadiness(config, paths, {
+      timeoutMs: opts?.pushTimeoutMs ?? DEFAULT_PUSH_PROBE_TIMEOUT_MS,
+    });
+    checks.push({
+      name: "pack-push",
+      status: push.ok ? "ok" : "warn",
+      detail: push.guidance ? `${push.detail}。${push.guidance}` : push.detail,
     });
   }
 
@@ -228,14 +352,22 @@ export async function runDoctor(
   };
   const bin = runnerBinaryMap[config.runner.primary.adapter];
   if (bin) {
-    const ver = cmdVersion(bin);
-    checks.push({
-      name: "primary-runner",
-      status: ver ? "ok" : "warn",
-      detail: ver
-        ? `${config.runner.primary.adapter} (${bin}) available`
-        : `Configured primary runner "${bin}" not found on PATH`,
-    });
+    checks.push(
+      buildCommandCheck(
+        "primary-runner",
+        probeCommand(bin, { timeoutMs: runnerTimeoutMs, pathEnv: opts?.pathEnv }),
+        {
+          cmd: bin,
+          subject: `Configured primary runner "${bin}"`,
+          failStatus: "warn",
+          missingDetail: `Configured primary runner "${bin}" not found on PATH`,
+          okDetail: (result) =>
+            result.version
+              ? `${config.runner.primary.adapter} (${bin}) available (${result.version})`
+              : `${config.runner.primary.adapter} (${bin}) available (${result.executable})`,
+        }
+      )
+    );
   }
 
   // 8. Optional Paseo enhancement probe (never blocks standalone operation)

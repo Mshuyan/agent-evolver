@@ -256,6 +256,19 @@ export function gitPushReconciled(repoDir: string, branch: string, head: string,
   pushReleaseRefs(repoDir, branch, tag, remote, head);
 }
 
+/** Build non-interactive env vars for Git push / push --dry-run probes. */
+export function nonInteractivePushEnv(): NodeJS.ProcessEnv {
+  const index = Number(process.env.GIT_CONFIG_COUNT ?? "0");
+  return {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    GCM_INTERACTIVE: "never",
+    GIT_CONFIG_COUNT: String(index + 1),
+    ["GIT_CONFIG_KEY_" + index]: "push.followTags",
+    ["GIT_CONFIG_VALUE_" + index]: "false",
+  };
+}
+
 function pushReleaseRefs(repoDir: string, branch: string, tag?: string, remote?: string | null, head?: string): boolean {
   const destination = resolveGitRemote(remote ?? "origin");
   // URLs, SCP-style URLs, and filesystem paths are not Git remote names.
@@ -264,9 +277,7 @@ function pushReleaseRefs(repoDir: string, branch: string, tag?: string, remote?:
     throw new Error("Git remote is not configured: " + destination);
   }
   // A configured push.followTags must not expand the caller's explicit refs.
-  const index = Number(process.env.GIT_CONFIG_COUNT ?? "0");
-  const env = { ...process.env, GIT_CONFIG_COUNT: String(index + 1),
-    ["GIT_CONFIG_KEY_" + index]: "push.followTags", ["GIT_CONFIG_VALUE_" + index]: "false" };
+  const env = nonInteractivePushEnv();
   const branchRef = "refs/heads/" + branch;
   const tagRef = tag ? "refs/tags/" + tag : undefined;
   runGit(["push", ...(head && tag ? ["--atomic"] : []), "--", destination, (head ?? branchRef) + ":" + branchRef,

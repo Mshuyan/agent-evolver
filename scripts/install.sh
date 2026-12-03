@@ -23,5 +23,5 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-git clone --depth 1 -- https://github.com/Mshuyan/agent-evolver.git "$stage" >&2
+git clone --depth 1 -- https://github.com/mshuyan-paseo/agent-evolver.git "$stage" >&2
 AGENT_EVOLVER_BOOTSTRAP="$stage" node "$stage/scripts/install.mjs" "$@"

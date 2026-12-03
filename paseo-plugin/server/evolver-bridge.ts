@@ -6,7 +6,7 @@ import type { EvolverBridgeOptions } from "./types.ts";
 export { resolveCliEntry, resolveEvolverHome, runCliJson, unwrapWindowsCmdShim, type CliResolution } from "./cli-process.ts";
 export { createEvolutionSession } from "./evolution-session.ts";
 export {
-  getEvolverConfig, saveEvolverConfig, subscribeEvolverPack, runEvolverEvolve,
+  getEvolverConfig, saveEvolverConfig, checkEvolverPush, subscribeEvolverPack, runEvolverEvolve,
   runEvolverRollback, runEvolverDoctor, manageEvolverScheduler, getEvolverLogs, manageEvolverProject,
   inspectEvolverMethodology, applyEvolverGlobalReview,
 } from "./control-plane.ts";

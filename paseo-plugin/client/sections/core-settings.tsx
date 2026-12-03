@@ -2,7 +2,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import {
-  evolverConfigSaveRpc, evolverEvolveDryRunRpc, evolverRollbackRpc, evolverSubscribeRpc, evolverSyncRpc,
+  evolverConfigSaveRpc, evolverEvolveDryRunRpc, evolverPushCheckRpc, evolverRollbackRpc, evolverSubscribeRpc, evolverSyncRpc,
   runnerAdapterSchema, sourceNames, targetNames,
   type EvolverConfig, type EvolverStatusResult, type ProviderCatalog,
 } from "../../shared/contracts.ts";
@@ -258,22 +258,37 @@ function PublishForm({ config, host, theme }: { config: EvolverConfig; host: str
   const initial = { mode: config.publish.mode, autoGitCommitTag: config.publish.autoGitCommitTag, autoGitPush: config.publish.autoGitPush };
   const [publish, setPublish] = useState(initial);
   const save = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存" });
-  const busy = save.isPending;
+  const pushCheck = useAction(useRpc(evolverPushCheckRpc));
+  const busy = save.isPending || pushCheck.isPending;
   const dirty = !same(publish, initial);
+  const enablingPush = publish.autoGitPush && !config.publish.autoGitPush;
+  const pushResult = pushCheck.data?.result;
 
   return <SettingsSection title="发布"
-    trailing={<SaveButton dirty={dirty} busy={busy} theme={theme} onSave={() => save.mutate({ patch: { publish } })} />}>
+    trailing={<SaveButton dirty={dirty} busy={save.isPending} disabled={pushCheck.isPending} theme={theme}
+      onSave={() => save.mutate(enablingPush ? { patch: { publish }, verifyPush: true } : { patch: { publish } })} />}>
     <SettingsCard>
-      <SelectRow label="新规则生效方式" value={publish.mode} disabled={busy}
-        options={[{ value: "auto", label: "自动生效" }, { value: "review", label: "我审批后生效" }]}
-        onValueChange={(mode) => setPublish((old) => ({ ...old, mode }))} theme={theme} />
-      <SettingsSwitch label="推送到规则仓库" hint="其他设备从仓库获取新规则"
-        value={publish.autoGitPush} disabled={busy}
-        onValueChange={(autoGitPush) => setPublish((old) => ({ ...old, autoGitPush, autoGitCommitTag: autoGitPush || old.autoGitCommitTag }))} />
-      <SettingsSwitch label="记录版本" hint="每次发布生成版本号，可回滚；推送需要开启"
-        value={publish.autoGitCommitTag} disabled={busy}
-        onValueChange={(autoGitCommitTag) => setPublish((old) => ({ ...old, autoGitCommitTag, autoGitPush: autoGitCommitTag && old.autoGitPush }))} />
-      {save.data?.error && <Result label="保存失败" error={save.data.error} />}
+      <Divided theme={theme}>
+        <SelectRow label="新规则生效方式" value={publish.mode} disabled={busy}
+          options={[{ value: "auto", label: "自动生效" }, { value: "review", label: "我审批后生效" }]}
+          onValueChange={(mode) => setPublish((old) => ({ ...old, mode }))} theme={theme} />
+        <SettingsSwitch label="推送到规则仓库"
+          hint="其他设备从仓库获取新规则（支持 GitHub、GitLab、自建 Git；开启前会用 git 校验推送权限）"
+          value={publish.autoGitPush} disabled={busy}
+          onValueChange={(autoGitPush) => setPublish((old) => ({ ...old, autoGitPush, autoGitCommitTag: autoGitPush || old.autoGitCommitTag }))} />
+        <SettingsSwitch label="记录版本" hint="每次发布生成版本号，可回滚；推送需要开启"
+          value={publish.autoGitCommitTag} disabled={busy}
+          onValueChange={(autoGitCommitTag) => setPublish((old) => ({ ...old, autoGitCommitTag, autoGitPush: autoGitCommitTag && old.autoGitPush }))} />
+        {(Boolean(config.pack.remoteUrl) || publish.autoGitPush) && <>
+          <ActionRow label="推送权限校验" hint="只测试 Git 连通与认证，不更新远端仓库"
+            actionLabel={pushCheck.isPending ? "正在测试" : "测试推送"} onPress={() => pushCheck.mutate({})}
+            disabled={busy} theme={theme} />
+          {pushCheck.data && <Result label={pushResult?.ok ? "推送校验通过" : "推送校验未通过"}
+            hint={pushResult?.ok ? pushResult.detail : pushResult?.guidance ?? undefined}
+            error={pushCheck.data.error} />}
+        </>}
+        {save.data?.error && <Result label={enablingPush ? "无法开启自动推送" : "保存失败"} error={save.data.error} />}
+      </Divided>
     </SettingsCard>
   </SettingsSection>;
 }

@@ -85,6 +85,8 @@ Commands:
        [--seed-pack | --pack <source>] [--no-sync] [--no-scheduler] [--force] [--verify]
        --no-sync skips deployment after seeding; --pack subscribes and syncs.
   config [show] [--set k=v]           View or modify configuration
+  config --capabilities               Report supported config capabilities without changing settings
+  config --check-push                 Check Git push connectivity and authentication without updating the remote
          [--set-runner adapter/model] Configure single primary runner (and optional --set-fallback / --set-reviewer)
          [--sources a,b,c] [--targets a,b,c] Shortcut list updates
          [--patch <json>] [--reload-scheduler]

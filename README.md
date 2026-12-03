@@ -16,7 +16,7 @@ agent-evolver 把编码助手会话和人工登记中的重复失误，提炼成
 
 ```sh
 # 在线直接安装插件（Ubuntu / Linux / Windows 通用）
-paseo plugin install git:https://github.com/Mshuyan/agent-evolver.git:paseo-plugin
+paseo plugin install git:https://github.com/mshuyan-paseo/agent-evolver.git:paseo-plugin
 # 或从本地源码目录注册插件（该目录应保留）
 paseo plugin install --id agent-evolver ./paseo-plugin
 ```
@@ -54,7 +54,7 @@ node scripts/install.mjs
 ```bash
 # Ubuntu / Linux 在线克隆并安装
 checkout="$(mktemp -d)"
-git clone --depth 1 https://github.com/Mshuyan/agent-evolver.git "$checkout"
+git clone --depth 1 https://github.com/mshuyan-paseo/agent-evolver.git "$checkout"
 cd "$checkout"
 bash scripts/install.sh
 ```
@@ -62,7 +62,7 @@ bash scripts/install.sh
 ```powershell
 # Windows 在线克隆并安装
 $checkout = Join-Path ([IO.Path]::GetTempPath()) ("agent-evolver-" + [Guid]::NewGuid().ToString("N"))
-git clone --depth 1 https://github.com/Mshuyan/agent-evolver.git $checkout
+git clone --depth 1 https://github.com/mshuyan-paseo/agent-evolver.git $checkout
 Set-Location $checkout
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
@@ -91,7 +91,7 @@ agent-evolver collect --dry-run
 agent-evolver eval --dry-run
 ```
 
-本版核心应显示 `0.10.2`，新安装且未指定其他包时，方法论应显示 `1.0.0`。先看 `doctor` 是否有失败项。刚安装或没有新增会话时，采集与评估显示零记录是正常的。`sync` 会按配置更新部署，两个 `--dry-run` 命令仅预览。Paseo 中对应入口为「核心与维护 → 体检」和「扫描与进化 → 采集 → 预览」。实际耗时取决于本机及订阅源。
+本版核心应显示 `0.10.3`，新安装且未指定其他包时，方法论应显示 `1.0.0`。先看 `doctor` 是否有失败项。刚安装或没有新增会话时，采集与评估显示零记录是正常的。`sync` 会按配置更新部署，两个 `--dry-run` 命令仅预览。Paseo 中对应入口为「核心与维护 → 体检」和「扫描与进化 → 采集 → 预览」。实际耗时取决于本机及订阅源。
 
 ### 2 · 日常开箱运行
 
