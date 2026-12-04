@@ -1,0 +1,3 @@
+# Keep text files LF in every checkout, independent of core.autocrlf.
+# Rule packs seeded from assets/starter-pack must hash identically across hosts.
+* text=auto eol=lf
