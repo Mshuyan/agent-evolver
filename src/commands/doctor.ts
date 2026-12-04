@@ -297,7 +297,7 @@ export async function runDoctor(
   checks.push({
     name: "scheduler",
     status:
-      schedHealth.backend === "none" ? "info" : schedHealth.ok ? "ok" : "warn",
+      schedHealth.invalidAction ? "fail" : schedHealth.backend === "none" ? "info" : schedHealth.ok ? "ok" : "warn",
     detail: `backend=${schedHealth.backend}; ${schedHealth.details.join("; ")}`,
   });
 

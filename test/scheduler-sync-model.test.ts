@@ -6,6 +6,8 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createDefaultConfig } from "../dist/config.js";
+import { runDoctor } from "../dist/commands/doctor.js";
+import { recordRuntimeMetadata } from "../dist/utils/run-log.js";
 import { resolvePaths } from "../dist/paths.js";
 import * as scheduler from "../dist/sync/scheduler.js";
 import { hostTimezone } from "../dist/sync/scheduler/plan.js";
@@ -69,8 +71,10 @@ test("applySchedulerConfig skips an isolated home without an executor and never 
 const winSync = "\\AgentEvolver\\Sync";
 const winDaily = "\\AgentEvolver\\EvolveDaily";
 const winWeekly = "\\AgentEvolver\\EvolveWeekly";
-const winTask = (trigger: string, enabled: boolean) =>
-  `<Task><Triggers>${trigger}</Triggers><Settings><Enabled>${enabled}</Enabled></Settings><Actions><Exec><Arguments>old</Arguments></Exec></Actions></Task>`;
+const winTask = (trigger: string, enabled: boolean, tr: string) => {
+  const [, command, args] = /^"([^"]+)"\s+(.+)$/.exec(tr)!;
+  return `<Task><Triggers>${trigger}</Triggers><Settings><Enabled>${enabled}</Enabled></Settings><Actions><Exec><Command>${command}</Command><Arguments>${args}</Arguments></Exec></Actions></Task>`;
+};
 
 function windowsFixture() {
   const tasks = new Map<string, string>();
@@ -95,7 +99,7 @@ function windowsFixture() {
     const trigger = field("/SC") === "HOURLY" ? `<TimeTrigger><Repetition><Interval>PT${field("/MO")}H</Interval></Repetition>${boundary}</TimeTrigger>`
       : `<CalendarTrigger>${boundary}${field("/SC") === "DAILY" ? "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>"
         : `<ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek><${{ SAT: "Saturday", SUN: "Sunday" }[field("/D")]}/></DaysOfWeek></ScheduleByWeek>`}</CalendarTrigger>`;
-    tasks.set(name, winTask(trigger, true));
+    tasks.set(name, winTask(trigger, true, field("/TR")));
     return "";
   }
   return { tasks, calls, schtasksExec };
@@ -153,7 +157,7 @@ test("a Windows refresh failure is reported separately from backend availability
   const previous = [...tasks];
   const report = scheduler.refreshSchedulerOnDrift(config, paths, { ...base, now: new Date("2026-07-03T17:00:00Z"),
     schtasksExec(args) {
-      if (args[0] === "/Create" && !args.includes("/XML")) throw new Error("registration failed");
+      if (args[0] === "/Create" && args.includes("/XML") && fs.readFileSync(args[args.indexOf("/XML") + 1]!, "utf16le").includes("T03:00:00")) throw new Error("registration failed");
       return schtasksExec(args);
     },
   });
@@ -163,6 +167,60 @@ test("a Windows refresh failure is reported separately from backend availability
   assert.match(report.warnings.join("\n"), /registration failed/);
   assert.ok(report.tasks.some((task) => task.scheduleDrift));
   assert.deepEqual([...tasks], previous);
+});
+
+test("v2 Electron drift refresh refuses missing Node, repairs task actions, and doctor flags a remaining Paseo action", async (t) => {
+  const { paths, config } = fixture(t);
+  config.schemaVersion = 2;
+  config.syncModel!.push.enabled = false;
+  const { tasks, calls, schtasksExec } = windowsFixture();
+  const node = process.execPath;
+  const host = path.join(paths.homeDir, "Paseo.exe");
+  const cliEntryPath = path.join(paths.homeDir, "core", "dist", "cli.js");
+  const installed = path.join(paths.evolverHome, "core", "install-meta.json");
+  const opts = { platform: "win32" as const, hostTimezone: "America/Los_Angeles", schtasksExec, cliEntryPath };
+  const winter = { ...opts, now: new Date("2026-01-03T17:00:00Z") };
+  const summer = { ...opts, now: new Date("2026-07-03T17:00:00Z") };
+  assert.equal(scheduler.installScheduler(config, paths, winter).tasks!.length, 3);
+  for (const [name, xml] of tasks) tasks.set(name, xml.replace(node, host));
+  const original = new Map(tasks);
+  const envKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+  const oldPath = process.env[envKey];
+  const oldExec = Object.getOwnPropertyDescriptor(process, "execPath")!;
+  const oldElectron = Object.getOwnPropertyDescriptor(process.versions, "electron");
+  try {
+    Object.defineProperty(process, "execPath", { value: host });
+    Object.defineProperty(process.versions, "electron", { configurable: true, value: "42.0.0" });
+    process.env[envKey] = paths.homeDir;
+    calls.length = 0;
+    assert.throws(() => scheduler.refreshSchedulerOnDrift(config, paths, summer), /No standalone Node/);
+    assert.deepEqual(tasks, original);
+    assert.ok(calls.every(([operation]) => operation === "/Query"));
+    assert.equal(fs.existsSync(installed), false);
+    assert.equal(fs.existsSync(paths.runtimeFile), false);
+
+    fs.mkdirSync(path.dirname(installed), { recursive: true });
+    const meta = JSON.stringify({ schemaVersion: 1, nodeExecPath: node });
+    fs.writeFileSync(installed, meta);
+    const unhealthy = await runDoctor(config, paths, { pathEnv: "", skipPushCheck: true, scheduler: winter });
+    assert.equal(unhealthy.checks.find((entry) => entry.name === "scheduler")?.status, "fail");
+    assert.match(unhealthy.checks.find((entry) => entry.name === "scheduler")?.detail ?? "", /Paseo\.exe.*expected standalone Node/);
+    const refreshed = scheduler.refreshSchedulerOnDrift(config, paths, summer);
+    assert.equal(refreshed.refreshed, true, refreshed.warnings.join("\n"));
+    assert.equal(recordRuntimeMetadata(paths, { cliEntryPath, packageVersion: "fixture" }).nodeExecPath, node);
+    for (const xml of tasks.values()) {
+      assert.ok(xml.includes("<Command>" + node + "</Command>"));
+      assert.doesNotMatch(xml, /Paseo\.exe/i);
+    }
+    assert.equal(JSON.parse(fs.readFileSync(paths.runtimeFile, "utf8")).nodeExecPath, node);
+    assert.equal(fs.readFileSync(installed, "utf8"), meta);
+  } finally {
+    Object.defineProperty(process, "execPath", oldExec);
+    if (oldElectron) Object.defineProperty(process.versions, "electron", oldElectron);
+    else Reflect.deleteProperty(process.versions, "electron");
+    if (oldPath === undefined) delete process.env[envKey];
+    else process.env[envKey] = oldPath;
+  }
 });
 
 test("launchd converts the schedule into host calendar slots and preserves unloaded jobs when refreshing", (t) => {
@@ -204,7 +262,7 @@ test("launchd converts the schedule into host calendar slots and preserves unloa
   assert.match(fs.readFileSync(weekly, "utf8"), /<key>Hour<\/key><integer>9<\/integer>.*<key>Weekday<\/key><integer>6<\/integer>/);
   assert.match(fs.readFileSync(sync, "utf8"), /<key>StartCalendarInterval<\/key>/);
   assert.doesNotMatch(fs.readFileSync(sync, "utf8"), /<key>StartInterval<\/key>/);
-  assert.match(fs.readFileSync(sync, "utf8"), /launchd-sync-entry\.js<\/string>\s*<string>[^<]*cli\.js<\/string>/);
+  assert.match(fs.readFileSync(sync, "utf8"), /launchd-sync-entry\.js<\/string>\s*<string>[^<]+<\/string>\s*<string>[^<]*cli\.js<\/string>/);
   assert.equal(scheduler.refreshSchedulerOnDrift(config, paths, winter).refreshAttempted, false);
   loaded.delete(labels[2]!);
   disabled.add(labels[2]!);
@@ -222,7 +280,7 @@ test("launchd sync launcher passes the original arguments and returns the CLI ex
   const entry = new URL("../dist/sync/scheduler/launchd-sync-entry.js", import.meta.url);
   const fixtureCli = path.join(paths.homeDir, "fixture cli.mjs");
   fs.writeFileSync(fixtureCli, "console.log(JSON.stringify([process.env.AGENT_EVOLVER_LAUNCHD_SYNC_ISOLATED, ...process.argv.slice(2)])); process.exitCode = 23;");
-  const run = () => execFileSync(process.execPath, [fileURLToPath(entry), fixtureCli, "sync", "--trigger", "scheduler"], { encoding: "utf8" });
+  const run = () => execFileSync(process.execPath, [fileURLToPath(entry), process.execPath, fixtureCli, "sync", "--trigger", "scheduler"], { encoding: "utf8" });
   assert.throws(run, (error: unknown) => {
     const exec = error as { status?: number; stdout?: string };
     assert.equal(exec.status, 23);

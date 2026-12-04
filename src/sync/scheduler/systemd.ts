@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveStandaloneNode } from "../../utils/standalone-node.mjs";
 import type { EvolverPaths } from "../../paths.js";
 import type { EvolverConfig } from "../../types.js";
 import { ensureDir, writeFileAtomic } from "../../utils/fs.js";
@@ -221,7 +222,8 @@ export function buildSchedulerUnits(
   paths: EvolverPaths,
   cliEntryPath: string,
   warnings?: string[],
-  opts?: SchedulerOptions
+  nodeExecPath = resolveStandaloneNode(paths.evolverHome),
+  opts?: SchedulerOptions,
 ): Array<{ name: string; service: string; timer: string }> {
   const tz = config.syncModel ? scheduleTimezone(config) : config.schedule.timezone;
   const tzValid = isValidIanaTimeZone(tz);
@@ -233,7 +235,7 @@ export function buildSchedulerUnits(
   const tzSuffix = tzValid ? ` ${tz}` : "";
 
   const envPath = [...new Set([
-    path.posix.dirname(toPosixSlashes(process.execPath)),
+    path.posix.dirname(toPosixSlashes(nodeExecPath)),
     path.posix.join(toPosixSlashes(paths.homeDir), ".local/bin"),
     "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin",
   ])].join(":");
@@ -262,7 +264,7 @@ Description=${description}
 [Service]
 Type=oneshot
 ${envLines}
-ExecStart="${process.execPath}" "${cliEntryPath}" ${args} ${SCHEDULER_TRIGGER.join(" ")}
+ExecStart="${nodeExecPath}" "${cliEntryPath}" ${args} ${SCHEDULER_TRIGGER.join(" ")}
 `,
       timer: `[Unit]
 Description=Timer for ${description}
@@ -331,6 +333,7 @@ function installSystemd(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
+  nodeExecPath: string,
   opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
@@ -340,7 +343,7 @@ function installSystemd(
   const unitWarnings: string[] = [];
   const kinds = SCHEDULER_TASK_KINDS.filter((kind, i) => selectedTask(config, kind, fs.existsSync(path.join(dir, UNIT_NAMES[i] + ".timer")), opts));
   if (!kinds.length) return { backend: "systemd", filesWritten: [], cronLines: [], warnings };
-  const units = buildSchedulerUnits(config, paths, cliEntryPath, unitWarnings, { ...opts, taskKinds: kinds });
+  const units = buildSchedulerUnits(config, paths, cliEntryPath, unitWarnings, nodeExecPath, { ...opts, taskKinds: kinds });
   if (!units.length) return { backend: "systemd", filesWritten: [], cronLines: [], warnings };
   const applicableWarnings = refresh ? unitWarnings.filter((warning) => units.some(({ name }) => warning.includes(name))) : [];
   if (applicableWarnings.length) throw new Error(applicableWarnings.join("；"));

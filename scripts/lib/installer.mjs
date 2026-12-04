@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setImmediate as yieldThread } from "node:timers/promises";
+import { resolveStandaloneNode, standaloneNodeEnvironment } from "../../src/utils/standalone-node.mjs";
 
 const REPOSITORY = "https://github.com/mshuyan-paseo/agent-evolver.git";
 const PLUGIN_ID = "agent-evolver";
@@ -245,8 +246,8 @@ function pathExecutable(name) {
   return null;
 }
 
-function spawn(command, args, cwd) {
-  const options = { cwd, encoding: "utf8", windowsHide: true, timeout: 180_000, maxBuffer: 4 * 1024 * 1024 };
+function spawn(command, args, cwd, env) {
+  const options = { cwd, env, encoding: "utf8", windowsHide: true, timeout: 180_000, maxBuffer: 4 * 1024 * 1024 };
   if (IS_WINDOWS && /\.(?:cmd|bat)$/i.test(command)) {
     // Quote for both cmd.exe and the Windows executable argument parser.
     const meta = /[()[\]%!^"\x60<>&|;, *?\t]/g;
@@ -271,8 +272,9 @@ function run(command, args, cwd, label = path.basename(command)) {
   return result.stdout.trim();
 }
 
-function invokeCore(layout, action, args) {
-  const result = spawn(process.execPath, [layout.cliEntryPath, action, "--evolver-home", layout.evolverHome, ...args]);
+function invokeCore(layout, nodeExecPath, action, args) {
+  const result = spawn(nodeExecPath, [layout.cliEntryPath, action, "--evolver-home", layout.evolverHome, ...args],
+    undefined, standaloneNodeEnvironment());
   let output;
   try { output = JSON.parse(result.stdout); } catch { /* Core failures may have no JSON. */ }
   if (result.status !== 0 && !(action === "init" && output?.ok === false && output.doctor?.ok === false)) {
@@ -322,6 +324,8 @@ function transpileTree(src, dist) {
     else if (item.isFile() && item.name.endsWith(".ts") && !item.name.endsWith(".d.ts")) {
       const code = nodeModule.stripTypeScriptTypes(fs.readFileSync(from, "utf8"), { mode: "transform" });
       fs.writeFileSync(path.join(dist, item.name.replace(/\.ts$/, ".js")), code);
+    } else if (item.isFile() && item.name.endsWith(".mjs")) {
+      fs.copyFileSync(from, path.join(dist, item.name));
     }
   }
 }
@@ -355,7 +359,7 @@ function compareSemver(a, b) {
   return lexical(left.pre.length, right.pre.length);
 }
 
-function buildCore(source, staging) {
+function buildCore(source, staging, nodeExecPath) {
   const assets = path.join(source, "assets");
   for (const file of ["CORE.md", "manifest.json"]) {
     if (!isFile(path.join(assets, "starter-pack", file))) throw new Error("Bundled starter-pack file missing: " + file);
@@ -371,7 +375,7 @@ function buildCore(source, staging) {
     fs.cpSync(path.join(source, "dist"), dist, { recursive: true });
     installMethod = "prebuilt";
   } else if (isFile(tsc)) {
-    run(process.execPath, [tsc, "-p", path.join(source, "tsconfig.json"), "--outDir", dist], source, "TypeScript build");
+    run(nodeExecPath, [tsc, "-p", path.join(source, "tsconfig.json"), "--outDir", dist], source, "TypeScript build");
     installMethod = "tsc";
   } else {
     try {
@@ -445,15 +449,15 @@ function writeAtomic(file, body, mode) {
   }
 }
 
-function createShim(layout, warnings) {
+function createShim(layout, nodeExecPath, warnings) {
   const { shimPath, cliEntryPath, binDir } = layout;
   fs.mkdirSync(binDir, { recursive: true });
   const quotePosix = (value) => "'" + value.replace(/'/g, "'\\''") + "'";
   // The batch file itself retains cmd.exe's native line endings.
   const quoteCmd = (value) => '"' + value.replace(/%/g, "%%") + '"';
   const body = IS_WINDOWS
-    ? "@echo off\r\nrem " + SHIM_MARKER + "\r\n" + quoteCmd(process.execPath) + " " + quoteCmd(cliEntryPath) + " %*\r\n"
-    : "#!/bin/sh\n# " + SHIM_MARKER + "\nexec " + quotePosix(process.execPath) + " " + quotePosix(cliEntryPath) + ' "$@"\n';
+    ? "@echo off\r\nrem " + SHIM_MARKER + "\r\n" + quoteCmd(nodeExecPath) + " " + quoteCmd(cliEntryPath) + " %*\r\n"
+    : "#!/bin/sh\n# " + SHIM_MARKER + "\nexec " + quotePosix(nodeExecPath) + " " + quotePosix(cliEntryPath) + ' "$@"\n';
   const pending = path.join(binDir, "." + SHIM_NAME + "." + randomUUID());
   try {
     fs.writeFileSync(pending, body, { flag: "wx", mode: 0o755 });
@@ -511,6 +515,7 @@ export async function installCore(options = {}) {
   if (entry(evolverHome) && !isRealDirectory(evolverHome)) {
     throw new Error("Refusing to install into a linked or non-directory evolver home: " + evolverHome);
   }
+  const nodeExecPath = resolveStandaloneNode(evolverHome);
   const paseo = requirePaseo(options);
   const source = openSource(options.source);
   try {
@@ -523,13 +528,13 @@ export async function installCore(options = {}) {
       throw new Error("Installation must not replace or write inside the source checkout");
     }
     fs.mkdirSync(evolverHome, { recursive: true });
-    return await withLifecycleFileLock(evolverHome, () => installFromSource(layout, source, paseo, options));
+    return await withLifecycleFileLock(evolverHome, () => installFromSource(layout, source, paseo, options, nodeExecPath));
   } finally {
     if (source.clone) fs.rmSync(source.clone, { recursive: true, force: true });
   }
 }
 
-function installFromSource(layout, source, paseo, options) {
+function installFromSource(layout, source, paseo, options, nodeExecPath) {
   const { evolverHome, coreDir, cliEntryPath, metaPath, shimPath } = layout;
   if (!isRealDirectory(evolverHome)) throw new Error("Refusing to install into a linked or non-directory evolver home: " + evolverHome);
   const configured = configuredPack(layout);
@@ -564,7 +569,7 @@ function installFromSource(layout, source, paseo, options) {
     const staging = path.join(work, "staging");
     const backup = path.join(work, "backup");
     fs.mkdirSync(staging);
-    const built = buildCore(source.sourceDir, staging);
+    const built = buildCore(source.sourceDir, staging, nodeExecPath);
     if (upgradeVersion && built.packageVersion !== upgradeVersion) {
       throw new Error("Core source version does not match the automatic upgrade target");
     }
@@ -578,7 +583,7 @@ function installFromSource(layout, source, paseo, options) {
     }
     const meta = {
       schemaVersion: 1, installId: randomUUID(), installedAt: new Date().toISOString(), ...built,
-      source: sourceLabel(source.source), coreDir, cliEntryPath, nodeExecPath: process.execPath,
+      source: sourceLabel(source.source), coreDir, cliEntryPath, nodeExecPath,
       managedShims: readManagedShims(layout, previousMeta).filter((file) => isManagedShim(file, layout)),
     };
     fs.writeFileSync(path.join(staging, path.basename(metaPath)), JSON.stringify(meta, null, 2) + "\n");
@@ -673,7 +678,8 @@ function installFromSource(layout, source, paseo, options) {
       }
       if (failures.length) throw new Error("Installation rollback incomplete: " + failures.join("; "));
       if (packBackup && isFile(cliEntryPath)) {
-        const repair = spawn(process.execPath, [cliEntryPath, "sync", "--evolver-home", evolverHome, "--no-pull", "--force"]);
+        const repair = spawn(nodeExecPath, [cliEntryPath, "sync", "--evolver-home", evolverHome, "--no-pull", "--force"],
+          undefined, standaloneNodeEnvironment());
         if (repair.status !== 0) warnings.push("Restored the previous pack, but syncing it to deployed targets failed.");
       }
     }
@@ -686,12 +692,12 @@ function installFromSource(layout, source, paseo, options) {
     if (hadCore || options.scheduler === false) initArgs.push("--no-scheduler");
     let init;
     try {
-      shimInstalled = options.shim !== false && createShim(layout, warnings);
+      shimInstalled = options.shim !== false && createShim(layout, nodeExecPath, warnings);
       if (shimInstalled && !meta.managedShims.some((file) => samePath(file, shimPath))) {
         meta.managedShims.push(shimPath);
         fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n");
       }
-      const outcome = invokeCore(layout, "init", initArgs);
+      const outcome = invokeCore(layout, nodeExecPath, "init", initArgs);
       init = outcome.output;
       warnings.push(...outcome.warnings);
     } catch (error) {
@@ -707,7 +713,7 @@ function installFromSource(layout, source, paseo, options) {
     }
     if (hadCore && init.ok && options.scheduler !== false) {
       try {
-        const refresh = invokeCore(layout, "scheduler", ["refresh-existing"]);
+        const refresh = invokeCore(layout, nodeExecPath, "scheduler", ["refresh-existing"]);
         if (refresh.output.ok !== true || typeof refresh.output.backend !== "string") {
           throw new Error("未收到有效的定时任务刷新结果");
         }
@@ -828,7 +834,7 @@ function uninstallInstalledCore(layout, deletion, paseo, options) {
       .filter((dir) => realChildDirectory(evolverHome, dir));
     let result;
     try {
-      result = invokeCore(layout, "uninstall", args);
+      result = invokeCore(layout, resolveStandaloneNode(layout.evolverHome), "uninstall", args);
     } catch (error) {
       const removed = existingData.filter((dir) => !entry(dir));
       if (hadConfigBefore && !entry(configFile)) removed.unshift(configFile);

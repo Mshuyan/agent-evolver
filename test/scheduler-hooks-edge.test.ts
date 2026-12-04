@@ -280,7 +280,8 @@ test("custom Windows tasks migrate, detect and uninstall only same-home legacy e
     const config = makeConfig(paths, ["claude"]);
     const tasks = new Map<string, string>();
     const [legacySync, defaultDaily, otherWeekly] = WINDOWS_TASK_NAMES;
-    const xml = (args: string) => '<Task><Actions><Exec><Command>node.exe</Command><Arguments>' +
+    const escape = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const xml = (args: string, command = "node.exe") => '<Task><Actions><Exec><Command>' + escape(command) + '</Command><Arguments>' +
       args + '</Arguments></Exec></Actions></Task>';
     const sameHome = xml('fixture.js sync --evolver-home &quot;' +
       paths.evolverHome.toUpperCase().replaceAll("\\", "/").replaceAll("&", "&amp;") + '/.&quot;');
@@ -310,7 +311,10 @@ test("custom Windows tasks migrate, detect and uninstall only same-home legacy e
           tasks.set(name, content.slice(content.indexOf("<Task")));
         } else {
           if (reject && ++created === 2) throw new Error("fixture create failure");
-          tasks.set(name, xml("fixture arguments"));
+          const registered = args[args.indexOf("/TR") + 1]!;
+          const action = /^"([^"]+)" (.+)$/.exec(registered);
+          assert.ok(action);
+          tasks.set(name, xml(escape(action[2]!), action[1]!));
         }
         return "";
       }

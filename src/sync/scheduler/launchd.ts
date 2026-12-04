@@ -111,10 +111,11 @@ function buildLaunchdPlist(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
+  nodeExecPath: string,
   scheduleXml: string
 ): string {
-  const launcher = config.syncModel && args[0] === "sync" ? [path.join(import.meta.dirname, "launchd-sync-entry.js")] : [];
-  const programArgs = [process.execPath, ...launcher, cliEntryPath, ...args, ...SCHEDULER_TRIGGER]
+  const launcher = config.syncModel && args[0] === "sync" ? [path.join(import.meta.dirname, "launchd-sync-entry.js"), nodeExecPath] : [];
+  const programArgs = [nodeExecPath, ...launcher, cliEntryPath, ...args, ...SCHEDULER_TRIGGER]
     .map((a) => `    <string>${xmlEscape(a)}</string>`)
     .join("\n");
   const envEntries = [
@@ -161,7 +162,7 @@ function installLaunchd(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
-  opts: SchedulerOptions | undefined,
+  nodeExecPath: string,  opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
   const launchctl = requireExecutor(opts?.launchctlExec, defaultLaunchctl, paths, opts, "launchctl");
@@ -221,7 +222,7 @@ function installLaunchd(
       }
       changed.push(i);
       if (original.loaded) launchctl(["unload", file]);
-      writeFileAtomic(file, buildLaunchdPlist(spec.label, spec.args, config, paths, cliEntryPath, schedule.xml));
+      writeFileAtomic(file, buildLaunchdPlist(spec.label, spec.args, config, paths, cliEntryPath, nodeExecPath, schedule.xml));
       if (desired !== undefined && desired === original.disabled) {
         launchctl([desired ? "enable" : "disable", domain + "/" + spec.label]);
       }

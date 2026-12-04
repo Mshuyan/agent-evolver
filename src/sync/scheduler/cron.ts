@@ -58,7 +58,7 @@ function parseCronBlock(raw: string, paths: EvolverPaths) {
   return { lines, newline, jobs, start, end };
 }
 
-function installModelCron(config: EvolverConfig, paths: EvolverPaths, cliEntryPath: string, opts: SchedulerOptions | undefined,
+function installModelCron(config: EvolverConfig, paths: EvolverPaths, cliEntryPath: string, nodeExecPath: string, opts: SchedulerOptions | undefined,
   warnings: string[], existing: string, readCron: () => string, writeCron: (text: string) => void): SchedulerResult {
   const { lines, newline, jobs, start, end } = parseCronBlock(existing, paths);
   const kinds = SCHEDULER_TASK_KINDS.filter((kind) => selectedTask(config, kind, jobs.some((job) => job.kind === kind), opts));
@@ -67,7 +67,7 @@ function installModelCron(config: EvolverConfig, paths: EvolverPaths, cliEntryPa
   requireCronTimezoneSupport(opts);
   const zone = scheduleTimezone(config);
   const quoted = (value: string) => `'${value.replaceAll("'", "'\\''").replaceAll("%", "\\%")}'`;
-  const cmdPrefix = `AGENT_EVOLVER_HOME=${quoted(paths.evolverHome)} AGENT_EVOLVER_TEST_HOME=${quoted(paths.homeDir)} TZ=${quoted(zone)} ${quoted(process.execPath)} ${quoted(cliEntryPath)}`;
+  const cmdPrefix = `AGENT_EVOLVER_HOME=${quoted(paths.evolverHome)} AGENT_EVOLVER_TEST_HOME=${quoted(paths.homeDir)} TZ=${quoted(zone)} ${quoted(nodeExecPath)} ${quoted(cliEntryPath)}`;
   const replacements = new Map<number, string[]>();
   const inserted: string[] = [];
   for (const kind of kinds) {
@@ -188,14 +188,15 @@ function stripCronBlock(raw: string): string {
 function buildCronLines(
   config: EvolverConfig,
   paths: EvolverPaths,
-  cliEntryPath: string
+  cliEntryPath: string,
+  nodeExecPath: string,
 ): string[] {
   const envPrefix = `AGENT_EVOLVER_HOME='${paths.evolverHome}' AGENT_EVOLVER_TEST_HOME='${paths.homeDir}' TZ='${config.schedule.timezone}'`;
   const trigger = SCHEDULER_TRIGGER.join(" ");
   return [
-    `${config.schedule.syncCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' sync --quiet ${trigger}`,
-    `${config.schedule.dailyEvolveCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' evolve --mode daily ${trigger}`,
-    `${config.schedule.weeklyEvolveCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' evolve --mode weekly ${trigger}`,
+    `${config.schedule.syncCron} ${envPrefix} '${nodeExecPath}' '${cliEntryPath}' sync --quiet ${trigger}`,
+    `${config.schedule.dailyEvolveCron} ${envPrefix} '${nodeExecPath}' '${cliEntryPath}' evolve --mode daily ${trigger}`,
+    `${config.schedule.weeklyEvolveCron} ${envPrefix} '${nodeExecPath}' '${cliEntryPath}' evolve --mode weekly ${trigger}`,
   ];
 }
 
@@ -203,13 +204,14 @@ function installCron(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
+  nodeExecPath: string,
   opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
   const readCron = requireExecutor(opts?.crontabRead, defaultCrontabRead, paths, opts, "crontab");
   const writeCron = requireExecutor(opts?.crontabWrite, defaultCrontabWrite, paths, opts, "crontab");
 
-  const cronLines = buildCronLines(config, paths, cliEntryPath);
+  const cronLines = buildCronLines(config, paths, cliEntryPath, nodeExecPath);
   // Throws on any read failure other than "no crontab for" — never clobber.
   let existing: string;
   try { existing = readCron(); }
@@ -219,7 +221,7 @@ function installCron(
     }
     throw error;
   }
-  if (config.syncModel) return installModelCron(config, paths, cliEntryPath, opts, warnings, existing, readCron, writeCron);
+  if (config.syncModel) return installModelCron(config, paths, cliEntryPath, nodeExecPath, opts, warnings, existing, readCron, writeCron);
   if (opts?.refreshExisting) {
     const newline = existing.includes("\r\n") ? "\r\n" : "\n";
     const lines = existing.split(/\r?\n/);

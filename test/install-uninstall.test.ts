@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { lintPack } from "../dist/pack/lint.js";
 import { resolvePaths } from "../dist/paths.js";
@@ -1016,4 +1017,57 @@ test("uninstall preserves a user-edited hook script and its directory", (t) => {
   assert.ok(!result.removedPaths.includes(hook));
   assert.deepEqual(fs.readFileSync(hook), original);
   assert.deepEqual(fs.readdirSync(f.evolverHome), ["hooks"]);
+});
+
+test("Electron-hosted installer repairs managed Node records and fails closed without standalone Node", (t) => {
+  const f = fixture(t);
+  const fakeHost = path.join(f.root, windows ? "Paseo.exe" : "Paseo");
+  const preload = path.join(f.root, "electron-host.mjs");
+  fs.writeFileSync(preload, [
+    'Object.defineProperty(process, "execPath", { value: ' + JSON.stringify(fakeHost) + ' });',
+    'Object.defineProperty(process.versions, "electron", { value: "42.0.0" });',
+    'if (process.env.ELECTRON_RUN_AS_NODE !== "1") throw new Error("fixture requires Electron mode");',
+  ].join("\n"));
+  const pathKey = Object.keys(f.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+  const flags = ["--json", "--evolver-home", f.evolverHome, "--no-scheduler", "--no-seed-pack", "--no-sync"];
+  const offlineSource = sourceOnly(f.root);
+  const fromElectron = (pathValue: string, ...args: string[]) => spawnSync(process.execPath,
+    ["--import", pathToFileURL(preload).href, path.join(scripts, "install.mjs"), "--source", offlineSource, ...flags, ...args], {
+      env: { ...f.env, [pathKey]: pathValue, ELECTRON_RUN_AS_NODE: "1" }, cwd: f.root,
+      encoding: "utf8", windowsHide: true, timeout: 30_000,
+    });
+  const missing = json(fromElectron(f.root), 1);
+  assert.match(missing.error, /No standalone Node\.js.*Electron mode off/);
+  assert.equal(fs.existsSync(f.evolverHome), false);
+
+  const installed = json(fromElectron(path.dirname(process.execPath) + path.delimiter + (process.env[pathKey] ?? "")));
+  assert.equal(installed.ok, true);
+  assert.equal(installed.nodeExecPath, process.execPath);
+  const runtimeFile = path.join(f.privateDir, "runtime.json");
+  const installMeta = path.join(installed.coreDir, "install-meta.json");
+  const packageFile = path.join(installed.coreDir, "package.json");
+  const shimPath = path.join(f.bin, shimName);
+  const shim = fs.readFileSync(shimPath, "utf8");
+  assert.ok(shim.includes(process.execPath));
+  assert.doesNotMatch(shim, /Paseo/);
+  assert.equal(readJson(runtimeFile).nodeExecPath, process.execPath);
+
+  // Recreate the on-disk state left by the affected release.
+  fs.writeFileSync(packageFile, JSON.stringify({ ...readJson(packageFile), version: "0.10.4" }));
+  fs.writeFileSync(installMeta, JSON.stringify({ ...readJson(installMeta), packageVersion: "0.10.4", nodeExecPath: fakeHost }));
+  fs.writeFileSync(runtimeFile, JSON.stringify({ ...readJson(runtimeFile), packageVersion: "0.10.4", nodeExecPath: fakeHost }));
+  const configBefore = fs.readFileSync(f.configFile);
+  const guarded = json(fromElectron(f.root, "--upgrade-install-id", installed.installId, "--upgrade-version", "0.10.5", "--no-shim"), 1);
+  assert.match(guarded.error, /No standalone Node/);
+  assert.equal(readJson(installMeta).nodeExecPath, fakeHost);
+  assert.equal(readJson(runtimeFile).nodeExecPath, fakeHost);
+  const upgraded = json(fromElectron(path.dirname(process.execPath) + path.delimiter + (process.env[pathKey] ?? ""),
+    "--upgrade-install-id", installed.installId, "--upgrade-version", "0.10.5", "--no-shim"));
+  assert.equal(upgraded.ok, true);
+  assert.equal(upgraded.packageVersion, "0.10.5");
+  assert.equal(readJson(installMeta).nodeExecPath, process.execPath);
+  assert.equal(readJson(runtimeFile).nodeExecPath, process.execPath);
+  assert.equal(readJson(runtimeFile).packageVersion, "0.10.5");
+  assert.deepEqual(fs.readFileSync(f.configFile), configBefore);
+  assert.equal(fs.readFileSync(shimPath, "utf8"), shim);
 });

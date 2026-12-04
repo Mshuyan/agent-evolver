@@ -523,6 +523,8 @@ async function installCoreLocked(
         ...(packUrl ? ["--pack", packUrl] : []), ...(input.installScheduler === false ? ["--no-scheduler"] : []),
         ...(input.allowDowngrade === true ? ["--allow-downgrade"] : []),
         ...(input.force === true ? ["--force"] : []), ...(opts.binDir ? ["--bin-dir", opts.binDir] : [])];
+      // Use the host to bootstrap the installer. The installer separately resolves
+      // and verifies the standalone Node used by core commands and persisted launchers.
       const receipt = await childOutput(process.execPath, args, opts, "安装核心", true);
       if (!isRecord(receipt) || typeof receipt.ok !== "boolean") throw new Error("核心安装结果不符合预期");
       const init = isRecord(receipt.init) ? receipt.init : {};

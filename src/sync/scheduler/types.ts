@@ -35,6 +35,8 @@ export interface SchedulerOptions {
   taskKinds?: readonly SchedulerTaskKind[];
   taskChanges?: Partial<Record<SchedulerTaskKind, boolean>>;
   createEnabledTasks?: boolean;
+  /** Data home used when a timezone probe needs the validated Node launcher. */
+  nodeResolutionHome?: string;
 }
 
 export const SCHEDULER_TASK_KINDS = ["sync", "daily", "weekly"] as const;
@@ -46,6 +48,7 @@ export interface SchedulerTaskState {
   enabled: boolean;
   active?: boolean;
   schedule: string | null;
+  actionError?: string;
 }
 
 export interface SchedulerTaskStatus {
@@ -101,6 +104,7 @@ export interface SchedulerHealthReport {
   available?: boolean;
   unavailableReason?: string;
   platform?: NodeJS.Platform;
+  invalidAction?: boolean;
 }
 
 export type ActiveSchedulerBackend = Exclude<SchedulerBackend, "none">;
@@ -118,6 +122,7 @@ export interface SchedulerAdapter {
     config: EvolverConfig,
     paths: EvolverPaths,
     cliEntryPath: string,
+    nodeExecPath: string,
     opts: SchedulerOptions | undefined,
     warnings: string[],
   ): SchedulerResult;

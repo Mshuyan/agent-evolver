@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { quoteHookCommandArg } from "../utils/platform.js";
 import path from "node:path";
+import { resolveStandaloneNode } from "../utils/standalone-node.mjs";
 import { readJsonStrict, writeFileAtomic, writeJsonAtomic } from "../utils/fs.js";
 
 const ANTIGRAVITY_HOOK_MARKER = "agent-evolver-sync";
@@ -132,7 +133,7 @@ export function installAntigravityHooks(opts: InstallAntigravityHooksOptions): v
   groups[key] = {
     ...group,
     SessionStart: [...(Array.isArray(group.SessionStart) ? group.SessionStart : []),
-      { type: "command", command: hookCommand(commandScriptPath), timeout: 5 }],
+      { type: "command", command: hookCommand(commandScriptPath, opts.evolverHome), timeout: 5 }],
   };
   writeFileAtomic(hookScriptPath, hookScript);
   writeJsonAtomic(hooksJsonPath, groups);
@@ -143,8 +144,8 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     ? value as Record<string, unknown> : null;
 }
 
-function hookCommand(script: string): string {
-  return quoteHookCommandArg(process.execPath) + " " + quoteHookCommandArg(script);
+function hookCommand(script: string, evolverHome: string): string {
+  return quoteHookCommandArg(resolveStandaloneNode(evolverHome)) + " " + quoteHookCommandArg(script);
 }
 
 // Parse the complete Node/script invocation, including older double-quoted entries.
@@ -342,7 +343,7 @@ export function installClaudeHook(
     hooks: [
       {
         type: "command",
-        command: hookCommand(scriptPath),
+        command: hookCommand(scriptPath, opts.evolverHome),
       },
     ],
   });

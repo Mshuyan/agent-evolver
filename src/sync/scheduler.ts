@@ -1,5 +1,6 @@
 import path from "node:path";
 import { resolvePaths, type EvolverPaths } from "../paths.js";
+import { resolveStandaloneNode } from "../utils/standalone-node.mjs";
 import type { EvolverConfig, SchedulerBackend } from "../types.js";
 import { cronAdapter } from "./scheduler/cron.js";
 import { launchdAdapter } from "./scheduler/launchd.js";
@@ -58,7 +59,7 @@ function schedulerCandidates(context: SchedulerHostContext): SchedulerAdapter[] 
 }
 
 function schedulerContext(paths: EvolverPaths, opts?: SchedulerOptions): SchedulerHostContext {
-  return { paths, opts: { ...opts, now: opts?.now ?? new Date() }, platform: opts?.platform ?? process.platform, allowHost: allowHostScheduler(paths, opts) };
+  return { paths, opts: { ...opts, now: opts?.now ?? new Date(), nodeResolutionHome: paths.evolverHome }, platform: opts?.platform ?? process.platform, allowHost: allowHostScheduler(paths, opts) };
 }
 
 function readModelTasks(context: SchedulerHostContext) {
@@ -112,12 +113,13 @@ function inspectModelScheduler(config: EvolverConfig, context: SchedulerHostCont
         const scheduleDrift = Boolean(task && schedule !== undefined && task.schedule !== schedule);
         const actualEnabled = Boolean(task?.enabled && task.active !== false);
         const stateDrift = enabled !== actualEnabled || (task !== null && !enabled && (task.enabled || task.active === true));
-        const drift = stateDrift || scheduleDrift || current.length > 1 || (schedule === undefined && (enabled || current.length > 0));
+        const drift = stateDrift || scheduleDrift || Boolean(task?.actionError) || current.length > 1 || (schedule === undefined && (enabled || current.length > 0));
         tasks.push({ kind, backend: adapter.backend, expected: { enabled, schedule: schedule ?? "无法确定" }, actual: task, drift, scheduleDrift });
         const expectedState = enabled ? "启用" : "停用";
         const actualState = task ? `${task.enabled ? "已启用" : "已停用"}${task.active === undefined ? "" : task.active ? "、活动" : "、非活动"}` : "未登记";
         const display = (value: string | null | undefined) => value ? displaySchedule(adapter.backend, value) : "触发时间未知";
         details.push(`${adapter.backend} ${task?.name ?? kind} 期望${expectedState} (${display(schedule)})，实际${actualState}${task ? ` (${display(task.schedule)})` : ""}${drift ? "，有漂移" : ""}`);
+        if (task?.actionError) details.push(task.actionError);
       }
     }
   }
@@ -140,7 +142,7 @@ export function refreshSchedulerOnDrift(config: EvolverConfig, paths: EvolverPat
     }).warnings);
   }
   const after = inspectModelScheduler(config, context);
-  const verified = drift.every((item) => after.tasks.some((task) => task.backend === item.backend && task.actual?.name === item.actual?.name && !task.scheduleDrift && task.actual?.enabled === item.actual?.enabled && task.actual?.active === item.actual?.active));
+  const verified = drift.every((item) => after.tasks.some((task) => task.backend === item.backend && task.actual?.name === item.actual?.name && !task.scheduleDrift && !task.actual?.actionError && task.actual?.enabled === item.actual?.enabled && task.actual?.active === item.actual?.active));
   if (!verified && !warnings.length) warnings.push("刷新后未能确认已登记的触发计划和启停状态，仍可能存在调度漂移");
   return { ...after, refreshAttempted: true, refreshed: verified && !warnings.length,
     warnings: [...new Set([...before.warnings, ...warnings, ...after.warnings])],
@@ -181,7 +183,7 @@ export function applySchedulerConfig(previous: EvolverConfig, next: EvolverConfi
       const kinds = relevant.filter((kind) => actual.some((task) => task.kind === kind) || (adapter === target.adapter && enabling.includes(kind)));
       if (!kinds.length) continue;
       const cliEntryPath = opts?.cliEntryPath ?? path.resolve(import.meta.dirname, "..", "cli.js");
-      adapter.install(next, paths, cliEntryPath, { ...context.opts, backend: adapter.backend, refreshExisting: true,
+      adapter.install(next, paths, cliEntryPath, resolveStandaloneNode(paths.evolverHome), { ...context.opts, backend: adapter.backend, refreshExisting: true,
         taskKinds: kinds, taskChanges, createEnabledTasks: adapter === target.adapter }, warnings);
     }
   } catch (error) {
@@ -195,7 +197,7 @@ export function installScheduler(
   paths: EvolverPaths,
   opts?: SchedulerOptions
 ): SchedulerResult {
-  if (config.syncModel) opts = { ...opts, now: opts?.now ?? new Date() };
+  if (config.syncModel) opts = { ...opts, now: opts?.now ?? new Date(), nodeResolutionHome: paths.evolverHome };
   const platform = opts?.platform ?? process.platform;
   const cliEntryPath =
     opts?.cliEntryPath ?? path.resolve(import.meta.dirname, "..", "cli.js");
@@ -206,6 +208,8 @@ export function installScheduler(
     return { backend: "none", filesWritten: [], cronLines: [], warnings };
   }
 
+  // Resolve before backend fallback so a missing Node fails without writing any schedule.
+  const nodeExecPath = resolveStandaloneNode(paths.evolverHome);
   const native = platformChain(platform);
   const chain: SchedulerBackend[] =
     requested === "auto" ? native : [requested, ...native.filter((b) => b !== requested)];
@@ -218,7 +222,7 @@ export function installScheduler(
     for (const backend of requested === "auto" ? native : [requested]) {
       if (!hostAllowed && !injected[backend]) continue;
       try {
-        const updated = adapters[backend].install(config, paths, cliEntryPath, opts, warnings);
+        const updated = adapters[backend].install(config, paths, cliEntryPath, nodeExecPath, opts, warnings);
         if (updated.filesWritten.length || updated.cronLines.length || updated.tasks?.length) {
           if (result.backend === "none") result.backend = backend;
           result.filesWritten.push(...updated.filesWritten);
@@ -236,7 +240,7 @@ export function installScheduler(
     try {
       if (backend === "none") return { backend: "none", filesWritten: [], cronLines: [], warnings };
       const adapter = getAdapter(backend);
-      if (adapter) return adapter.install(config, paths, cliEntryPath, opts, warnings);
+      if (adapter) return adapter.install(config, paths, cliEntryPath, nodeExecPath, opts, warnings);
     } catch (err) {
       warnings.push(`${backend} scheduler install failed: ${errMessage(err)}`);
       // fall through to the next backend in the chain
@@ -287,6 +291,7 @@ export function checkSchedulerHealth(
     const report = inspectModelScheduler(config, schedulerContext(paths, opts));
     return { ok: report.available && report.tasks.length > 0 && !report.tasks.some((task) => task.drift),
       backend: report.tasks.find((task) => task.actual)?.backend ?? "none", details: [...report.details, ...report.warnings],
+      invalidAction: report.tasks.some(({ actual }) => Boolean(actual?.actionError)),
       available: report.available, platform: opts?.platform ?? process.platform,
       ...(!report.available ? { unavailableReason: report.details.join("；") } : {}) };
   }
@@ -330,6 +335,7 @@ export function checkSchedulerHealth(
   if (!available) details.push(...failures);
   return {
     ok: Boolean(installed?.ok && installedAvailable), backend: installed?.backend ?? "none", details, available, platform,
+    invalidAction: installed?.invalidAction,
     ...(!available ? { unavailableReason: failures.join("；") || "没有可用的系统定时后端" } : {}),
   };
 }

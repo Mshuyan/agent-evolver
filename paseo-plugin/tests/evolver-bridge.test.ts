@@ -837,6 +837,19 @@ test("bridges nine Wave 5A RPCs and accepts structured nonzero JSON", async (t) 
   const status = await getEvolverStatus({ ...opts, includeScheduler: true });
   assert.equal(status.recentRunCount, 1);
   assert.equal(status.scheduler?.backend, "cron");
+
+  const repair = "Windows task points to Paseo.exe. Use agent-evolver scheduler refresh-existing --backend windows-task.";
+  if (status.scheduler?.ok !== true) assert.fail("Fixture must start with a healthy scheduler");
+  const originalCli = await readFile(cliPath, "utf8");
+  await writeFile(cliPath, originalCli.replace(
+    '{details:["active"]}',
+    '{ok:false, backend:"windows-task", details:[' + JSON.stringify(repair) + ']}',
+  ));
+  const badScheduler = await getEvolverStatus({ ...opts, includeScheduler: true });
+  assert.equal(badScheduler.scheduler?.ok, false);
+  assert.equal(badScheduler.scheduler?.backend, "windows-task");
+  assert.deepEqual(badScheduler.scheduler?.details, [repair]);
+  await writeFile(cliPath, originalCli);
   const sched = await manageEvolverScheduler({ action:"install", schedule:{timezone:"UTC"}, backend:"cron" }, opts);
   assert.equal(sched.backend, "cron");
   assert.deepEqual(sched.details, ["checked"]);

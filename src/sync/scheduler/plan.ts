@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
+import { resolvePaths } from "../../paths.js";
 import type { EvolverConfig } from "../../types.js";
+import { resolveStandaloneNode, standaloneNodeEnvironment } from "../../utils/standalone-node.mjs";
 import { DEFAULT_EXEC_TIMEOUT_MS, DOW_NAMES, isValidIanaTimeZone } from "./shared.js";
 import type { SchedulerOptions, SchedulerTaskKind } from "./types.js";
 
@@ -44,10 +46,10 @@ export function hostTimezone(opts?: SchedulerOptions): string {
   if (cached) return cached;
   // A launchd job sets TZ for the CLI process, not for launchd's calendar.
   // Read the OS default independently without mutating this process's TZ.
-  const env = { ...process.env };
+  const env = standaloneNodeEnvironment();
   delete env.TZ;
   delete env.NODE_OPTIONS;
-  const zone = execFileSync(process.execPath, ["-p", "Intl.DateTimeFormat().resolvedOptions().timeZone"], {
+  const zone = execFileSync(resolveStandaloneNode(opts?.nodeResolutionHome ?? resolvePaths().evolverHome), ["-p", "Intl.DateTimeFormat().resolvedOptions().timeZone"], {
     env, windowsHide: true, encoding: "utf8", timeout: DEFAULT_EXEC_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"],
   }).trim();
   if (!isValidIanaTimeZone(zone)) throw new Error("无法独立确定宿主操作系统时区");
