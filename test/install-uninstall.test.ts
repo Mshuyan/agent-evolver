@@ -1053,21 +1053,22 @@ test("Electron-hosted installer repairs managed Node records and fails closed wi
   assert.equal(readJson(runtimeFile).nodeExecPath, process.execPath);
 
   // Recreate the on-disk state left by the affected release.
+  const currentVersion: string = readJson(path.join(repo, "package.json")).version;
   fs.writeFileSync(packageFile, JSON.stringify({ ...readJson(packageFile), version: "0.10.4" }));
   fs.writeFileSync(installMeta, JSON.stringify({ ...readJson(installMeta), packageVersion: "0.10.4", nodeExecPath: fakeHost }));
   fs.writeFileSync(runtimeFile, JSON.stringify({ ...readJson(runtimeFile), packageVersion: "0.10.4", nodeExecPath: fakeHost }));
   const configBefore = fs.readFileSync(f.configFile);
-  const guarded = json(fromElectron(f.root, "--upgrade-install-id", installed.installId, "--upgrade-version", "0.10.5", "--no-shim"), 1);
+  const guarded = json(fromElectron(f.root, "--upgrade-install-id", installed.installId, "--upgrade-version", currentVersion, "--no-shim"), 1);
   assert.match(guarded.error, /No standalone Node/);
   assert.equal(readJson(installMeta).nodeExecPath, fakeHost);
   assert.equal(readJson(runtimeFile).nodeExecPath, fakeHost);
   const upgraded = json(fromElectron(path.dirname(process.execPath) + path.delimiter + (process.env[pathKey] ?? ""),
-    "--upgrade-install-id", installed.installId, "--upgrade-version", "0.10.5", "--no-shim"));
+    "--upgrade-install-id", installed.installId, "--upgrade-version", currentVersion, "--no-shim"));
   assert.equal(upgraded.ok, true);
-  assert.equal(upgraded.packageVersion, "0.10.5");
+  assert.equal(upgraded.packageVersion, currentVersion);
   assert.equal(readJson(installMeta).nodeExecPath, process.execPath);
   assert.equal(readJson(runtimeFile).nodeExecPath, process.execPath);
-  assert.equal(readJson(runtimeFile).packageVersion, "0.10.5");
+  assert.equal(readJson(runtimeFile).packageVersion, currentVersion);
   assert.deepEqual(fs.readFileSync(f.configFile), configBefore);
   assert.equal(fs.readFileSync(shimPath, "utf8"), shim);
 });

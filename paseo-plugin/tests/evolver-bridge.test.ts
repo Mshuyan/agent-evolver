@@ -468,9 +468,11 @@ test("sibling, explicit local and remote clone installs refuse downgrade before 
   assert.equal(first.ok, true, JSON.stringify(first));
   const pkgPath = path.join(f.opts.evolverHome, "core", "package.json");
   const metaPath = path.join(f.opts.evolverHome, "core", "install-meta.json");
-  const newer = JSON.stringify({ ...JSON.parse(await readFile(pkgPath, "utf8")), version: "0.11.0" });
+  const [major = 0, minor = 0] = pluginVersion.split(".").map(Number);
+  const higherVersion = `${major}.${minor + 1}.0`;
+  const newer = JSON.stringify({ ...JSON.parse(await readFile(pkgPath, "utf8")), version: higherVersion });
   await writeFile(pkgPath, newer);
-  await writeFile(metaPath, JSON.stringify({ ...JSON.parse(await readFile(metaPath, "utf8")), packageVersion: "0.11.0" }));
+  await writeFile(metaPath, JSON.stringify({ ...JSON.parse(await readFile(metaPath, "utf8")), packageVersion: higherVersion }));
   const config = JSON.parse(await readFile(f.config, "utf8"));
   config.pack.syncTtlHours = 23;
   const original = Buffer.from(JSON.stringify(config, null, 4) + "\n\n");
@@ -483,7 +485,7 @@ test("sibling, explicit local and remote clone installs refuse downgrade before 
   for (const input of [{ force: true }, { source: candidate }, { source: pathToFileURL(candidate).href }]) {
     const blocked = await installOrUpdateCore({ ...input, installScheduler: false }, f.sourceOpts);
     assert.equal(blocked.ok, false);
-    assert.match(blocked.error ?? "", new RegExp("0\\.11\\.0.*" + pluginVersion.replaceAll(".", "\\.") + ".*拒绝降级.*allowDowngrade: true"));
+    assert.match(blocked.error ?? "", new RegExp(higherVersion.replaceAll(".", "\\.") + ".*" + pluginVersion.replaceAll(".", "\\.") + ".*拒绝降级.*allowDowngrade: true"));
     assert.equal(await readFile(pkgPath, "utf8"), newer);
     assert.deepEqual(await readFile(f.config), original);
     assert.equal(fs.existsSync(ran), false);
