@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { expandTilde } from "../../paths.js";
+import { readRuleDirectorySnapshot, ruleDirectoryRecoveryRoot } from "../../sync/directory-recovery.js";
 import { withPackReconcileLock } from "../../sync/reconcile.js";
 import { listPackRecoveries } from "../../sync/recovery.js";
 import { syncWithReconciliation } from "../../sync/syncer.js";
-import { copyTreePreservingLinks, readJson } from "../../utils/fs.js";
+import { copyTreePreservingLinks } from "../../utils/fs.js";
 import { isGitRepo } from "../../utils/git.js";
 import { rejectUnsupportedDryRun } from "../args.js";
 import type { CliContext } from "../context.js";
@@ -12,19 +13,8 @@ import type { CliContext } from "../context.js";
 export async function recovery({ config, paths, flags, positional, cliEntryPath }: CliContext): Promise<void> {
   const [, action, id, output] = positional;
   const local = expandTilde(config.pack.localRepo, paths.homeDir);
-  const directoryRoot = path.join(paths.privateDir, "recovery");
-  const directoryId = /^(\d{13})-connection-[0-9a-f-]{36}$/;
-  const directorySnapshot = (name: string) => {
-    const match = directoryId.exec(name);
-    if (!match) return;
-    const root = path.join(directoryRoot, name);
-    const pack = path.join(root, "pack");
-    if (![directoryRoot, root, pack].every((dir) => fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory())) return;
-    const record = readJson<{ id?: string; reason?: string }>(path.join(root, "snapshot.json"), {});
-    if (record?.id !== name || record.reason !== "rule-source-connection") return;
-    return { pack, id: name, kind: "directory" as const, reason: record.reason,
-      createdAt: new Date(Number(match[1])).toISOString(), files: [] };
-  };
+  const directoryRoot = ruleDirectoryRecoveryRoot(paths);
+  const directorySnapshot = (id: string) => readRuleDirectorySnapshot(paths, id);
   if (action === "list" && !id) {
     const git = isGitRepo(local) ? listPackRecoveries(local) : [];
     const directory = fs.lstatSync(directoryRoot, { throwIfNoEntry: false })?.isDirectory()

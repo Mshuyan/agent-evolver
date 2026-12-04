@@ -10,6 +10,7 @@ import { resolvePaths } from "../dist/paths.js";
 import { connectRuleSource, syncWithReconciliation } from "../dist/sync/syncer.js";
 import { reconcilePackLocked, withPackReconcileLock } from "../dist/sync/reconcile.js";
 import { carryAppliedRuleChange, publishAppliedRuleChangeLocked, recordAppliedRuleChange } from "../dist/sync/rule-publication.js";
+import { gitClone, gitExportRefToDir, gitFetchAndPull, gitHasUntrackedFiles, gitIndexTreeOid, gitLsTrackedFiles, gitReadBlob, runGit } from "../dist/utils/git.js";
 import type { EvolverConfig } from "../dist/types.js";
 import type { execCliSync } from "../dist/utils/proc.js";
 
@@ -18,10 +19,11 @@ const starter = path.resolve("assets/starter-pack");
 const localNote = "local-rules.md";
 const remoteNote = "remote-rules.md";
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, dataLength?: number) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "evolver-safe-connection-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const home = path.join(root, "home"), data = path.join(root, "data");
+  const home = path.join(root, "home");
+  const data = path.join(root, dataLength ? "d".repeat(dataLength - root.length - 1) : "data");
   const local = path.join(data, "pack"), file = path.join(data, "config.json");
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   Object.assign(env, { AGENT_EVOLVER_TEST_HOME: home, AGENT_EVOLVER_HOME: data, GIT_CONFIG_NOSYSTEM: "1",
@@ -56,6 +58,94 @@ function fixture(t: TestContext) {
   const cli = (...args: string[]) => cliInput(undefined, ...args);
   return { root, home, local, data, file, setup, git, configure, cli, cliInput };
 }
+
+test("Windows Git preserves a deep pack, its scratch index and binary export without setting repository config", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const f = fixture(t, 230);
+  const file = "a".repeat(32) + ".bin";
+  const bytes = Buffer.from([0, 1, 10, 13, 32, 255]);
+  fs.mkdirSync(f.local, { recursive: true });
+  f.git(f.local, "-c", "core.longpaths=true", "init", "--quiet", "-b", "main");
+  fs.writeFileSync(path.join(f.local, file), bytes);
+  assert.ok(path.join(f.local, file).length > 260);
+  const expected = f.git(f.local, "-c", "core.longpaths=true", "hash-object", file);
+  assert.ok(path.join(f.local, ".git", "objects", expected.slice(0, 2), expected.slice(2)).length > 260);
+  const before = fs.readFileSync(path.join(f.local, ".git", "config"));
+  runGit(["add", "--", file], { cwd: f.local });
+  runGit(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Deep pack"], { cwd: f.local });
+  assert.deepEqual(gitLsTrackedFiles(f.local), [file]);
+  assert.equal(gitIndexTreeOid(f.local), runGit(["rev-parse", "HEAD^{tree}"], { cwd: f.local }));
+  fs.writeFileSync(path.join(f.local, "untracked-long-path.json"), "{}");
+  assert.equal(gitHasUntrackedFiles(f.local), true);
+  const output = path.join(f.data, "export");
+  gitExportRefToDir(f.local, "HEAD", output);
+  assert.deepEqual(fs.readFileSync(path.join(output, file)), bytes);
+  assert.deepEqual(gitReadBlob(expected, { cwd: f.local }), bytes);
+  const remote = f.setup("bare");
+  runGit(["push", "--", remote, "HEAD:refs/heads/main"], { cwd: f.local });
+  const clone = path.join(f.data, "clone");
+  gitClone(remote, clone, "main");
+  assert.deepEqual(fs.readFileSync(path.join(clone, file)), bytes);
+  const updated = Buffer.concat([bytes, Buffer.from([129])]);
+  fs.writeFileSync(path.join(f.local, file), updated);
+  runGit(["add", "--", file], { cwd: f.local });
+  runGit(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Deep pack update"], { cwd: f.local });
+  runGit(["push", "--", remote, "HEAD:refs/heads/main"], { cwd: f.local });
+  gitFetchAndPull(clone, "main", remote);
+  assert.deepEqual(fs.readFileSync(path.join(clone, file)), updated);
+  assert.deepEqual(fs.readFileSync(path.join(f.local, ".git", "config")), before);
+});
+
+test("Windows pull-only overwrite verifies and exports a near-limit snapshot with over-limit Git objects", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  const f = fixture(t, 199);
+  const remote = f.setup("first", "Subscribed baseline");
+  f.configure(remote);
+  f.git(f.data, "clone", "--quiet", remote, f.local);
+  fs.writeFileSync(path.join(f.local, localNote), "Local generated rule\n");
+  f.git(f.local, "add", localNote);
+  f.git(f.local, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit", "-qm", "chore(pack): evolve daily v1.0.1");
+  const head = f.git(f.local, "rev-parse", "HEAD");
+  const staged = "staged-rule.md";
+  fs.writeFileSync(path.join(f.local, staged), "Staged data\n");
+  f.git(f.local, "add", staged);
+  const oid = f.git(f.local, "rev-parse", ":" + staged);
+  const patch = '{"syncModel":{"evolve":{"enabled":false}}}';
+  const preview = f.cli("config", "--patch", patch, "--preview");
+  assert.equal(preview.status, 0, preview.stderr);
+  const args = ["config", "--patch", patch, "--role-choice", "overwrite", "--confirm", JSON.parse(preview.stdout).confirmation];
+  const applied = f.cli(...args);
+  assert.equal(applied.status, 0, applied.stderr);
+  const root = path.join(f.data, "private", "recovery");
+  const [id] = fs.readdirSync(root);
+  assert.ok(id && id.length <= 30, "new recovery names should limit path overhead");
+  const backup = path.join(root, id, "pack");
+  const object = path.join(backup, ".git", "objects", oid.slice(0, 2), oid.slice(2));
+  assert.ok(object.length > 260);
+  assert.equal(runGit(["show", ":" + staged], { cwd: backup }), "Staged data");
+  const legacy = "1796348264935-connection-de5d3a15-6840-4359-8b8d-090a13a151da";
+  const legacyRoot = path.join(root, legacy);
+  fs.mkdirSync(path.join(legacyRoot, "pack"), { recursive: true });
+  fs.writeFileSync(path.join(legacyRoot, "pack", "CORE.md"), "Legacy snapshot\n");
+  fs.writeFileSync(path.join(legacyRoot, "snapshot.json"), JSON.stringify({ id: legacy, reason: "rule-source-connection" }));
+  const listed = f.cli("recovery", "list", "--json");
+  assert.equal(listed.status, 0, listed.stderr);
+  const snapshots = JSON.parse(listed.stdout).snapshots;
+  assert.ok(snapshots.some((entry: { id: string }) => entry.id === id));
+  assert.ok(snapshots.some((entry: { id: string }) => entry.id === legacy));
+  const output = path.join(f.root, "o".repeat(234 - f.root.length));
+  const exported = f.cli("recovery", "export", id, output);
+  assert.equal(exported.status, 0, exported.stderr);
+  assert.equal(runGit(["rev-parse", "HEAD"], { cwd: output }), head);
+  assert.equal(runGit(["show", ":" + staged], { cwd: output }), "Staged data");
+  const previous = path.join(f.root, "legacy-export");
+  const legacyExport = f.cli("recovery", "export", legacy, previous);
+  assert.equal(legacyExport.status, 0, legacyExport.stderr);
+  assert.equal(fs.readFileSync(path.join(previous, "CORE.md"), "utf8"), "Legacy snapshot\n");
+});
 
 test("v2 active source change binds confirmation to the local tree and incoming Git head", (t) => {
   const f = fixture(t);

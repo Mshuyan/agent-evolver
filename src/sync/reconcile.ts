@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -15,7 +14,7 @@ import type { EvolverConfig, LintIssue, PackManifest, RunnerSpec } from "../type
 import { readJson, writeJsonAtomic } from "../utils/fs.js";
 import {
   gitCurrentBranch, gitExportRefToDir, gitHasChanges, gitHeadHash, gitIdentityArgs, gitLatestSemverTag,
-  gitLsRemoteHead, gitLsRemoteTags, gitPushReconciled, isBareGitRepo, isGitRepo, parseSemverTuple,
+  gitLsRemoteHead, gitLsRemoteTags, gitPushReconciled, gitReadBlob, isBareGitRepo, isGitRepo, parseSemverTuple,
   resolveGitRemote, runGit, withGitWorkTreeTransaction, type GitRunOptions, type RemoteTagRef,
 } from "../utils/git.js";
 import { withFileLock } from "../utils/lock.js";
@@ -116,9 +115,7 @@ class UnsupportedPackText extends Error {}
 function readText(repo: GitRunOptions, entry: Entry | undefined, name: string): string | null {
   if (!entry) return null;
   if (entry.mode === "120000") throw new UnsupportedPackText("Conflicting symbolic link: " + name);
-  const bytes = execFileSync("git", ["cat-file", "blob", entry.oid], {
-    cwd: repo.cwd, windowsHide: true, timeout: 15_000, maxBuffer: MAX_BLOB_BYTES, stdio: ["ignore", "pipe", "pipe"],
-  });
+  const bytes = gitReadBlob(entry.oid, { cwd: repo.cwd, maxBuffer: MAX_BLOB_BYTES });
   const value = bytes.toString("utf8");
   if (value.includes("\0") || !Buffer.from(value).equals(bytes)) {
     throw new UnsupportedPackText("Conflicting non-UTF-8 content: " + name);

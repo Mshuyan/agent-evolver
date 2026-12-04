@@ -13,17 +13,33 @@ export interface GitRunOptions {
   maxBuffer?: number;
 }
 
-export function runGit(args: string[], opts?: GitRunOptions): string {
-  return execFileSync("git", args, {
-    windowsHide: true,
+/** Scope Windows long paths to this Git invocation, without persisting configuration. */
+export function gitCommandArgs(args: string[]): string[] {
+  return isWindows() ? ["-c", "core.longpaths=true", ...args] : args;
+}
+
+function invokeGit(args: string[], encoding: "utf8", opts?: GitRunOptions): string;
+function invokeGit(args: string[], encoding: "buffer", opts?: GitRunOptions): Buffer;
+function invokeGit(args: string[], encoding: "utf8" | "buffer", opts?: GitRunOptions): string | Buffer {
+  const argv = gitCommandArgs(args);
+  const options = {
     cwd: opts?.cwd,
     env: opts?.env,
-    encoding: "utf8",
     input: opts?.input,
     timeout: opts?.timeoutMs ?? 15000,
     ...(opts?.maxBuffer === undefined ? {} : { maxBuffer: opts.maxBuffer }),
-    stdio: [opts?.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-  }).trim();
+    stdio: [opts?.input === undefined ? "ignore" : "pipe", "pipe", "pipe"] as ["ignore" | "pipe", "pipe", "pipe"],
+  };
+  return encoding === "utf8" ? execFileSync("git", argv, { ...options, windowsHide: true, encoding }) :
+    execFileSync("git", argv, { ...options, windowsHide: true });
+}
+
+export function runGit(args: string[], opts?: GitRunOptions): string {
+  return invokeGit(args, "utf8", opts).trim();
+}
+
+export function gitReadBlob(oid: string, opts?: GitRunOptions): Buffer {
+  return invokeGit(["cat-file", "blob", oid], "buffer", opts);
 }
 
 export function isGitRepo(dirPath: string, opts?: Pick<GitRunOptions, "env">): boolean {
@@ -301,13 +317,8 @@ const GIT_EXPORT_MAX_BUFFER = 64 * 1024 * 1024;
 export function gitExportRefToDir(
   repoDir: string, ref: string, destDir: string, opts?: { rejectSymlinksUnder?: string },
 ): void {
-  const listing = execFileSync("git", ["ls-tree", "-r", "-z", ref], {
-    windowsHide: true,
-    cwd: repoDir,
-    encoding: "utf8",
-    timeout: 15000,
-    maxBuffer: GIT_EXPORT_MAX_BUFFER,
-  });
+  const gitOpts = { cwd: repoDir, maxBuffer: GIT_EXPORT_MAX_BUFFER };
+  const listing = invokeGit(["ls-tree", "-r", "-z", ref], "utf8", gitOpts);
   ensureDir(destDir);
   const windowsLinksDisabled = isWindows() && gitConfigValue(repoDir, "core.symlinks") === "false";
   for (const entry of listing.split("\0")) {
@@ -321,13 +332,7 @@ export function gitExportRefToDir(
         isInvalidWindowsRelativePath(rel)) {
       throw new Error("Refusing to export unsafe tracked path: " + rel);
     }
-    const content = execFileSync("git", ["cat-file", "blob", oid], {
-      windowsHide: true,
-      cwd: repoDir,
-      encoding: "buffer",
-      timeout: 15000,
-      maxBuffer: GIT_EXPORT_MAX_BUFFER,
-    });
+    const content = gitReadBlob(oid, gitOpts);
     const file = path.join(destDir, rel);
     if (mode === "120000" && opts?.rejectSymlinksUnder &&
         (rel === opts.rejectSymlinksUnder || rel.startsWith(opts.rejectSymlinksUnder + "/"))) {
@@ -351,17 +356,11 @@ export function gitExportRefToDir(
 
 /** NUL-delimited paths are not trimmed, quoted, or split on newlines. */
 export function gitLsTrackedFiles(repoDir: string): string[] {
-  return execFileSync("git", ["ls-files", "-z"], {
-    windowsHide: true,
-    cwd: repoDir, encoding: "utf8", timeout: 15000, maxBuffer: GIT_EXPORT_MAX_BUFFER,
-  }).split("\0").filter(Boolean);
+  return invokeGit(["ls-files", "-z"], "utf8", { cwd: repoDir, maxBuffer: GIT_EXPORT_MAX_BUFFER }).split("\0").filter(Boolean);
 }
 
 function gitIndexEntries(repoDir: string): Buffer {
-  return execFileSync("git", ["ls-files", "--stage", "-z"], {
-    windowsHide: true,
-    cwd: repoDir, timeout: 15000, maxBuffer: GIT_EXPORT_MAX_BUFFER,
-  });
+  return invokeGit(["ls-files", "--stage", "-z"], "buffer", { cwd: repoDir, maxBuffer: GIT_EXPORT_MAX_BUFFER });
 }
 
 export function gitLsTrackedSymlinks(dirPath: string, opts?: Pick<GitRunOptions, "env">): string[] {
@@ -371,10 +370,8 @@ export function gitLsTrackedSymlinks(dirPath: string, opts?: Pick<GitRunOptions,
 }
 
 export function gitHasUntrackedFiles(repoDir: string): boolean {
-  return execFileSync("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
-    windowsHide: true,
-    cwd: repoDir, timeout: 15000, maxBuffer: GIT_EXPORT_MAX_BUFFER,
-  }).length > 0;
+  return invokeGit(["ls-files", "--others", "--exclude-standard", "-z"], "buffer",
+    { cwd: repoDir, maxBuffer: GIT_EXPORT_MAX_BUFFER }).length > 0;
 }
 
 export function gitTreeOid(repoDir: string, ref: string): string | null {
@@ -392,14 +389,14 @@ export function gitIndexTreeOid(repoDir: string, workingTree = repoDir, ownedPat
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-index-"));
   try {
     const env = { ...process.env, GIT_INDEX_FILE: path.join(dir, "index") };
-    const args = ["--git-dir", gitDir, "--work-tree", path.resolve(workingTree)];
+    // Git for Windows also limits the explicit git-dir argument, independently
+    // of core.longpaths. Use a relative pointer when both paths share a drive.
+    const relativeGitDir = isWindows() ? path.relative(workingTree, gitDir) || "." : gitDir;
+    const args = ["--git-dir", relativeGitDir, "--work-tree", isWindows() ? "." : path.resolve(workingTree)];
     const opts = { cwd: workingTree, env };
     runGit([...args, "read-tree", ownedPaths !== undefined && gitHasCommits(repoDir) ? "HEAD" : "--empty"], opts);
     const tracked = ownedPaths === undefined ? gitIndexEntries(repoDir) : Buffer.alloc(0);
-    if (tracked.length) execFileSync("git", [...args, "update-index", "-z", "--index-info"], {
-      windowsHide: true,
-      ...opts, input: tracked, timeout: 15000, stdio: ["pipe", "pipe", "pipe"],
-    });
+    if (tracked.length) invokeGit([...args, "update-index", "-z", "--index-info"], "buffer", { ...opts, input: tracked });
     if (ownedPaths === undefined) runGit([...args, "add", "-A"], opts);
     else if (ownedPaths.length) gitAddPaths(args, { ...opts, input: ownedPaths.join("\0") + "\0" });
     return runGit([...args, "write-tree"], opts);

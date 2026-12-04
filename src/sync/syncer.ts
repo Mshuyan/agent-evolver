@@ -49,6 +49,7 @@ import { withFileLockSync } from "../utils/lock.js";
 import { appendRunLog, resolveRunTrigger } from "../utils/run-log.js";
 import { antigravityHookPresent, claudeHookPresent } from "./hooks.js";
 import { readPendingRuleConflicts, updatePendingRuleConflict, type PendingRuleConnection } from "./conflict-state.js";
+import { ruleDirectoryRecoveryRoot, snapshotRuleDirectory } from "./directory-recovery.js";
 import { reconcilePackLocked, withPackReconcileLock, type ReconcileOptions, type ReconcileOutcome, type ReconcileResult } from "./reconcile.js";
 import { carryAppliedRuleChange, clearAppliedRuleChange, confirmAppliedRuleMerge, publishAppliedRuleChangeLocked, readAppliedRuleChange,
   recordAppliedRuleChange, type RulePublicationResult } from "./rule-publication.js";
@@ -269,25 +270,6 @@ function rebaseConnectionTarget(base: unknown, requested: unknown, live: unknown
   return Object.fromEntries(entries);
 }
 
-function snapshotRuleDirectory(localRepo: string, paths: EvolverPaths, incoming?: string): string {
-  const id = Date.now() + "-connection-" + randomUUID();
-  const backup = path.join(paths.privateDir, "recovery", id);
-  const physicalRepo = fs.realpathSync(localRepo);
-  ensureDir(paths.privateDir);
-  const physicalPrivate = fs.realpathSync(paths.privateDir);
-  const overlaps = (from: string, to: string) => {
-    const relative = path.relative(from, to);
-    return !relative || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
-  };
-  if (overlaps(physicalRepo, physicalPrivate) || overlaps(physicalPrivate, physicalRepo)) {
-    throw new Error("Rule repository overlaps its recovery directory");
-  }
-  copyTreePreservingLinks(localRepo, path.join(backup, "pack"));
-  if (incoming) copyTreePreservingLinks(incoming, path.join(backup, "comparison"));
-  writeJsonAtomic(path.join(backup, "snapshot.json"), { id, reason: "rule-source-connection" });
-  return id;
-}
-
 function configureOrigin(repo: string, source: string): void {
   const remotes = runGit(["remote"], { cwd: repo }).split(/\r?\n/);
   runGit(remotes.includes("origin") ? ["remote", "set-url", "origin", source] :
@@ -450,7 +432,7 @@ export async function connectRuleSourceLocked(sourceLocation: string, paths: Evo
       const recoveryId = hasLocal ? snapshotRuleDirectory(localRepo, paths) : undefined;
       const publication = readAppliedRuleChange(paths);
       if (recoveryId && sourceChanged && publication && path.resolve(publication.repo) === path.resolve(localRepo)) {
-        writeJsonAtomic(path.join(paths.privateDir, "recovery", recoveryId, "publication.json"), publication);
+        writeJsonAtomic(path.join(ruleDirectoryRecoveryRoot(paths), recoveryId, "publication.json"), publication);
       }
       const previousSkills = legacySkillSnapshot(localRepo, readJson<SyncStateExtended>(paths.syncStateFile, EMPTY_STATE));
       copyDirAtomic(staging, localRepo);
@@ -559,7 +541,7 @@ export function applyPullOnlyOverwriteLocked(previous: EvolverConfig, next: Evol
       throw new Error("Pull-only preview changed; request a new preview");
     }
     const recoveryId = snapshotRuleDirectory(local.cwd, paths);
-    const backup = path.join(paths.privateDir, "recovery", recoveryId, "pack");
+    const backup = path.join(ruleDirectoryRecoveryRoot(paths), recoveryId, "pack");
     if (fingerprintPackTree(backup, { includeExecutable: true }) !== local.tree ||
         (local.head && (gitHeadHash(backup) !== local.head || runGit(["ls-files", "--stage", "-z"], { cwd: backup }) !== local.index))) {
       throw new Error("Local rule recovery could not be verified");
