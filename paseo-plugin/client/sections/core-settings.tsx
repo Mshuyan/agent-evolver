@@ -263,7 +263,7 @@ function PublishForm({ config, host, theme }: { config: EvolverConfig; host: str
     <SettingsCard>
       <SelectRow<"auto" | "review"> label="本机生效方式" value={mode} disabled={save.isPending}
         hint="只决定进化结果何时在本机生效，已生效的规则不再另行审批推送"
-        options={[{ value: "auto", label: "自动生效" }, { value: "review", label: "审核后生效" }]}
+        options={[{ value: "auto", label: "自动生效" }, { value: "review", label: "审批后生效" }]}
         onValueChange={setMode} theme={theme} />
       {save.data?.error && <Result label="保存失败" error={save.data.error} />}
     </SettingsCard>

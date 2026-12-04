@@ -3,7 +3,7 @@ import { SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@get
 import { useState } from "react";
 import { evolverConfigSaveRpc, evolverRollbackRpc, evolverSyncRpc, type EvolverConfig, type EvolverStatusResult } from "../../shared/contracts.ts";
 import type { SyncModel } from "../../shared/sync-model.ts";
-import { ActionRow, choice, Confirm, describeCron, formatTime, InputRow, Result, SaveButton, SelectRow, useAction, type Theme } from "./common.tsx";
+import { ActionRow, choice, Confirm, describeCron, InputRow, Result, SaveButton, SelectRow, useAction, type Theme } from "./common.tsx";
 import { syncFeedback } from "../sync-navigation.ts";
 
 export function RollbackDialog({ advanced, tags, host, theme, remotePush, projectId, onClose }: {
@@ -74,8 +74,8 @@ export function SubscriptionSettings({ config, model, host, disabled, theme, syn
       <InputRow label="同步频率" initialValue={config.schedule.syncCron}
         hint={describeCron(cron) + " · " + config.schedule.timezone + " · 按五段式 Cron 填写，如 0 */6 * * * 表示每 6 小时。推送开启时，同一任务也会推送本机规则。"}
         onChangeText={setCron} disabled={busy} theme={theme} stacked />
-      <SettingsSwitch label="打开软件时检查更新"
-        hint={"启动受支持的工具时检查仓库更新，最多每 " + config.pack.syncTtlHours + " 小时一次。"}
+      <SettingsSwitch label="打开软件时同步"
+        hint={"启动受支持的工具时与仓库同步，最多每 " + config.pack.syncTtlHours + " 小时一次。"}
         value={checkOnOpen} disabled={busy} onValueChange={setCheckOnOpen} />
       <ActionRow label="立即同步" actionLabel={sync.isPending ? "同步中…" : "同步"} disabled={busy}
         onPress={() => sync.mutate({})} theme={theme} />
@@ -90,12 +90,10 @@ export function RuleActions({ config, status, model, host, disabled, theme }: {
   config: EvolverConfig | null; status?: EvolverStatusResult; model?: SyncModel; host: string; disabled: boolean; theme: Theme;
 }) {
   const [dialog, setDialog] = useState<"revert" | "restore">();
-  return <SettingsSection title="本机规则版本与回滚">
+  // Version and sync times live in 概览 → 状态; this section only holds the undo actions.
+  if (!model && !config && !status?.publicationState) return null;
+  return <SettingsSection title="撤销与恢复">
     <SettingsCard>
-      <SettingsRow label="本机版本" hint={status?.packVersion ?? "尚未应用"} />
-      <SettingsRow label="上次远端检查" hint={formatTime(status?.lastCheckedAt)} />
-      <SettingsRow label="上次拉取" hint={formatTime(status?.lastPulledAt)} />
-      <SettingsRow label="上次完整部署" hint={formatTime(status?.lastSyncedAt)} />
       {status?.publicationState && <SettingsRow label="发布状态" hint={status.publicationState === "tag-pending" ? "分支已确认，标签待补发"
         : status.publicationState === "deployment-pending" ? "本机部署尚未确认" : "已生效内容待推送"} />}
       {config && !model && <SettingsRow label="当前核心未声明支持新版规则同步" hint="升级后可在本页订阅和撤销发布。" />}

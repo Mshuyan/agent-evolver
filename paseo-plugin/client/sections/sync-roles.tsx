@@ -3,7 +3,7 @@ import { SettingsCard, SettingsRow, SettingsSection, SettingsSwitch, useToast } 
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState, type ReactNode } from "react";
 import type { z } from "zod";
-import { evolverConfigGetRpc, evolverConfigSaveRpc, evolverPushCheckRpc } from "../../shared/contracts.ts";
+import { evolverConfigGetRpc, evolverConfigSaveRpc } from "../../shared/contracts.ts";
 import {
   isLegacySyncCombination, planSyncSwitch, type rolePreviewSchema, type SyncModel, type SyncSwitch, type SyncSwitchNotice,
 } from "../../shared/sync-model.ts";
@@ -126,17 +126,6 @@ export function SyncRoleControl({ role, roles, theme, children }: {
   </SettingsSection>;
 }
 
-export function PushPermissionCheck({ disabled, theme }: { disabled: boolean; theme: Theme }) {
-  const check = useAction(useRpc(evolverPushCheckRpc));
-  return <>
-    <ActionRow label="推送权限检测" actionLabel={check.isPending ? "检测中…" : "测试权限"}
-      hint="只做 Git 推送试跑，不更新远端。检测不代表服务端一定接受正式推送。"
-      disabled={disabled || check.isPending} theme={theme} onPress={() => check.mutate({})} />
-    {check.data && <Result label={check.data.ok ? "推送检测通过" : "推送检测未通过"}
-      hint={check.data.result?.guidance ?? check.data.result?.detail} error={check.data.error} />}
-  </>;
-}
-
 export function SyncRoleDialogs({ roles, theme }: { roles: Roles; theme: Theme }) {
   if (roles.preview) return <RolePreviewDialog key={roles.preview.data.confirmation} preview={roles.preview} roles={roles} theme={theme} />;
   if (roles.generation) return <GenerationDialog generation={roles.generation} roles={roles} theme={theme} />;
@@ -163,7 +152,7 @@ function RolePreviewDialog({ preview, roles, theme }: { preview: NonNullable<Rol
   return <Confirm title="转为只订阅" note={note} theme={theme} busy={roles.busy} disabled={!choice}
     danger={choice === "overwrite"} confirmLabel={choice === "overwrite" ? "确认备份并覆盖" : "确认保留并合并"}
     onClose={roles.dismiss} onConfirm={() => { if (choice) roles.confirmPreview(choice); }}>
-    <SettingsRow label="本机生成内容" hint={data.localGeneration.commits + " 个提交 · " + data.localGeneration.reviews + " 个待审核" +
+    <SettingsRow label="本机生成内容" hint={data.localGeneration.commits + " 个提交 · " + data.localGeneration.reviews + " 个待审批" +
       (data.localGeneration.worktree ? " · 有工作树改动" : "") + (data.localGeneration.pendingPublication ? " · 有待同步内容" : "")} />
     <SettingsRow label="远端提交" hint={data.incoming?.slice(0, 12) ?? "未取得有效提交，不能覆盖"} />
     <SelectRow<"" | RoleChoice> label="处理方式" value={choice} theme={theme} disabled={roles.busy}

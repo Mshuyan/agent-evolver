@@ -151,10 +151,9 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
         <SettingsRow label="规则版本" error={error ?? status?.error}
           hint={(status?.packVersion ?? "尚未获取") +
             (status?.principleCount || status?.skillCount ? " · " + status.principleCount + " 条原则 · " + status.skillCount + " 个技能" : "")} />
-        {syncModel && <SettingsRow label="本机规则状态" hint={[["生成", syncModel.evolve.enabled], ["推送", syncModel.push.enabled],
-          ["订阅", syncModel.pull.enabled]].filter(([, enabled]) => enabled).map(([label]) => label).join(" · ") || "全关"} />}
         <SettingsRow label="上次远端检查" hint={formatTime(status?.lastCheckedAt)} />
-        <SettingsRow label="上次拉取" hint={formatTime(status?.lastPulledAt)} />
+        {/* Core records this only when a pull brought new content; a publishing host may never receive any. */}
+        <SettingsRow label="上次收到新规则" hint={status?.lastPulledAt ? formatTime(status.lastPulledAt) : "暂无"} />
         <SettingsRow label="上次完整部署" hint={formatTime(status?.lastSyncedAt) +
           (status?.deployedTargets.length ? " · " + status.deployedTargets.map(targetName).join("、") : "")} />
         <SettingsRow label="进化范围" hint={scopeLabel + (status?.projectsCount ? " · " + projects.length + "/" + status.projectsCount + " 个项目启用" : "")} />
@@ -168,14 +167,14 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
         <ButtonRow>
           <ActionButton flex variant="primary" label={evolving ? "进化中…" : "运行进化"} disabled={disabled || syncModel?.evolve.enabled === false}
             onPress={() => { setMode("daily"); setScope(undefined); setProject(""); setDryRun(false); setForce(false); setEvolveOpen(true); }} theme={theme} />
-          <ActionButton flex label={sync.isPending ? "检查中…" : "检查更新"} disabled={disabled || syncModel?.pull.enabled !== true}
+          <ActionButton flex label={sync.isPending ? "同步中…" : "同步"} disabled={disabled || syncModel?.pull.enabled !== true}
             onPress={() => sync.mutate({})} theme={theme} />
           <ActionButton flex label="查看规则" onPress={openMethodology} theme={theme} />
         </ButtonRow>
         {run?.runId && <Result label={run.pending ? "正在进化…" : run.ok ? "进化完成" : "进化未全部完成"} hint={run.summary} error={run.error} />}
         {run?.raw && !run.pending && <ActionRow label="进化详情" actionLabel="查看" onPress={() => setShowRaw(true)} theme={theme} />}
         {evolution.error && <Result label="无法读取进化状态" error={message(evolution.error)} />}
-        {sync.data?.error && <Result label="更新失败" error={sync.data.error} />}
+        {sync.data?.error && <Result label="同步失败" error={sync.data.error} />}
         {sync.data?.warnings.map((warning, i) => <SettingsRow key={i} label="提示" hint={warning} />)}
       </SettingsCard>
     </SettingsSection>

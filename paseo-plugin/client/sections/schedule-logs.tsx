@@ -16,7 +16,7 @@ const backendLabels = {
 } as const;
 
 const commandLabels: Record<RunLogEntry["command"], string> = {
-  sync: "更新",
+  sync: "同步",
   collect: "采集",
   eval: "评估",
   evolve: "进化",
@@ -26,6 +26,17 @@ const commandLabels: Record<RunLogEntry["command"], string> = {
   project: "项目",
   review: "审批",
 };
+
+// The same action name means different things per command, e.g. scheduler uninstall pauses tasks.
+const actionLabels: Partial<Record<RunLogEntry["command"], Record<string, string>>> = {
+  evolve: { daily: "日常", weekly: "每周" },
+  scheduler: { install: "启用", uninstall: "暂停", "refresh-existing": "刷新已有任务" },
+  project: { enable: "启用", disable: "停用", apply: "审批生效", rollback: "回滚", uninstall: "卸载" },
+  review: { apply: "批准生效" },
+  sync: { recovery: "恢复" },
+};
+const runTitle = (entry: RunLogEntry) => commandLabels[entry.command] +
+  (entry.action ? " · " + (actionLabels[entry.command]?.[entry.action] ?? entry.action) : "");
 
 const triggerLabels: Record<RunLogEntry["trigger"], string> = {
   scheduler: "定时",
@@ -48,7 +59,7 @@ const evolveFields: readonly ScheduleField[] = [
   { key: "weeklyEvolveCron", label: "每周进化", hint: describeCron },
 ];
 const timezoneFields: readonly ScheduleField[] = [
-  { key: "timezone", label: "时区", hint: () => "例如 Asia/Shanghai，自动进化和定时检查更新共用" },
+  { key: "timezone", label: "时区", hint: () => "例如 Asia/Shanghai，自动进化和定时同步共用" },
 ];
 
 const pick = (schedule: Schedule, fields: readonly ScheduleField[]): ScheduleDraft =>
@@ -133,7 +144,7 @@ function scheduleSection(title: string, fields: readonly ScheduleField[]) {
 
 export const EvolveScheduleSection = scheduleSection("自动进化时间", evolveFields);
 
-const fallbackLabels = { sync: "检查更新", daily: "每日进化", weekly: "每周进化" };
+const fallbackLabels = { sync: "同步", daily: "每日进化", weekly: "每周进化" };
 type FallbackControls = { enabled?: boolean; saving: boolean; save(enabled: boolean): void };
 function backendGuide(platform?: string): string {
   if (platform === "linux") return "可安装 cron，或启用 systemd 用户会话。若需注销后仍运行，请开启 linger。";
@@ -152,7 +163,7 @@ function SchedulerForm({ initial, host, cliReady, theme, fallback }: {
   const fallbackState = health?.fallbackScheduler;
   const stateText = !health?.ok ? (status.isFetching ? "检测中…" : "未知")
     : unavailable ? "本机没有可用的定时后端"
-    : health.backend === "none" ? "已暂停，自动进化和定时检查更新都不会运行"
+    : health.backend === "none" ? "已暂停，自动进化和定时同步都不会运行"
     : backendLabels[health.backend] + (health.schedulerOk ? " · 运行正常" : " · 需要检查");
 
   return <SettingsSection title="系统定时服务"
@@ -185,7 +196,7 @@ function SchedulerForm({ initial, host, cliReady, theme, fallback }: {
     </SettingsCard>
     {confirmPause && <Confirm
       title="暂停全部定时任务"
-      note="将移除系统里的自动进化和定时检查更新任务，时间设置和历史保留，之后可随时重新启用。"
+      note="将移除系统里的自动进化和定时同步任务，时间设置和历史保留，之后可随时重新启用。"
       confirmLabel="暂停"
       danger
       theme={theme}
@@ -223,7 +234,7 @@ function useRuns(host: string, commands: readonly RunLogEntry["command"][], filt
 
 function RunRow({ entry, onOpen, theme }: { entry: RunLogEntry; onOpen(): void; theme: Theme }) {
   return <ActionRow
-    label={commandLabels[entry.command] + (entry.action ? " · " + entry.action : "") + " · " + statusLabels[entry.status]}
+    label={runTitle(entry) + " · " + statusLabels[entry.status]}
     hint={formatTime(entry.startedAt) + " · " + triggerLabels[entry.trigger] + " · " + entry.summary}
     actionLabel="详情"
     onPress={onOpen} theme={theme} />;
@@ -233,7 +244,7 @@ function RunDetail({ entry, theme, onClose }: { entry: RunLogEntry; theme: Theme
   return <Modal title="运行详情" open onOpenChange={(open) => { if (!open) onClose(); }}>
     <Modal.Content>
       <SettingsCard>
-        <SettingsRow label={commandLabels[entry.command] + (entry.action ? " · " + entry.action : "")}
+        <SettingsRow label={runTitle(entry)}
           hint={statusLabels[entry.status] + " · " + triggerLabels[entry.trigger] + " · " + duration(entry.durationMs)} />
         <SettingsRow label="时间" hint={formatTime(entry.startedAt) + " → " + formatTime(entry.finishedAt)} />
         {entry.scope && <SettingsRow label="范围" hint={scopeLabels[entry.scope]} />}

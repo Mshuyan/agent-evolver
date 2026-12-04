@@ -9,13 +9,14 @@ import { CoreSection, useCoreLifecycleBusy } from "./core-lifecycle.tsx";
 import { CollectSection, ConfigUnavailable, DeploySection, ModelSection, PublishSection } from "./core-settings.tsx";
 import { RuleSettingsSection } from "./rule-settings.tsx";
 import { RuleActions, SubscriptionSettings, useSubscriptionSync } from "./rule-actions.tsx";
-import { PushPermissionCheck, SyncRoleControl, type useSyncRoles } from "./sync-roles.tsx";
+import { SyncRoleControl, type useSyncRoles } from "./sync-roles.tsx";
 import { Projects } from "./projects.tsx";
 import { EvolveScheduleSection, RecentRuns, SchedulerSection } from "./schedule-logs.tsx";
 import { ReportsSection } from "./reports.tsx";
 
-const evolveRunCommands = ["evolve", "collect", "eval", "review", "project", "scheduler"] as const;
+const evolveRunCommands = ["evolve", "collect", "eval", "review", "project"] as const;
 const applyRunCommands = ["sync", "subscribe", "rollback"] as const;
+const maintenanceRunCommands = ["scheduler"] as const;
 
 export function useEvolverPluginSettings(host: string) {
   const settings = useSettings(evolverSettings);
@@ -72,15 +73,13 @@ export function GenerationTab({ host, theme, status, config, syncModelV2, roles,
     {config && generationEnabled && <>
       <CollectSection config={config} host={host} theme={theme} />
       <ModelSection config={config} host={host} providerCatalog={providerCatalog ?? {}} theme={theme} />
-      <PublishSection config={config} host={host} theme={theme} />
       <EvolveScheduleSection host={host} cliReady={cliReady} theme={theme} />
+      <PublishSection config={config} host={host} theme={theme} />
     </>}
+    {/* Push permission is checked by 仓库访问 in 核心与维护 → 规则仓库, which tests push access while push is on. */}
+    {roles.model?.evolve.enabled && <SyncRoleControl role="push" roles={roles} theme={theme} />}
     <Projects host={host} theme={theme} cliReady={cliReady} defaultScope={status?.defaultScope} workspaces={workspaces}
       syncModelV2={syncModelV2} generationDisabled={roles.model?.evolve.enabled === false} />
-    {roles.model?.evolve.enabled && <SyncRoleControl role="push" roles={roles} theme={theme}>
-      {roles.model.push.enabled && <PushPermissionCheck key={JSON.stringify([roles.repository, config?.pack.branch])}
-        disabled={!roles.repository || roles.blocked} theme={theme} />}
-    </SyncRoleControl>}
     <ReportsSection host={host} theme={theme} coreVersion={status?.coreVersion} policy={settings.status === "ready" ? settings.values.reportNotify : undefined}
       disabled={settings.status !== "ready" || settings.saving} save={(reportNotify) => save({ reportNotify })} open={openReport} />
     <RecentRuns host={host} cliReady={cliReady} commands={evolveRunCommands} theme={theme} />
@@ -103,27 +102,26 @@ export function SubscriptionTab({ host, theme, status, config, roles, configErro
   </>;
 }
 
-function PathsSection({ status, values, disabled, theme, save }: {
-  status?: EvolverStatusResult; values: EvolverSettingsValues; disabled: boolean; theme: Theme;
+/** 核心 with the plugin's path overrides: where the core is found and where its data lives. */
+function CoreWithPaths({ host, status, coreDisabled, values, disabled, theme, save }: {
+  host: string; status?: EvolverStatusResult; coreDisabled: boolean; values: EvolverSettingsValues; disabled: boolean; theme: Theme;
   save(patch: Partial<EvolverSettingsValues>): void;
 }) {
   const [cliPath, setCliPath] = useState(values.cliPath);
   const [evolverHome, setHome] = useState(values.evolverHome);
   const custom = Boolean(values.cliPath || values.evolverHome);
   const dirty = cliPath.trim() !== values.cliPath || evolverHome.trim() !== values.evolverHome;
-  return <SettingsSection title="路径"
+  return <CoreSection host={host} status={status} disabled={coreDisabled} theme={theme}
     trailing={<SaveButton dirty={dirty} busy={false} disabled={disabled} theme={theme}
       onSave={() => save({ cliPath: cliPath.trim(), evolverHome: evolverHome.trim() })} />}>
-    <SettingsCard>
-      <SettingsRow label="数据目录" hint={status?.evolverHome ?? "未知"} />
-      <MoreOptions title="自定义路径" summary={custom ? "已自定义" : "自动查找"} defaultOpen={custom} theme={theme}>
-        <InputRow label="核心命令路径" hint="留空自动查找" initialValue={values.cliPath} onChangeText={setCliPath} disabled={disabled} theme={theme} stacked />
-        <InputRow label="数据目录" hint="留空使用默认目录" initialValue={values.evolverHome} onChangeText={setHome} disabled={disabled} theme={theme} stacked />
-        {custom && <ActionRow label="恢复自动查找" actionLabel="恢复" disabled={disabled}
-          onPress={() => save({ cliPath: "", evolverHome: "" })} theme={theme} />}
-      </MoreOptions>
-    </SettingsCard>
-  </SettingsSection>;
+    <SettingsRow label="数据目录" hint={status?.evolverHome ?? "未知"} />
+    <MoreOptions title="自定义路径" summary={custom ? "已自定义" : "自动查找"} defaultOpen={custom} theme={theme}>
+      <InputRow label="核心命令路径" hint="留空自动查找" initialValue={values.cliPath} onChangeText={setCliPath} disabled={disabled} theme={theme} stacked />
+      <InputRow label="数据目录" hint="留空使用默认目录" initialValue={values.evolverHome} onChangeText={setHome} disabled={disabled} theme={theme} stacked />
+      {custom && <ActionRow label="恢复自动查找" actionLabel="恢复" disabled={disabled}
+        onPress={() => save({ cliPath: "", evolverHome: "" })} theme={theme} />}
+    </MoreOptions>
+  </CoreSection>;
 }
 
 function SettingsUnavailable({ title, settings, theme }: {
@@ -146,21 +144,20 @@ export function MaintenanceTab({ host, theme, status, config, syncModelV2, confi
   const saving = ready ? settings.saving : false;
 
   return <>
-    <CoreSection host={host} status={status} disabled={!ready || saving} theme={theme} />
+    {ready ? <CoreWithPaths key={JSON.stringify([settings.values.cliPath, settings.values.evolverHome])} host={host} status={status}
+      coreDisabled={saving} values={settings.values} disabled={saving || lifecycleBusy} theme={theme} save={save} />
+      : <CoreSection host={host} status={status} disabled theme={theme} />}
     {status?.cliPath && (config ? <RuleSettingsSection config={config} v2={syncModelV2} host={host}
       disabled={!ready || saving || roleBusy} theme={theme} />
       : <ConfigUnavailable title="规则仓库" loading={configLoading} error={configError} refresh={refreshConfig} theme={theme} />)}
     {status?.cliPath && <SchedulerSection host={host} cliReady theme={theme}
       fallback={{ enabled: ready ? settings.values.fallbackScheduler : undefined, saving, save: (fallbackScheduler) => save({ fallbackScheduler }) }} />}
-    {ready ? <>
-      <SettingsSection title="对话 AI 工具">
-        <SettingsCard>
-          <SettingsSwitch label="让对话中的 AI 使用进化工具" hint="可登记失误、查规则、检查更新"
-            value={settings.values.injectTools} onValueChange={(injectTools) => save({ injectTools })} disabled={saving} />
-        </SettingsCard>
-      </SettingsSection>
-      <PathsSection key={JSON.stringify([settings.values.cliPath, settings.values.evolverHome])} status={status}
-        values={settings.values} disabled={saving || lifecycleBusy} theme={theme} save={save} />
-    </> : <SettingsUnavailable title="插件设置" settings={settings} theme={theme} />}
+    {ready ? <SettingsSection title="对话 AI 工具">
+      <SettingsCard>
+        <SettingsSwitch label="让对话中的 AI 使用进化工具" hint="可登记失误、查规则、同步规则"
+          value={settings.values.injectTools} onValueChange={(injectTools) => save({ injectTools })} disabled={saving} />
+      </SettingsCard>
+    </SettingsSection> : <SettingsUnavailable title="插件设置" settings={settings} theme={theme} />}
+    <RecentRuns host={host} cliReady={Boolean(status?.cliPath)} commands={maintenanceRunCommands} theme={theme} />
   </>;
 }

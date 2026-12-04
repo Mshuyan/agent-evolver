@@ -2029,7 +2029,7 @@ test("startup update check runs once with the TTL throttle, honors the shared sw
   const file = path.join(sandbox.home, "config.json");
   const config = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
   await writeFile(file, JSON.stringify({ ...config, targets: { enabled: ["claude"], syncHooks: false } }), "utf8");
-  assert.equal((await runCheck(async () => bridge)).length, 0, "the 打开软件时检查更新 switch also governs Paseo start");
+  assert.equal((await runCheck(async () => bridge)).length, 0, "the 打开软件时同步 switch also governs Paseo start");
 });
 
 test("createEvolverTools executes callbacks and returns structured errors", async () => {
@@ -2501,19 +2501,28 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
     }
   };
   const generation = stageBody("GenerationTab");
-  assertOrder(generation, ['role="evolve"', "<CollectSection", "<ModelSection", "<PublishSection", "<EvolveScheduleSection",
-    "<Projects", 'role="push"', "<PushPermissionCheck", "<ReportsSection", "<RecentRuns"]);
-  assert.match(generation, /config && generationEnabled && <>[\s\S]*?<EvolveScheduleSection[^>]*\/>\s*<\/>}/);
+  // Generation flow first (what to collect, who analyzes, when, how results apply, whether to share), then projects and results.
+  assertOrder(generation, ['role="evolve"', "<CollectSection", "<ModelSection", "<EvolveScheduleSection", "<PublishSection",
+    'role="push"', "<Projects", "<ReportsSection", "<RecentRuns"]);
+  assert.match(generation, /config && generationEnabled && <>[\s\S]*?<PublishSection[^>]*\/>\s*<\/>}/);
   assert.match(generation, /!generationEnabled && <SettingsRow label="生成已关闭，不会扫描会话或生成规则"/);
   assert.match(generation, /\n    <Projects[\s\S]*?generationDisabled=\{roles\.model\?\.evolve\.enabled === false\}/);
   assert.match(generation, /\{roles\.model\?\.evolve\.enabled && <SyncRoleControl role="push"/);
-  assert.match(generation, /\{roles\.model\.push\.enabled && <PushPermissionCheck/);
+  // 仓库访问 in the repository box already checks push permission while push is on; no second check here.
+  assert.doesNotMatch(generation + syncRoles, /PushPermissionCheck|evolverPushCheckRpc/);
+  assert.doesNotMatch(generation, /"scheduler"/);
   const subscription = stageBody("SubscriptionTab");
   assertOrder(subscription, ['role="pull"', "<SubscriptionSettings", "<RuleActions", "<DeploySection", "<RecentRuns"]);
   assert.match(subscription, /config && model\?\.pull\.enabled && <SubscriptionSettings/);
   assert.doesNotMatch(subscription, /<RuleSettingsSection\b|<UpdateScheduleSection\b/);
   const maintenance = stageBody("MaintenanceTab");
-  assertOrder(maintenance, ["<CoreSection", "<RuleSettingsSection", "<SchedulerSection", 'title="对话 AI 工具"', "<PathsSection"]);
+  // Paths belong to the core: they sit in the 核心 card, and scheduler runs are listed with the scheduler.
+  assertOrder(maintenance, ["<CoreWithPaths", "<RuleSettingsSection", "<SchedulerSection", 'title="对话 AI 工具"', "<RecentRuns"]);
+  assert.match(settings, /const maintenanceRunCommands = \["scheduler"\] as const;/);
+  assert.match(settings, /function CoreWithPaths[\s\S]*?<CoreSection[\s\S]*?trailing=\{<SaveButton[\s\S]*?title="自定义路径"[\s\S]*?<\/CoreSection>/);
+  assert.doesNotMatch(settings, /PathsSection/);
+  assert.doesNotMatch(controls, /自动升级来源/);
+  assert.match(controls, /<SettingsSection title="核心" trailing=\{trailing\}>[\s\S]*?label="位置"[^\n]*\n\s*\{children\}/);
   assert.doesNotMatch(maintenance + ruleSettings, /<SyncRoleControl\b|<SubscriptionSettings\b/);
   assert.match(ruleSettings, /title="规则仓库"[\s\S]*?<SettingsCard>[\s\S]*?label="仓库地址"[\s\S]*?label="仓库分支"[\s\S]*?<RepositoryCredentials[\s\S]*?<\/SettingsCard>/);
   assert.doesNotMatch(ruleCredentials, /<SettingsSection\b|<SettingsCard\b/);
@@ -2537,7 +2546,20 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
   assert.equal(schedule.match(/action: "uninstall"/g)?.length, 1, "only the maintenance switch pauses scheduled tasks");
   // Saving cannot wake stopped tasks or create missing ones.
   assert.match(schedule, /save: \(\) => saveConfig\.mutate\(\{ patch: \{ schedule: trimmed \} \}\)/);
-  assert.match(ruleActions, /label="打开软件时检查更新"/);
+  assert.match(ruleActions, /label="打开软件时同步"/);
+  // Version and sync times live in 概览 only; the undo section holds just the undo actions.
+  assert.match(ruleActions, /title="撤销与恢复"/);
+  assert.doesNotMatch(ruleActions, /label="(本机版本|上次远端检查|上次拉取|上次完整部署)"/);
+  // Core records lastPulledAt only when a pull brings new content, so the label says exactly that.
+  assert.match(overview, /label="上次收到新规则" hint=\{status\?\.lastPulledAt \? formatTime\(status\.lastPulledAt\) : "暂无"\}/);
+  assert.doesNotMatch(overview, /本机规则状态|检查更新/);
+  // One name per concept across the UI.
+  for (const source of [overview, ruleActions, schedule, core, projects, syncRoles]) {
+    assert.doesNotMatch(source, /检查更新|审核/);
+  }
+  // Run titles show Chinese action names, per command.
+  assert.match(schedule, /scheduler: \{ install: "启用", uninstall: "暂停", "refresh-existing": "刷新已有任务" \}/);
+  assert.match(schedule, /actionLabels\[entry\.command\]\?\.\[entry\.action\] \?\? entry\.action/);
   assert.match(ruleActions, /config\.pack\.syncTtlHours/);
   assert.match(ruleActions, /label="立即同步"[\s\S]*?sync\.mutate\(\{\}\)/);
   assert.match(core, /targets\.includes\("claude"\) && <SelectRow<ClaudeMode> label="Claude Code 写入位置"/);
@@ -3148,7 +3170,7 @@ test("Task B displays report entry points and removes machine retros from the cl
   assert.match(overview!, /title="最新进化报告"/);
   assert.doesNotMatch(overview!, /核心有新版本/);
   assert.doesNotMatch(reports!, /refetchInterval/);
-  assert.match(workflow!, /<EvolveScheduleSection[^\n]*\s*<\/>}\s*<Projects[\s\S]*?<\/SyncRoleControl>}\s*<ReportsSection/);
+  assert.match(workflow!, /<PublishSection[^\n]*\s*<\/>}[\s\S]*?<SyncRoleControl role="push"[^\n]*\/>}\s*<Projects[\s\S]*?\/>\s*<ReportsSection/);
   assert.match(reports!, /<SettingsSection title="进化报告">\s*<SettingsCard>\s*<SelectRow(?:<Policy>)? label="新报告通知"/);
   assert.doesNotMatch(reports!, /<SettingsSection title="进化报告"\s+trailing=/);
   assert.match(reports!, /label: "仅重要结果"/);

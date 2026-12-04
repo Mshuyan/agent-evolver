@@ -27,7 +27,7 @@ const realClock: Clock = {
 const maxDelay = 2_147_483_647;
 const interval = 60_000;
 const tasks = ["sync", "daily", "weekly"] as const;
-const labels = { sync: "检查更新", daily: "每日进化", weekly: "每周进化" };
+const labels = { sync: "同步", daily: "每日进化", weekly: "每周进化" };
 const scheduleKey = { sync: "syncCron", daily: "dailyEvolveCron", weekly: "weeklyEvolveCron" } as const;
 const sourceKey = (config: FallbackConfig) => JSON.stringify([config.identity, config.schedule?.timezone,
   ...tasks.map((task) => !config.tasks || config.tasks.includes(task)

@@ -13,7 +13,7 @@ type Entry = z.infer<
 >;
 type ReviewSelection = { path: string; digest: string };
 type Dialog = { kind: "detail" | "rollback" | "restore" | "uninstall"; project: Entry };
-const modes = [{ value: "review", label: "我审批后生效" }, { value: "auto", label: "自动生效" }] as const;
+const modes = [{ value: "review", label: "审批后生效" }, { value: "auto", label: "自动生效" }] as const;
 type PublishMode = typeof modes[number]["value"];
 
 export function Projects({ host, theme, cliReady, defaultScope, workspaces, syncModelV2, generationDisabled }: {

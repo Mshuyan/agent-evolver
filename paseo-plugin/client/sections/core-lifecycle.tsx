@@ -1,7 +1,7 @@
 import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   evolverCoreInstallRpc, evolverCoreUninstallRpc, evolverDoctorRpc, type EvolverCoreInstallResult, type EvolverStatusResult,
 } from "../../shared/contracts.ts";
@@ -47,7 +47,7 @@ function InstallDialog({ mode, evolverHome, busy, theme, onClose, onConfirm }: {
     busy={busy}
     onClose={onClose}
     onConfirm={() => onConfirm(mode === "setup" ? { installScheduler } : {})}>
-    {mode === "setup" && <SettingsSwitch label="启用定时任务" hint="按计划自动进化和检查规则更新，之后可在「核心与维护」暂停"
+    {mode === "setup" && <SettingsSwitch label="启用定时任务" hint="按计划自动进化和同步规则，之后可在「核心与维护」暂停"
       value={installScheduler} onValueChange={setInstallScheduler} disabled={busy} />}
   </Confirm>;
 }
@@ -89,9 +89,11 @@ export function CoreInstallPrompt({ host, status, disabled, theme }: {
   </>;
 }
 
-/** The core's whole lifecycle in one place: version, install/upgrade, health check, uninstall. */
-export function CoreSection({ host, status, disabled, theme }: {
+/** The core's whole lifecycle in one place: version, location, install/upgrade, health check, uninstall. */
+export function CoreSection({ host, status, disabled, theme, trailing, children }: {
   host: string; status?: EvolverStatusResult; disabled?: boolean; theme: Theme;
+  /** Path settings of the plugin, shown under the location with their save action in the header. */
+  trailing?: ReactNode; children?: ReactNode;
 }) {
   const [installOpen, setInstallOpen] = useState(false);
   const [uninstallOpen, setUninstallOpen] = useState(false);
@@ -112,11 +114,11 @@ export function CoreSection({ host, status, disabled, theme }: {
       : newer ? "（比插件 " + pluginVersion + " 新）" : "")
     : "未安装";
 
-  return <SettingsSection title="核心">
+  return <SettingsSection title="核心" trailing={trailing}>
     <SettingsCard>
       <SettingsRow label="核心版本" hint={versionText} error={status?.error} />
-      <SettingsRow label="自动升级来源" hint="只从 agent-evolver 官方仓库获取与当前插件要求版本匹配的发布标签。" />
       {installed && <SettingsRow label="位置" hint={status?.cliPath ?? undefined} />}
+      {children}
       <ButtonRow>
         <ActionButton flex variant={mode === "reinstall" ? "secondary" : "primary"}
           label={install.isPending ? "安装中…" : mode === "setup" ? "安装" : mode === "upgrade" ? "升级" : "重新安装"}
