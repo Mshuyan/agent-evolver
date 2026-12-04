@@ -599,6 +599,13 @@ for (const [host, adapter, command] of [
 ] as const) {
   test(`${host} config auto-decides a first connection and a fork through its restricted CLI`, async (t) => {
     const f = fixture(t);
+    const previousRelDir = process.env.ANTIGRAVITY_CONFIG_REL_DIR;
+    delete process.env.ANTIGRAVITY_CONFIG_REL_DIR;
+    t.mock.method(os, "homedir", () => f.home);
+    t.after(() => {
+      if (previousRelDir === undefined) delete process.env.ANTIGRAVITY_CONFIG_REL_DIR;
+      else process.env.ANTIGRAVITY_CONFIG_REL_DIR = previousRelDir;
+    });
     const remote = f.setup("first", "Remote independent note");
     const seed = path.join(f.root, "first");
     const note = "semantic-rules.md";

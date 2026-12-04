@@ -12,7 +12,11 @@ export const oldRoot = path.join(fixture, "old-core");
 const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const pin = readJson(path.join(fixture, "provenance.json"));
 const run = (command, args, cwd) => execFileSync(command, args, { cwd, windowsHide: true, encoding: "utf8" }).trim();
-const sha256 = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+const sha256 = (file) => {
+  const raw = fs.readFileSync(file);
+  const content = raw.includes(0) ? raw : Buffer.from(raw.toString("utf8").replaceAll("\r\n", "\n"), "utf8");
+  return createHash("sha256").update(content).digest("hex");
+};
 
 function treeDigest(root) {
   const files = fs.readdirSync(root, { recursive: true, withFileTypes: true })
@@ -52,7 +56,7 @@ function build() {
     const archive = path.join(temp, "source.tar");
     const source = path.join(temp, "source");
     fs.mkdirSync(source);
-    run("git", ["archive", "--format=tar", `--output=${archive}`, pin.commit], repo);
+    run("git", ["-c", "core.autocrlf=false", "archive", "--format=tar", `--output=${archive}`, pin.commit], repo);
     run("tar", ["-xf", archive, "-C", source], temp);
     const dependencies = readJson(path.join(source, "package-lock.json")).packages;
     const installed = readJson(path.join(repo, "node_modules/.package-lock.json")).packages;
@@ -63,7 +67,7 @@ function build() {
       assert.equal(readJson(path.join(from, "package.json")).version, locked.version);
       fs.cpSync(from, path.join(source, name), { recursive: true });
     }
-    run(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json"], source);
+    run(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.json", "--newLine", "lf"], source);
     assert.equal(run(process.execPath, ["dist/cli.js", "--version"], source), pin.tag.slice(1));
     const hashes = fingerprints(source);
     assert.deepEqual(hashes, pin.fingerprints, "Rebuild differs from the pinned output");

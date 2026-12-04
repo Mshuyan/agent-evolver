@@ -53,6 +53,8 @@ const EVOLVER_HOME = ${JSON.stringify(opts.evolverHome)};
 ${homeDirLine}
 const TTL_MS = ${ttlMs};
 
+if (process.env.AGENT_EVOLVER_RULE_DECISION === "1") { ${opts.printJsonAck ? 'process.stdout.write("{}\\n"); ' : ""}process.exit(0); }
+
 function isStale() {
   try {
     if (!fs.existsSync(SYNC_STATE_FILE)) return true;
@@ -224,6 +226,27 @@ export function antigravityHookPresent(pluginDir: string): boolean {
   if (!result.ok) return false;
   const entries = asRecord(result.value?.[ANTIGRAVITY_HOOK_MARKER])?.SessionStart;
   return Array.isArray(entries) && entries.some((entry) => isHookCommandFor(asRecord(entry)?.command, script));
+}
+
+export function isManagedAntigravityHooksOnly(pluginDir: string, parsed: Record<string, unknown>): boolean {
+  const scriptPath = path.join(pluginDir, "session-start-sync.mjs");
+  const resolvedScript = path.resolve(scriptPath);
+  const scriptStat = fs.lstatSync(scriptPath, { throwIfNoEntry: false });
+  const hasSafeScript = Boolean(scriptStat && scriptStat.isFile() && !scriptStat.isSymbolicLink());
+  for (const [name, value] of Object.entries(parsed)) {
+    const group = asRecord(value);
+    if (!group) return false;
+    if (group.enabled === false) continue;
+    if (name !== ANTIGRAVITY_HOOK_MARKER) return false;
+    if (Object.keys(group).some((key) => key !== "enabled" && key !== "SessionStart")) return false;
+    if (!Array.isArray(group.SessionStart)) return false;
+    for (const item of group.SessionStart) {
+      const entry = asRecord(item);
+      if (!entry || (entry.type !== undefined && entry.type !== "command")) return false;
+      if (!hasSafeScript || !isHookCommandFor(entry.command, resolvedScript)) return false;
+    }
+  }
+  return true;
 }
 
 function isHookCommandFor(command: unknown, expected: string): boolean {

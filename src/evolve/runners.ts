@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolvePaths, type EvolverPaths } from "../paths.js";
+import { isManagedAntigravityHooksOnly } from "../sync/hooks.js";
 import type { EvolverConfig, ReviewerFeedback, RunnerSpec } from "../types.js";
 import { execCliSync } from "../utils/proc.js";
 import { runnerProcessError } from "./runner-diagnostics.js";
@@ -39,17 +40,84 @@ export function supportsRuleDecisions(spec: RunnerSpec): boolean {
   return ["openai-compatible", "mock", "codex-cli", "antigravity-cli", "claude-cli"].includes(spec.adapter);
 }
 
-function hasAgyExecutableCustomizations(paths: EvolverPaths): boolean {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+type OptionalJsonResult = { kind: "missing" } | { kind: "empty" } | { kind: "unsafe" } | { kind: "json"; value: unknown };
+
+function readOptionalJsonFile(file: string): OptionalJsonResult {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return { kind: "missing" };
+  if (stat.isSymbolicLink() || !stat.isFile()) return { kind: "unsafe" };
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch {
+    return { kind: "unsafe" };
+  }
+  if (raw.trim() === "") return { kind: "empty" };
+  try {
+    return { kind: "json", value: JSON.parse(raw) };
+  } catch {
+    return { kind: "unsafe" };
+  }
+}
+
+function hasExecutableHooksFile(file: string, managedPluginDir?: string): boolean {
+  const result = readOptionalJsonFile(file);
+  if (result.kind === "missing" || result.kind === "empty") return false;
+  if (result.kind === "unsafe" || !isPlainObject(result.value)) return true;
+  if (managedPluginDir && isManagedAntigravityHooksOnly(managedPluginDir, result.value)) return false;
+  for (const value of Object.values(result.value)) {
+    if (!isPlainObject(value) || value.enabled !== false) return true;
+  }
+  return false;
+}
+
+function hasConfiguredMcpFile(file: string): boolean {
+  const result = readOptionalJsonFile(file);
+  if (result.kind === "missing" || result.kind === "empty") return false;
+  if (result.kind === "unsafe" || !isPlainObject(result.value)) return true;
+  if (Object.keys(result.value).some((key) => key !== "mcpServers")) return true;
+  const servers = result.value.mcpServers;
+  return !(servers === undefined || (isPlainObject(servers) && Object.keys(servers).length === 0));
+}
+
+function hasConfiguredPluginsManifest(file: string): boolean {
+  const result = readOptionalJsonFile(file);
+  if (result.kind === "missing" || result.kind === "empty") return false;
+  if (result.kind === "unsafe") return true;
+  if (Array.isArray(result.value)) return result.value.length > 0;
+  if (!isPlainObject(result.value)) return true;
+  const keys = Object.keys(result.value);
+  if (keys.length === 0) return false;
+  return !(keys.length === 1 && keys[0] === "plugins" && Array.isArray(result.value.plugins) && result.value.plugins.length === 0);
+}
+
+export function hasAgyExecutableCustomizations(paths: EvolverPaths): boolean {
   // Session permission settings do not disable startup hooks or plugin code.
   // Do not modify or copy the user's configuration or authentication material.
   if (process.env.ANTIGRAVITY_CONFIG_REL_DIR) return true;
   return [...new Set([paths.homeDir, os.homedir()])].some((home) => {
     const config = path.join(home, ".gemini", "config");
-    if (["hooks.json", "mcp_config.json"].some((file) =>
-      fs.lstatSync(path.join(config, file), { throwIfNoEntry: false }))) return true;
+    const configStat = fs.lstatSync(config, { throwIfNoEntry: false });
+    if (!configStat) return false;
+    if (configStat.isSymbolicLink() || !configStat.isDirectory()) return true;
+    if (hasExecutableHooksFile(path.join(config, "hooks.json"))) return true;
+    if (hasConfiguredMcpFile(path.join(config, "mcp_config.json"))) return true;
+    if (hasConfiguredPluginsManifest(path.join(config, "plugins.json"))) return true;
     const plugins = path.join(config, "plugins");
-    const entries = fs.lstatSync(plugins, { throwIfNoEntry: false });
-    return Boolean(entries && (!entries.isDirectory() || fs.readdirSync(plugins).length));
+    const pluginsStat = fs.lstatSync(plugins, { throwIfNoEntry: false });
+    if (!pluginsStat) return false;
+    if (pluginsStat.isSymbolicLink() || !pluginsStat.isDirectory()) return true;
+    return fs.readdirSync(plugins, { withFileTypes: true }).some((entry) => {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) return true;
+      const pluginDir = path.join(plugins, entry.name);
+      return hasConfiguredMcpFile(path.join(pluginDir, "mcp_config.json")) ||
+        hasExecutableHooksFile(path.join(pluginDir, "hooks", "hooks.json")) ||
+        hasExecutableHooksFile(path.join(pluginDir, "hooks.json"), entry.name === "agent-methodology" ? pluginDir : undefined);
+    });
   });
 }
 
@@ -139,6 +207,7 @@ export async function invokeRunner(
       const invocation = buildRunnerCliInvocation(spec, prompt, cwd, opts?.ignoreCodexUserConfig, opts?.ruleDecision)!;
       return (opts?.execCli ?? execCliSync)(invocation.command, invocation.args, {
         cwd,
+        ...(opts?.ruleDecision ? { env: { ...process.env, AGENT_EVOLVER_RULE_DECISION: "1" } } : {}),
         stdio: ["pipe", "pipe", "pipe"],
         timeout: timeoutMs,
         maxBuffer: 16 * 1024 * 1024,
