@@ -14,7 +14,11 @@ function isolatedSandbox(t: TestContext, prefix: string) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const previousRelDir = process.env.ANTIGRAVITY_CONFIG_REL_DIR;
   delete process.env.ANTIGRAVITY_CONFIG_REL_DIR;
-  t.mock.method(os, "homedir", () => root);
+  // Hide the real ~/.gemini/config with an empty host home that differs from paths.homeDir (root).
+  // Equal homes would make isSandboxedHome() false and allow real scheduler calls.
+  const hostHome = path.join(root, "host-home");
+  fs.mkdirSync(hostHome, { recursive: true });
+  t.mock.method(os, "homedir", () => hostHome);
   t.after(() => {
     if (previousRelDir === undefined) delete process.env.ANTIGRAVITY_CONFIG_REL_DIR;
     else process.env.ANTIGRAVITY_CONFIG_REL_DIR = previousRelDir;

@@ -9,6 +9,7 @@ import { runDoctor } from "../dist/commands/doctor.js";
 import { resolvePaths } from "../dist/paths.js";
 import { connectRuleSource, syncWithReconciliation } from "../dist/sync/syncer.js";
 import { reconcilePackLocked, withPackReconcileLock } from "../dist/sync/reconcile.js";
+import { isSandboxedHome } from "../dist/sync/scheduler.js";
 import { carryAppliedRuleChange, publishAppliedRuleChangeLocked, recordAppliedRuleChange } from "../dist/sync/rule-publication.js";
 import { gitClone, gitExportRefToDir, gitFetchAndPull, gitHasUntrackedFiles, gitIndexTreeOid, gitLsTrackedFiles, gitReadBlob, runGit } from "../dist/utils/git.js";
 import type { EvolverConfig } from "../dist/types.js";
@@ -601,7 +602,11 @@ for (const [host, adapter, command] of [
     const f = fixture(t);
     const previousRelDir = process.env.ANTIGRAVITY_CONFIG_REL_DIR;
     delete process.env.ANTIGRAVITY_CONFIG_REL_DIR;
-    t.mock.method(os, "homedir", () => f.home);
+    // Hide the real ~/.gemini/config with an empty host home that differs from paths.homeDir.
+    // Equal homes would make isSandboxedHome() false and let connection retries touch real schedulers.
+    const hostHome = path.join(f.root, "host-home");
+    fs.mkdirSync(hostHome, { recursive: true });
+    t.mock.method(os, "homedir", () => hostHome);
     t.after(() => {
       if (previousRelDir === undefined) delete process.env.ANTIGRAVITY_CONFIG_REL_DIR;
       else process.env.ANTIGRAVITY_CONFIG_REL_DIR = previousRelDir;
@@ -624,6 +629,7 @@ for (const [host, adapter, command] of [
     fs.cpSync(starter, f.local, { recursive: true });
     fs.writeFileSync(path.join(f.local, note), "Local independently authored policy\n");
     const paths = resolvePaths({ homeDir: f.home, evolverHome: f.data });
+    assert.equal(isSandboxedHome(paths), true, "fixture must never reach the host scheduler");
     let calls = 0;
     let reachable = host !== "Windows";
     const failed: string[] = [];
