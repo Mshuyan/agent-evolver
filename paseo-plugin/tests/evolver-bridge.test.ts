@@ -2524,7 +2524,9 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
   assert.match(syncRoles, /value=\{model\[role\]\.enabled\}/);
   assert.match(syncRoles, /const saved = result\.config;[\s\S]*?cache\.setQueryData/);
   assert.match(syncRoles, /legacy && repository && <ActionRow[^>]*actionLabel="开启推送"/);
-  assert.match(syncRoles, /missing && <ActionRow[\s\S]*?onPress=\{openMaintenance\}/);
+  // A missing repository is explained in the switch hint; no jump button to 核心与维护.
+  assert.match(syncRoles, /missing && repositoryHint/);
+  assert.doesNotMatch(syncRoles, /前往核心|openMaintenance/);
   assert.doesNotMatch(syncRoles, /<SaveButton\b|checkOnOpen|syncCron/);
   assert.match(schedule, /scheduleSection\("自动进化时间", evolveFields\)/);
   assert.match(ruleActions, /label="同步频率"/);

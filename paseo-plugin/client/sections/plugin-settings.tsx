@@ -65,7 +65,7 @@ export function GenerationTab({ host, theme, status, config, syncModelV2, roles,
   // Older cores don't report a generation switch. Keep their existing evolution settings available.
   const generationEnabled = roles.model?.evolve.enabled ?? Boolean(config);
   return <>
-    {roles.model && <SyncRoleControl role="evolve" roles={roles} theme={theme} openMaintenance={openMaintenance}>
+    {roles.model && <SyncRoleControl role="evolve" roles={roles} theme={theme}>
       {!generationEnabled && <SettingsRow label="生成已关闭，不会扫描会话或生成规则" />}
     </SyncRoleControl>}
     {!config && <ConfigUnavailable title="规则生成" loading={configLoading} error={configError} refresh={refreshConfig} theme={theme} />}
@@ -77,7 +77,7 @@ export function GenerationTab({ host, theme, status, config, syncModelV2, roles,
     </>}
     <Projects host={host} theme={theme} cliReady={cliReady} defaultScope={status?.defaultScope} workspaces={workspaces}
       syncModelV2={syncModelV2} generationDisabled={roles.model?.evolve.enabled === false} />
-    {roles.model?.evolve.enabled && <SyncRoleControl role="push" roles={roles} theme={theme} openMaintenance={openMaintenance}>
+    {roles.model?.evolve.enabled && <SyncRoleControl role="push" roles={roles} theme={theme}>
       {roles.model.push.enabled && <PushPermissionCheck key={JSON.stringify([roles.repository, config?.pack.branch])}
         disabled={!roles.repository || roles.blocked} theme={theme} />}
     </SyncRoleControl>}
@@ -93,7 +93,7 @@ export function SubscriptionTab({ host, theme, status, config, roles, configErro
   const sync = useSubscriptionSync(host);
   if (!cliReady) return <NeedsCore title="订阅与应用" onOpenMaintenance={openMaintenance} theme={theme} />;
   return <>
-    <SyncRoleControl role="pull" roles={roles} theme={theme} openMaintenance={openMaintenance} />
+    <SyncRoleControl role="pull" roles={roles} theme={theme} />
     {config && model?.pull.enabled && <SubscriptionSettings key={JSON.stringify([config.schedule.syncCron, model.pull.checkOnOpen])}
       config={config} model={model} host={host} disabled={!roles.repository || roles.blocked} theme={theme} sync={sync} />}
     <RuleActions config={config} status={status} model={model} host={host} disabled={roles.blocked || sync.isPending} theme={theme} />

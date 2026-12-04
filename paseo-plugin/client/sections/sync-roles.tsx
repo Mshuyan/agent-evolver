@@ -105,8 +105,8 @@ const hints = {
   push: "共享本机已生效的规则。推送前会先拉取并合并。",
 };
 
-export function SyncRoleControl({ role, roles, theme, openMaintenance, children }: {
-  role: SyncSwitch; roles: Roles; theme: Theme; openMaintenance(): void; children?: ReactNode;
+export function SyncRoleControl({ role, roles, theme, children }: {
+  role: SyncSwitch; roles: Roles; theme: Theme; children?: ReactNode;
 }) {
   const { model, repository } = roles;
   if (!model) return null;
@@ -116,11 +116,9 @@ export function SyncRoleControl({ role, roles, theme, openMaintenance, children 
   return <SettingsSection title={titles[role]}>
     <SettingsCard>
       <SettingsSwitch label={labels[role]} value={model[role].enabled}
-        hint={legacy ? legacyHint : missing ? repositoryHint
+        hint={legacy || missing ? [legacy && legacyHint, missing && repositoryHint].filter(Boolean).join("；")
           : next.kind === "blocked" && next.reason === "requires-push" ? generationHint : hints[role]}
         disabled={roles.blocked || next.kind === "blocked"} onValueChange={(enabled) => roles.change(role, enabled)} />
-      {missing && <ActionRow label={legacy ? repositoryHint : "规则仓库"} actionLabel="前往核心与维护" theme={theme}
-        onPress={openMaintenance} />}
       {legacy && repository && <ActionRow label="改为共享进化" actionLabel="开启推送" disabled={roles.blocked} theme={theme}
         onPress={() => roles.change("push", true)} />}
       {children}
