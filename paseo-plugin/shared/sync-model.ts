@@ -25,7 +25,8 @@ export function planSyncSwitch(model: SyncModel, key: SyncSwitch, enabled: boole
     evolve: { enabled: generate }, pull: { ...pull, enabled: subscribe }, push: { enabled: publish },
   });
   if (model[key].enabled === enabled) return { kind: "unchanged" };
-  if (key !== "evolve" && !hasRepository) return { kind: "blocked", reason: "no-repository" };
+  // Core requires a repository only while subscription is on, so turning a switch off is never blocked.
+  if (key !== "evolve" && enabled && !hasRepository) return { kind: "blocked", reason: "no-repository" };
   if (key === "evolve") {
     if (enabled && pull.enabled) return {
       kind: "choose-generation", shared: hasRepository ? next(true, true, true) : null, local: next(true, false, false),

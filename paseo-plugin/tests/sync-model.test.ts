@@ -115,9 +115,16 @@ test("disabling subscription also disables push when shared, with a notice", () 
   assert.deepEqual(planSyncSwitch(model(false, true, false), "pull", false, true), {
     kind: "save", model: model(false, false, false), notice: undefined,
   });
-  for (const key of ["push", "pull"] as const) {
-    assert.deepEqual(planSyncSwitch(model(true, true, true), key, false, false), { kind: "blocked", reason: "no-repository" });
-  }
+  // Without a repository, turning a switch off is still allowed (core requires a repository only while pull is on).
+  assert.deepEqual(planSyncSwitch(model(true, true, true), "push", false, false), {
+    kind: "save", model: model(true, false, false), notice: "push-off",
+  });
+  assert.deepEqual(planSyncSwitch(model(true, true, true), "pull", false, false), {
+    kind: "save", model: model(true, false, false), notice: "pull-off",
+  });
+  assert.deepEqual(planSyncSwitch(model(false, true, false), "pull", false, false), {
+    kind: "save", model: model(false, false, false), notice: undefined,
+  });
 });
 
 test("the legacy combination is reported without rewriting and can be fixed either way", () => {
