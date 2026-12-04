@@ -36,7 +36,7 @@ import {
 } from "./manifest.js";
 
 import { fingerprintPackTree, fingerprintReviewBundle, reviewArtifactStem, sha256 } from "./review-content.js";
-import { reversePackTree, singleRevertedVersion } from "./forward-revert.js";
+import { ForwardRevertValidationError, reversePackTree, singleRevertedVersion, type InverseChoices } from "./forward-revert.js";
 export { fingerprintPackTree } from "./review-content.js";
 
 export function assertPublishBranch(packDir: string, branch?: string): void {
@@ -59,6 +59,8 @@ export interface PublishOptions {
   branch?: string;
   remote?: string | null;
   ownedPaths?: string[];
+  /** v2 commits locally; only a confirmed remote publication gets a public tag. */
+  deferTag?: boolean;
 }
 
 export interface PublishResult {
@@ -67,6 +69,41 @@ export interface PublishResult {
   committed: boolean;
   pushed: boolean;
   lint: LintResult;
+}
+
+const LOCAL_RELEASES = "refs/agent-evolver/local-releases/";
+
+function localReleaseRef(tag: string): string {
+  if (!/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error("Invalid local publication version");
+  return LOCAL_RELEASES + tag;
+}
+
+function localReleaseCommit(packDir: string, tag: string): string | undefined {
+  try { return runGit(["rev-parse", "--verify", localReleaseRef(tag) + "^{commit}"], { cwd: packDir }); }
+  catch { return undefined; }
+}
+
+export function selectRuleReleaseCommit(packDir: string, tag: string, preferLocal?: boolean, expected?: string): string | undefined {
+  const name = tag.startsWith("v") ? tag : "v" + tag;
+  if (!/^v\d+\.\d+\.\d+$/.test(name)) return undefined;
+  const local = localReleaseCommit(packDir, name);
+  const publicTag = [tag, name, name.slice(1)].find((candidate) => gitTagExists(packDir, candidate));
+  const published = publicTag && taggedCommit(packDir, publicTag);
+  // Retry the exact previously selected publication. A private ref sharing the
+  // version number with an immutable public tag must not change that selection.
+  if (expected) return expected === local || expected === published ? expected : undefined;
+  return preferLocal ? local ?? published : published ?? local;
+}
+
+function knownReleaseTags(packDir: string, remoteReleases?: ReadonlyMap<string, string>): string[] {
+  const tags = [...new Set([...gitListSemverTags(packDir), ...(remoteReleases?.keys() ?? [])])];
+  const labels = new Set(tags.map((tag) => tag.replace(/^v/, "")));
+  const local = runGit(["for-each-ref", "--format=%(refname)", LOCAL_RELEASES], { cwd: packDir });
+  for (const ref of local.split("\n")) {
+    const tag = ref.slice(LOCAL_RELEASES.length);
+    if (/^v\d+\.\d+\.\d+$/.test(tag) && !labels.has(tag.slice(1))) tags.push(tag);
+  }
+  return tags.sort(compareSemverStrings);
 }
 
 export function publishPackChanges(
@@ -91,7 +128,7 @@ export function publishPackChanges(
     // Idempotent release: when the version tag already exists, never create a
     // redundant commit or move the existing tag to a different commit.
     assertPublishBranch(packDir, opts.branch ?? (opts.autoGitPush ? "main" : undefined));
-    if (gitTagExists(packDir, tag)) {
+    if (!opts.deferTag && gitTagExists(packDir, tag)) {
       if (gitIndexTreeOid(packDir, packDir, opts.ownedPaths) !== gitTreeOid(packDir, "refs/tags/" + tag)) {
         throw new Error("Refusing idempotent publish: existing tag " + tag + " differs from the live pack content");
       }
@@ -108,9 +145,10 @@ export function publishPackChanges(
         gitCommitAll(packDir, message);
         committed = true;
       }
-      gitTag(packDir, tag, `Methodology pack ${tag}`);
+      if (opts.deferTag) runGit(["update-ref", localReleaseRef(tag), "HEAD"], { cwd: packDir });
+      else gitTag(packDir, tag, `Methodology pack ${tag}`);
     }
-    if (opts.autoGitPush) pushed = gitPush(packDir, opts.branch ?? "main", tag, opts.remote);
+    if (opts.autoGitPush && !opts.deferTag) pushed = gitPush(packDir, opts.branch ?? "main", tag, opts.remote);
   }
 
   return {
@@ -131,6 +169,12 @@ export interface RollbackOptions {
   autoGitCommitTag?: boolean;
   autoGitPush?: boolean;
   deferPush?: boolean;
+  deferTag?: boolean;
+  preferLocalRelease?: boolean;
+  inverseChoices?: InverseChoices;
+  expectedRevertCommit?: string;
+  /** Read-only view of reachable tags from the configured remote for --to. */
+  remoteReleases?: ReadonlyMap<string, string>;
   extraDenylist?: string[];
   /** Allow rolling "forward" to a tag newer than the current version. */
   force?: boolean;
@@ -174,16 +218,22 @@ function ancestorOf(packDir: string, parent: string, child: string): boolean {
   }
 }
 
-export function previewPackRollback(packDir: string, toTag: string): {
+export function previewPackRollback(packDir: string, toTag: string, remoteReleases?: ReadonlyMap<string, string>): {
   head: string; target: string; releases: string[]; confirmation: string;
 } {
-  const tags = gitListSemverTags(packDir);
+  const tags = knownReleaseTags(packDir, remoteReleases);
   const target = normalizeRollbackTarget(toTag, tags);
   if (!target || !tags.includes(target)) throw new Error("Requested rollback tag does not exist");
   const head = runGit(["rev-parse", "HEAD"], { cwd: packDir });
-  const releases = tags.filter((tag) => compareSemverStrings(tag, target) > 0 &&
-    ancestorOf(packDir, taggedCommit(packDir, tag), head));
-  const confirmation = sha256(JSON.stringify([head, [target, ...releases].map((tag) => [tag, taggedCommit(packDir, tag)])]));
+  const targetCommit = remoteReleases?.get(target) ?? selectRuleReleaseCommit(packDir, target);
+  if (!targetCommit || !ancestorOf(packDir, targetCommit, head)) throw new Error("Target rollback release is not in the current pack history");
+  const affected = tags.flatMap((tag) => {
+    if (compareSemverStrings(tag, target) <= 0) return [];
+    const commit = remoteReleases?.get(tag) ?? selectRuleReleaseCommit(packDir, tag);
+    return commit && ancestorOf(packDir, commit, head) ? [[tag, commit] as const] : [];
+  });
+  const releases = affected.map(([tag]) => tag);
+  const confirmation = sha256(JSON.stringify([head, [[target, targetCommit], ...affected]]));
   return { head, target, releases, confirmation };
 }
 
@@ -240,7 +290,7 @@ export function publishStagedPack(packDir: string, stagingDir: string, opts: Pub
   const tag = "v" + readManifest(stagingDir).packVersion;
   const result = withGitReleaseTransaction(packDir, tag, (mirror) =>
     publishPackChanges(packDir, { ...opts, autoGitPush: false, ownedPaths: mirror(stagingDir) }));
-  if (opts.autoGitCommitTag && opts.autoGitPush) {
+  if (opts.autoGitCommitTag && opts.autoGitPush && !opts.deferTag) {
     result.pushed = gitPush(packDir, opts.branch ?? "main", result.tag, opts.remote);
   }
   return result;
@@ -290,8 +340,8 @@ export function rollbackPack(
   }
   const currentManifest = readManifest(packDir);
   const currentVersion = currentManifest.packVersion;
-  const tags = gitListSemverTags(packDir);
-  if (tags.length === 0) {
+  const tags = knownReleaseTags(packDir, opts.remoteReleases);
+  if (tags.length === 0 && !opts.revertTag) {
     throw new Error("No semver tags found in methodology pack repository");
   }
   if (opts.toTag && opts.revertTag) throw new Error("--to and --revert select different rollback operations");
@@ -305,16 +355,16 @@ export function rollbackPack(
   const selectedTag = normalizeRollbackTarget(opts.revertTag, tags);
   let selected: { tag: string; commit: string; parent: string } | undefined;
   if (selectedTag) {
-    if (!tags.includes(selectedTag)) throw new Error("Selected rollback release does not exist");
+    const commit = selectRuleReleaseCommit(packDir, selectedTag, opts.preferLocalRelease, opts.expectedRevertCommit);
+    if (!commit) throw new Error(opts.expectedRevertCommit ? "Selected rollback release changed" : "Selected rollback release does not exist");
     if (isRevertedVersion(selectedTag, currentManifest.revertedVersionRanges)) throw new Error("Selected release is already reverted");
-    const commit = taggedCommit(packDir, selectedTag);
     if (!ancestorOf(packDir, commit, head)) throw new Error("Selected rollback release is not in the current pack history");
     let parent: string;
     try { parent = runGit(["rev-parse", "--verify", commit + "^1"], { cwd: packDir }); }
     catch { throw new Error("Cannot revoke a publication without a predecessor"); }
     selected = { tag: selectedTag, commit, parent };
   }
-  if (opts.expectedPreview && (!targetTag || selected || previewPackRollback(packDir, targetTag).confirmation !== opts.expectedPreview)) {
+  if (opts.expectedPreview && (!targetTag || selected || previewPackRollback(packDir, targetTag, opts.remoteReleases).confirmation !== opts.expectedPreview)) {
     throw new Error("Rollback publications changed since preview");
   }
   const localTag = "v" + currentVersion;
@@ -351,7 +401,7 @@ export function rollbackPack(
   }
 
   let newVersion = bumpSemver(currentVersion, "patch");
-  while (gitTagExists(packDir, `v${newVersion}`)) {
+  while (tags.some((tag) => compareSemverStrings(tag, newVersion) === 0)) {
     newVersion = bumpSemver(newVersion, "patch");
   }
   const newTag = `v${newVersion}`;
@@ -368,14 +418,16 @@ export function rollbackPack(
       exportPack(head, stagingDir);
       exportPack(selected.parent, before);
       exportPack(selected.commit, publication);
-      reversePackTree(stagingDir, publication, before, stagingRoot, readManifest);
+      reversePackTree(stagingDir, publication, before, stagingRoot, readManifest, opts.inverseChoices);
       targetTag = "v" + readManifest(before).packVersion.replace(/^v/, "");
       revertedReleases = [selected.tag];
     } else {
       if (!targetTag) throw new Error("Missing rollback target");
       revertedReleases = opts.force && compareSemverStrings(targetTag, currentVersion) > 0
-        ? [] : previewPackRollback(packDir, targetTag).releases;
-      exportPack("refs/tags/" + targetTag, stagingDir);
+        ? [] : previewPackRollback(packDir, targetTag, opts.remoteReleases).releases;
+      const targetCommit = opts.remoteReleases?.get(targetTag) ?? selectRuleReleaseCommit(packDir, targetTag);
+      if (!targetCommit) throw new Error("Target rollback release does not exist");
+      exportPack(targetCommit, stagingDir);
     }
 
     const restoredManifest = readManifest(stagingDir);
@@ -410,7 +462,7 @@ export function rollbackPack(
 
     const lint = lintPack(stagingDir, { extraDenylist: opts.extraDenylist });
     if (!lint.ok) {
-      throw new Error(
+      throw new ForwardRevertValidationError(
         `Rollback artifact failed lint: ${lint.issues.map((i) => `[${i.code}] ${i.file}: ${i.message}`).join("; ")}`
       );
     }
@@ -422,10 +474,11 @@ export function rollbackPack(
         gitCommitPaths(packDir, selected ? `revert(pack): undo ${selected.tag} as ${newTag} (${safeReason})` :
           `revert(pack): rollback to ${targetTag} as ${newTag} (${safeReason})`, ownedPaths);
         if (gitTreeOid(packDir, "HEAD") !== expected) throw new Error("Rollback commit does not match the intended pack tree");
-        gitTag(packDir, newTag, summary);
+        if (opts.deferTag) runGit(["update-ref", localReleaseRef(newTag), "HEAD"], { cwd: packDir });
+        else gitTag(packDir, newTag, summary);
       }
     });
-    if ((opts.autoGitCommitTag ?? true) && opts.autoGitPush && !opts.deferPush) {
+    if ((opts.autoGitCommitTag ?? true) && opts.autoGitPush && !opts.deferPush && !opts.deferTag) {
       gitPush(packDir, opts.branch ?? "main", newTag, opts.remote);
     }
 

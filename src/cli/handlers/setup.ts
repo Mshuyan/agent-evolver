@@ -5,18 +5,22 @@ import { seedStarterPackIfMissing } from "../../pack/starter-pack.js";
 import {
   applyConfigPatch,
   loadConfig,
+  loadSyncModelConfig,
   parseRunnerSpec,
+  runtimeConfigFromView,
   saveConfig,
   setConfigByDotPath,
   setConfigValue,
   VALID_SOURCE_NAMES,
   VALID_TARGET_NAMES,
 } from "../../config.js";
-import { checkSchedulerHealth, uninstallScheduler } from "../../sync/scheduler.js";
-import { connectRuleSource, isRuleGitSource, subscribePack, syncNow, syncWithReconciliation } from "../../sync/syncer.js";
+import { applySchedulerConfig, checkSchedulerHealth, isSandboxedHome, uninstallScheduler } from "../../sync/scheduler.js";
+import { applyPullOnlyOverwriteLocked, connectRuleSource, connectRuleSourceLocked, isRuleGitSource,
+  previewPullOnlyRole, subscribePack, syncNow, syncWithReconciliation, withPackWriteLock } from "../../sync/syncer.js";
+import { withPackReconcileLock } from "../../sync/reconcile.js";
+import { recordAppliedRuleChange } from "../../sync/rule-publication.js";
 import { ruleGitEnv, validateRuleRemote } from "../../pack/git-transport.js";
-import type { SchedulerBackend } from "../../types.js";
-import { withFileLockSync } from "../../utils/lock.js";
+import type { EvolverConfigV2, SchedulerBackend } from "../../types.js";
 import { asString, messageOf, oneOfFlag, rejectUnsupportedDryRun, textFlag, validateCsvNames } from "../args.js";
 import type { CliContext } from "../context.js";
 
@@ -25,22 +29,42 @@ export async function init(context: CliContext): Promise<void> {
   const packSource = textFlag(flags, "pack");
   const seed = flags["seed-pack"] === true;
   if (seed && packSource) throw new Error("--seed-pack cannot be combined with --pack");
+  if (config.schemaVersion === 2 && packSource && !isRuleGitSource(packSource)) {
+    throw new Error("A v2 rule source must be a Git repository");
+  }
   if (initializeConfig && !packSource) saveConfig(paths, config);
   const starterPack = seed ? seedStarterPackIfMissing(config, paths, { cliEntryPath }) : undefined;
+  let connectedTasks: ReturnType<CliContext["install"]> | undefined;
+  const gitConnection = Boolean(packSource && isRuleGitSource(packSource));
   const syncResult = packSource ? isRuleGitSource(packSource)
-    ? await connectRuleSource(packSource, paths, { cliEntryPath })
+    ? await connectRuleSource(packSource, paths, { cliEntryPath, beforeSave(_previous, next) {
+        context.config = next;
+        if (flags.scheduler === false) return;
+        connectedTasks = install();
+        if (connectedTasks.backend === "none" && !isSandboxedHome(paths) &&
+            (next.syncModel?.evolve.enabled || next.syncModel?.pull.enabled)) {
+          throw new Error("No scheduler could install the enabled task groups; configuration unchanged");
+        }
+      } })
     : subscribePack(packSource, config, paths, { cliEntryPath })
-    : seed && flags.sync !== false ? syncNow(config, paths, { cliEntryPath, noPull: true }) : undefined;
+    : seed && flags.sync !== false ? (starterPack?.seeded && config.schemaVersion === 2
+      ? withPackWriteLock(config, paths, (apply) => {
+          const synced = apply({ cliEntryPath, noPull: true });
+          if (!synced.incompleteTargets.length) recordAppliedRuleChange(config, paths, "initial");
+          return synced;
+        })
+      : syncNow(config, paths, { cliEntryPath, noPull: true })) : undefined;
   runtime();
   let schedInfo = "skipped (--no-scheduler)";
-  if (flags.scheduler !== false) {
-    const res = install();
+  if (flags.scheduler !== false && (!gitConnection || connectedTasks)) {
+    const res = connectedTasks ?? install();
     schedInfo = `${res.backend} (${res.filesWritten.length || res.cronLines.length || res.tasks?.length || 0} entries)`;
     if (res.warnings.length > 0) {
       process.stderr.write(res.warnings.map((w) => `Warning: ${w}`).join("\n") + "\n");
     }
   }
-  const doctor = flags.verify === true ? await runDoctor(config, paths) : undefined;
+  if (gitConnection) context.config = loadConfig(paths);
+  const doctor = flags.verify === true ? await runDoctor(context.config, paths, { skipSchedulerRefresh: flags.scheduler === false }) : undefined;
   if (doctor && !doctor.ok) process.exitCode = 1;
   process.stdout.write(
     JSON.stringify(
@@ -51,9 +75,9 @@ export async function init(context: CliContext): Promise<void> {
         sync: syncResult,
         evolverHome: paths.evolverHome,
         configFile: paths.configFile,
-        sources: config.sources.enabled,
-        targets: config.targets.enabled,
-        runner: config.runner.primary,
+        sources: context.config.sources.enabled,
+        targets: context.config.targets.enabled,
+        runner: context.config.runner.primary,
         scheduler: schedInfo,
       },
       null,
@@ -75,19 +99,36 @@ function configMutation(context: CliContext): boolean {
     Boolean(flags["reload-scheduler"]);
 }
 
-export function config(context: CliContext): void {
-  if (configMutation(context) && context.flags.capabilities !== true && context.flags["check-push"] !== true) {
+export async function config(context: CliContext): Promise<void> {
+  if (configMutation(context) && context.flags.preview !== true && context.flags.capabilities !== true && context.flags["check-push"] !== true) {
     // Reject dry-run before the file lock can create its parent directory.
     rejectUnsupportedDryRun(context.flags, "config");
-    return withFileLockSync(context.paths.lockFile, () => {
+    return withPackReconcileLock(context.paths, () => {
       context.config = loadConfig(context.paths);
-      handleConfig(context);
+      return handleConfig(context);
     });
   }
-  handleConfig(context);
+  return handleConfig(context);
 }
 
-function handleConfig(context: CliContext): void {
+function requestsV2(flags: CliContext["flags"]): boolean {
+  const set = asString(flags.set);
+  if (set?.startsWith("syncModel.") || set?.startsWith("pack.credentials.")) return true;
+  if (typeof flags.patch !== "string") return false;
+  try {
+    const value = JSON.parse(flags.patch);
+    return Boolean(value && typeof value === "object" && (Object.hasOwn(value, "syncModel") ||
+      (value.pack && typeof value.pack === "object" && Object.hasOwn(value.pack, "credentials"))));
+  } catch { return false; } // The patch parser reports a useful error later.
+}
+
+function v2View(config: CliContext["config"]): EvolverConfigV2 {
+  const { targets: { syncHooks: _hooks, ...targets }, publish: { autoGitPush: _push, ...publish } } = config;
+  return { ...config, schemaVersion: 2, targets, publish, syncModel: config.syncModel!,
+    pack: { ...config.pack, credentials: config.pack.credentials! } };
+}
+
+async function handleConfig(context: CliContext): Promise<void> {
   const { positional, flags, paths, install, warn, runtime } = context;
   let { config } = context;
   const sub = positional[1];
@@ -109,6 +150,8 @@ function handleConfig(context: CliContext): void {
     if (!push.ok) process.exitCode = 1;
     return;
   }
+  if (config.schemaVersion === 1 && requestsV2(flags)) config = runtimeConfigFromView(loadSyncModelConfig(paths));
+  const previous = structuredClone(config);
   const prevAutoGitPush = config.publish.autoGitPush;
   const previousPack = config.pack;
   let mutated = false;
@@ -158,21 +201,76 @@ function handleConfig(context: CliContext): void {
     mutated = true;
   }
   context.config = config;
+  let refreshedV2Tasks = false;
+  if (flags.preview === true && (!mutated || config.schemaVersion !== 2)) {
+    throw new Error("Config preview requires a v2 rule role patch");
+  }
   if (mutated || sub === "save" || flags["reload-scheduler"]) {
     rejectUnsupportedDryRun(flags, "config");
-    if (config.schemaVersion === 2 && (config.pack.remoteUrl !== previousPack.remoteUrl || config.pack.branch !== previousPack.branch)) {
-      if (config.syncModel?.pull.enabled) throw new Error("Active rule source changes require a subscribe preview");
+    const v2 = config.schemaVersion === 2;
+    const sourceChanged = config.pack.remoteUrl !== previousPack.remoteUrl || config.pack.branch !== previousPack.branch;
+    const switchChanged = JSON.stringify(previous.syncModel) !== JSON.stringify(config.syncModel);
+    if (v2 && sourceChanged) {
+      if (previous.syncModel?.pull.enabled || config.syncModel?.pull.enabled) throw new Error("Active rule source changes require a subscribe preview");
+      if (switchChanged) throw new Error("Save the rule repository address separately from switch changes");
       if (config.pack.remoteUrl) validateRuleRemote(config.pack.remoteUrl, config.pack.branch);
     }
-    if (config.publish.autoGitPush && (flags["verify-push"] === true || (!prevAutoGitPush && flags["verify-push"] !== false))) {
-      const push = checkPackPushReadiness(config, paths);
+    if (v2 && config.pack.localRepo !== previousPack.localRepo && (previous.syncModel?.pull.enabled || config.syncModel?.pull.enabled)) {
+      throw new Error("Cannot switch the local rule directory while a subscription is active");
+    }
+    const preview = v2 ? previewPullOnlyRole(previous, config, paths) : undefined;
+    if (flags.preview === true) {
+      process.stdout.write(JSON.stringify(preview ?? { status: "role-preview", confirmRequired: false }, null, 2) + "\n");
+      return;
+    }
+    const choice = oneOfFlag(flags, "role-choice", ["keep", "overwrite"] as const);
+    const confirmation = textFlag(flags, "confirm");
+    if (preview && (!choice || !confirmation)) throw new Error("Pull-only change requires a role preview and an explicit keep or overwrite choice");
+    if (preview && confirmation !== preview.confirmation) throw new Error("Pull-only preview changed; request a new preview");
+    if (!preview && (choice || confirmation)) throw new Error("Pull-only preview changed; there is no current role choice to apply");
+
+    const willConnect = v2 && !previous.syncModel?.pull.enabled && config.syncModel?.pull.enabled && choice !== "overwrite";
+    if (!willConnect && config.publish.autoGitPush && (flags["verify-push"] === true ||
+        (!prevAutoGitPush && (v2 || flags["verify-push"] !== false)))) {
+      const push = checkPackPushReadiness(config, paths, v2 && config.pack.remoteUrl
+        ? { env: ruleGitEnv(config.pack.remoteUrl, paths, config.pack.credentials) } : undefined);
       if (!push.ok) {
         throw new Error(push.guidance ? `${push.detail}。${push.guidance}` : push.detail);
       }
     }
+    const completed: string[] = [];
+    if (choice === "overwrite") {
+      const id = applyPullOnlyOverwriteLocked(previous, config, paths, preview, context.cliEntryPath);
+      warn(["Local rules archived before remote overwrite (recovery " + id + ")"]);
+      completed.push("rules overwritten and applied (recovery " + id + ")");
+    }
+    if (willConnect) {
+      const connected = await connectRuleSourceLocked(config.pack.remoteUrl!, paths, {
+        branch: config.pack.branch, target: v2View(config), persist: false, cliEntryPath: context.cliEntryPath,
+      });
+      if (connected.status !== "connected" && connected.status !== "waiting-for-initialization") {
+        throw new Error("Rule source activation remains " + connected.status + "; configuration unchanged");
+      }
+      completed.push(connected.status === "connected" ? "rule repository connected and applied" +
+        ("recoveryId" in connected && connected.recoveryId ? " (recovery " + connected.recoveryId + ")" : "") : "empty rule remote checked");
+    }
+    if (v2) {
+      const tasks = applySchedulerConfig(previous, config, paths, { cliEntryPath: context.cliEntryPath });
+      warn(tasks.warnings);
+      if (!tasks.ok) throw new Error("Scheduler task changes failed; configuration unchanged" +
+        (completed.length ? "; completed: " + completed.join(", ") : ""));
+      if (flags["reload-scheduler"]) {
+        const refreshed = install(undefined, true);
+        warn(refreshed.warnings);
+        if (refreshed.warnings.length) throw new Error("Existing scheduled tasks could not be refreshed cleanly; configuration unchanged" +
+          (completed.length ? "; completed: " + completed.join(", ") : ""));
+        refreshedV2Tasks = true;
+      }
+    }
+    if (v2 && prevAutoGitPush && !config.publish.autoGitPush) warn(["Push disabled by the current evolution and pull settings"]);
     saveConfig(paths, config);
   }
-  if (flags["reload-scheduler"]) {
+  if (flags["reload-scheduler"] && !refreshedV2Tasks) {
     try {
       warn(install().warnings);
     } catch (error) {
@@ -180,6 +278,7 @@ function handleConfig(context: CliContext): void {
     }
     runtime();
   }
+  if (refreshedV2Tasks) runtime();
   process.stdout.write(`${JSON.stringify(config, null, 2)}\n`);
 }
 
@@ -189,7 +288,13 @@ export async function subscribe({ flags, positional, logRun, config, paths, cliE
   if (!src) throw new Error("subscribe requires <pack-path-or-git-url>");
   if (isRuleGitSource(src)) {
     const connection = { branch: textFlag(flags, "branch"), preview: flags.preview === true,
-      confirmation: textFlag(flags, "confirm"), cliEntryPath };
+      confirmation: textFlag(flags, "confirm"), cliEntryPath,
+      beforeSave(previous: CliContext["config"], next: CliContext["config"]) {
+        if (flags.scheduler === false) return;
+        const changed = applySchedulerConfig(previous, next, paths, { cliEntryPath });
+        warn(changed.warnings);
+        if (!changed.ok) throw new Error("Rule repository prepared but task changes failed; configuration unchanged");
+      } };
     const result = connection.preview ? await connectRuleSource(src, paths, connection) :
       await logRun("subscribe", { runtime: true }, async (log) => {
         const connected = await connectRuleSource(src, paths, connection);
@@ -200,6 +305,7 @@ export async function subscribe({ flags, positional, logRun, config, paths, cliE
     process.stdout.write(JSON.stringify(result, null, 2) + "\n");
     return;
   }
+  if (config.schemaVersion === 2) throw new Error("A v2 rule source must be a Git repository");
   const result = await logRun("subscribe", { runtime: true }, (log) => {
     const res = subscribePack(src, config, paths, { cliEntryPath });
     let scheduler: unknown = "skipped (--no-scheduler)";
@@ -235,7 +341,7 @@ export async function sync({ flags, logRun, globalVersion, config, paths, cliEnt
       quiet: Boolean(flags.quiet),
       force: Boolean(flags.force),
       cliEntryPath,
-    }, { push: config.schemaVersion !== 2, reason: "sync" });
+    }, { push: true, reason: "sync" });
     log.status = synced.skipped ? "skipped" : synced.warnings?.length ? "warn" : "ok";
     log.summary = synced.skipped ? "Sync skipped: " + (synced.reason ?? "not needed") :
       "Synced " + synced.syncedTargets.length + " target(s)";

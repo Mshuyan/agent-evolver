@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { attributeVersion, loadDeployments, projectExposureDeployments } from "../collect/attribution.js";
 import { collectSessionsAndIncidents, incompleteEvidenceReason, isPathWithinProject, type CollectSummary } from "../collect/collector.js";
+import { assertEvolutionEnabled } from "../config.js";
 import { INTERNAL_EVOLVER_MARKER } from "../collect/normalize.js";
 import { countChineseChars } from "../pack/lint.js";
 import { readManifest } from "../pack/manifest.js";
@@ -16,11 +17,11 @@ import {
   PROJECT_HARD_MAX_PRINCIPLE_CHINESE_CHARS,
   PROJECT_HARD_MAX_PRINCIPLES,
   renderProjectCharterMarkdown,
-  rollbackProjectFromSnapshot,
   saveProjectReviewArtifact,
   saveProjectSnapshot,
   syncProjectArtifacts,
 } from "../pack/project-pack.js";
+import { readPendingProjectRollback, rollbackProjectReleaseLocked } from "../pack/project/rollback.js";
 import {
   expandTilde,
   resolveProjectPrivatePaths,
@@ -333,6 +334,7 @@ async function runProjectEvolveInner(
   privatePaths: ProjectPrivatePaths,
   opts: ProjectEvolveOptions
 ): Promise<ProjectEvolveResult> {
+  assertEvolutionEnabled(config, paths);
   const timezone = config.schedule.timezone;
   const date = opts.date ?? formatDateInTimezone(new Date(), timezone);
   if (!isValidDateString(date)) throw new Error("Invalid project evolution date: " + date);
@@ -379,25 +381,37 @@ async function runProjectEvolveInner(
   const manifest = optionalManifest(project);
   const rollback = scorecard.rollbackDecision;
   const lintOptions = { extraDenylist: config.redaction.denylistPatterns, layout: "staged" as const };
-  if (rollback.shouldRollback && rollback.revertVersion && !evidenceNote && project.publishMode === "auto" && !opts.dryRun) {
-    const restored = withFileLockSync(privatePaths.lockFile, () => {
+  const automatic = rollback.shouldRollback && !evidenceNote && project.publishMode === "auto" ? rollback.revertVersion : undefined;
+  if (!opts.dryRun && (automatic || readPendingProjectRollback(privatePaths))) {
+    const restored = await withFileLock(privatePaths.lockFile, async () => {
+      assertEvolutionEnabled(config, paths);
       assertCurrentBase();
-      const result = rollbackProjectFromSnapshot(project, privatePaths, {
-        revertVersion: rollback.revertVersion,
+      const pending = readPendingProjectRollback(privatePaths);
+      const request = pending ?? (automatic ? {
+        revertVersion: automatic,
         reason: rollback.reason,
-        ...lintOptions,
-      });
-      saveCandidates(privatePaths.candidatesFile, returnPrinciplesToIncubator(
-        loadCandidates(privatePaths.candidatesFile), rollback.offendingPrincipleIds,
-        rollback.reason, date, manifest?.principles, new Date().toISOString(),
-      ));
-      return result;
+        evaluation: { offendingPrincipleIds: rollback.offendingPrincipleIds, date },
+      } : undefined);
+      if (!request) return undefined;
+      const result = await rollbackProjectReleaseLocked(config, paths, project, privatePaths, request,
+        { beforeInvoke: () => assertEvolutionEnabled(config, paths) }, pending ?? undefined);
+      if (!("pending" in result) && request.evaluation) {
+        saveCandidates(privatePaths.candidatesFile, returnPrinciplesToIncubator(
+          loadCandidates(privatePaths.candidatesFile), request.evaluation.offendingPrincipleIds,
+          request.reason ?? "Automatic rollback", request.evaluation.date, manifest?.principles, new Date().toISOString(),
+        ));
+      }
+      return { result, reason: request.reason };
     });
-    return finish("rolled_back", {
-      ...restored,
-      rolledBackFromVersion: restored.restoredFromVersion,
-      rolledBackFromTag: "v" + restored.restoredFromVersion,
-    }, rollback.reason);
+    if (restored) {
+      const { result, reason } = restored;
+      if ("pending" in result) return finish("no_change", {}, "Project rollback pending automatic retry: " + result.reason);
+      return finish("rolled_back", {
+        ...result,
+        rolledBackFromVersion: result.restoredFromVersion,
+        rolledBackFromTag: "v" + result.restoredFromVersion,
+      }, reason);
+    }
   }
 
   const { incidents, candidates, recentScorecards, recentRetros, noWork } =
@@ -415,6 +429,7 @@ async function runProjectEvolveInner(
   });
   const run = await runWithOptionalFallback(config.runner, prompt, {
     paths, mockHandler: opts.mockHandler, parseAndValidate: parseEvolutionProposal,
+    beforeInvoke: () => assertEvolutionEnabled(config, paths),
   });
   const originalProposal = run.parsed ?? parseEvolutionProposal(run.output);
   const gate = () => {
@@ -454,7 +469,7 @@ async function runProjectEvolveInner(
         const repair = await runLintRepair(config.runner, {
           mode: opts.mode, date, originalProposal: proposal, lintIssues: staged.lint.issues,
           coreMarkdown: core, manifest: currentManifest,
-        }, { paths, mockHandler: opts.mockHandler });
+        }, { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths) });
         const repaired = repair.parsed!;
         staged = stageProjectProposal(stageContext, "repair", repaired);
         proposal = repaired;
@@ -471,13 +486,14 @@ async function runProjectEvolveInner(
       proposal, currentCore: core, stagedCore: fs.readFileSync(path.join(stagingPack, "CORE.md"), "utf8"),
       stagedManifest, scorecard, incidents, candidates: gated.candidates,
       redactOpts: { homeDir: paths.homeDir, denylistPatterns: config.redaction.denylistPatterns },
-    }), { paths, mockHandler: opts.mockHandler });
+    }), { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths) });
     if (reviewerOutcome && !reviewerOutcome.approved) {
       return finish("reviewer_rejected", { ...details, lint, reviewerOutcome }, "Independent reviewer blocked publishing");
     }
     const verified = { ...details, lint, reviewerOutcome, newVersion: nextVersion };
     if (opts.dryRun) return finish("review_pending", verified);
     return withFileLockSync(privatePaths.lockFile, () => {
+      assertEvolutionEnabled(config, paths);
       assertCurrentBase();
       if (evidenceNote || project.publishMode === "review") {
         const reviewArtifact = saveProjectReviewArtifact({

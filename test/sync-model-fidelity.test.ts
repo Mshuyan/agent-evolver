@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { applyManifestRepair } from "../dist/sync/reconcile-content.js";
 import { inspectRuleRemote, ruleGitEnv, validateRuleRemote } from "../dist/pack/git-transport.js";
+import { selectRuleSshKey, trustRuleSshHost } from "../dist/pack/rule-credentials.js";
 import { reverseManifest, singleRevertedVersion } from "../dist/pack/forward-revert.js";
 import { isRevertedVersion } from "../dist/pack/manifest.js";
 import { resolvePaths } from "../dist/paths.js";
@@ -62,17 +64,24 @@ test("private YAML updates one stable ID while preserving opaque neighboring blo
   assert.deepEqual(parseCandidatesYaml(updated).map((item) => item.summary), ["changed", "untouched"]);
 });
 
-test("managed SSH settings are scoped, noninteractive and fail if trust material is missing", (t) => {
+test("managed SSH settings are scoped, noninteractive and fail if trust material is missing", async (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "evolver-transport-unit-"));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const paths = resolvePaths({ homeDir: temp, evolverHome: path.join(temp, "data") });
   const modes = { https: { mode: "system" }, ssh: { mode: "managed" } } as const;
   const url = "git@example.invalid:team/rules.git";
-  assert.throws(() => ruleGitEnv(url, paths, modes), /not ready/);
-  const root = path.join(paths.privateDir, "git-ssh");
-  fs.mkdirSync(root, { recursive: true });
-  fs.writeFileSync(path.join(root, "id_ed25519"), "synthetic fixture only", { mode: 0o600 });
-  fs.writeFileSync(path.join(root, "known_hosts"), "synthetic fixture only");
+  assert.throws(() => ruleGitEnv(url, paths, modes), /Managed SSH host key has not been verified/);
+  const type = "ssh-ed25519";
+  const blob = Buffer.concat([Buffer.from([0, 0, 0, type.length]), Buffer.from(type),
+    Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, 7)]);
+  const publicKey = type + " " + blob.toString("base64");
+  const fingerprint = "SHA256:" + createHash("sha256").update(blob).digest("base64").replace(/=+$/, "");
+  const identity = path.join(temp, "id_ed25519");
+  fs.writeFileSync(identity, "synthetic fixture only", { mode: 0o600 });
+  fs.writeFileSync(identity + ".pub", publicKey);
+  selectRuleSshKey(paths, identity + ".pub", { command: () => publicKey });
+  assert.throws(() => ruleGitEnv(url, paths, modes), /Managed SSH host key has not been verified/);
+  await trustRuleSshHost(url, paths, fingerprint, { command: () => "example.invalid " + publicKey });
   const before = process.env.GIT_SSH_COMMAND;
   const env = ruleGitEnv(url, paths, modes);
   assert.match(env.GIT_SSH_COMMAND!, /id_ed25519.*IdentitiesOnly=yes.*BatchMode=yes.*UserKnownHostsFile=.*known_hosts.*StrictHostKeyChecking=yes/);
@@ -84,4 +93,25 @@ test("managed SSH settings are scoped, noninteractive and fail if trust material
   assert.throws(() => validateRuleRemote(url, "main^"), /Invalid rule repository branch/);
   assert.equal(inspectRuleRemote(path.join(temp, "not-a-repo"), "main",
     { ...env, GIT_ALLOW_PROTOCOL: "file" }).status, "unreachable");
+});
+test("rollback decisions are bound to an exact overlapping field and keep independent raw values", async () => {
+  const { reverseManifest } = await import("../dist/pack/forward-revert.js");
+  const parent = { rules: { description: "before", future: 1 }, opaque: { keep: true } };
+  const released = { rules: { description: "publication", future: 1 }, opaque: { keep: true } };
+  const current = { rules: { description: "late edit", future: 2 }, opaque: { keep: true } };
+  let id: string | undefined;
+  assert.throws(() => reverseManifest(current, released, parent), (error: unknown) => {
+    const conflict = (error as { conflict?: { id: string; path: string } }).conflict;
+    assert.equal(conflict?.path, "manifest.rules.description");
+    id = conflict?.id;
+    return true;
+  });
+  assert.ok(id);
+  const choices = new Map([[id, "undo" as const]]);
+  const decide = reverseManifest as typeof reverseManifest & ((
+    a: typeof current, b: typeof released, c: typeof parent, decisions: typeof choices,
+  ) => typeof current);
+  assert.deepEqual(decide(current, released, parent, choices), {
+    rules: { description: "before", future: 2 }, opaque: { keep: true },
+  });
 });

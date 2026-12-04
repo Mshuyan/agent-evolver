@@ -98,7 +98,7 @@ export function seedStarterPackIfMissing(
     git("config", "--local", "user.email", "agent-evolver@local");
     git("add", "--force", "--all");
     git("commit", "--no-gpg-sign", "-m", "Initial starter methodology pack v" + VERSION);
-    git("tag", "--no-sign", "-a", "v" + VERSION, "-m", "Starter methodology pack v" + VERSION);
+    if (config.schemaVersion !== 2) git("tag", "--no-sign", "-a", "v" + VERSION, "-m", "Starter methodology pack v" + VERSION);
 
     const lint = lintPack(staging, { extraDenylist: getGlobalDenylistPatterns(config), gitEnv: env });
     if (!lint.ok) throw new Error("Bundled starter pack failed lint: " +

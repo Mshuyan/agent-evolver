@@ -13,7 +13,7 @@ export function ensureDir(dirPath: string): void {
   fs.mkdirSync(dirPath, { recursive: true });
 }
 
-export function writeFileAtomic(filePath: string, content: string | Buffer): void {
+export function writeFileAtomic(filePath: string, content: string | Buffer, mode?: number): void {
   const dir = path.dirname(filePath);
   ensureDir(dir);
   const tmpPath = path.join(
@@ -21,7 +21,7 @@ export function writeFileAtomic(filePath: string, content: string | Buffer): voi
     `.tmp-${path.basename(filePath)}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`
   );
   try {
-    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode });
     fs.renameSync(tmpPath, filePath);
   } catch (error) {
     try { fs.rmSync(tmpPath, { force: true }); }

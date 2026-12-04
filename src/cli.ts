@@ -6,6 +6,7 @@ import * as setup from "./cli/handlers/setup.js";
 import * as evolution from "./cli/handlers/evolve.js";
 import * as tools from "./cli/handlers/tools.js";
 import { recovery } from "./cli/handlers/recovery.js";
+import { credentials } from "./cli/handlers/credentials.js";
 import { recordEvolutionPreflightFailure, report } from "./cli/handlers/report.js";
 
 const cliEntryPath = fileURLToPath(import.meta.url);
@@ -15,6 +16,7 @@ const handlers: Record<string, (context: CliContext) => void | Promise<void>> = 
   subscribe: setup.subscribe,
   sync: setup.sync,
   recovery,
+  credentials,
   scheduler: setup.scheduler,
   uninstall: setup.uninstall,
   collect: evolution.collect,

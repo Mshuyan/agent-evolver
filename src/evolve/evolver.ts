@@ -3,12 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import { collectSessionsAndIncidents, incompleteEvidenceReason, type CollectSummary } from "../collect/collector.js";
 import { findRegisteredProject } from "../commands/project.js";
-import { getGlobalDenylistPatterns } from "../config.js";
+import { assertEvolutionEnabled, getGlobalDenylistPatterns } from "../config.js";
 import { countChineseChars, lintPack } from "../pack/lint.js";
 import { readManifest } from "../pack/manifest.js";
 import { assertPublishBranch, fingerprintPackTree, publishReviewArtifact, publishStagedPack, rollbackPack } from "../pack/publish.js";
 import { expandTilde, type EvolverPaths } from "../paths.js";
-import { pushAppliedRollback, reconcilePublishedPack, syncWithReconciliation, withPackWriteLock } from "../sync/syncer.js";
+import { pushAppliedRollback, reconcilePublishedPack, syncWithReconciliation, withPackWriteLock, withPackWriteLockAsync } from "../sync/syncer.js";
+import { readPendingRuleConflicts } from "../sync/conflict-state.js";
+import { readAppliedRuleChange, recordAppliedRuleChange } from "../sync/rule-publication.js";
+import { rollbackRulePackLocked } from "../sync/rollback-decision.js";
 import type {
   EvolveResult as CanonicalEvolveResult, CrossProjectSignal, EvolverConfig, EvolutionProposal,
   EvolutionScope, LintResult, ReviewerFeedback,
@@ -53,6 +56,7 @@ export interface EvolveOptions {
   skipCollect?: boolean;
   preCollectedSummary?: CollectSummary;
   crossProjectSignals?: CrossProjectSignal[];
+  ruleRefreshDone?: boolean;
 }
 
 const EMPTY_COLLECT_SUMMARY: CollectSummary = {
@@ -85,6 +89,8 @@ export interface ScopedEvolveResult {
   scope: EvolutionScope;
   global?: EvolveResult;
   projects: Array<{ projectId: string; projectName: string; rootPath: string; result: ProjectEvolveResult }>;
+  warnings?: string[];
+  push?: EvolveResult["push"];
   ok: boolean;
 }
 
@@ -93,6 +99,7 @@ export async function runScopedEvolve(
   paths: EvolverPaths,
   opts: ScopedEvolveOptions
 ): Promise<ScopedEvolveResult> {
+  assertEvolutionEnabled(config, paths);
   const scope = opts.scope ?? config.projects?.defaultScope ?? "global";
   if (scope !== "global" && scope !== "project" && scope !== "all") {
     throw new Error("Invalid evolution scope: " + String(scope));
@@ -111,6 +118,7 @@ export async function runScopedEvolve(
   if (scope === "all" && !opts.dryRun) {
     assertSeparateGlobalPack(config, expandTilde(config.pack.localRepo, paths.homeDir));
   }
+  const refresh = config.schemaVersion === 2 && !opts.dryRun ? await refreshRulesBeforeEvolution(config, paths, opts) : undefined;
   const preCollectedSummary = opts.preCollectedSummary ?? (opts.skipCollect ? EMPTY_COLLECT_SUMMARY :
     await collectSessionsAndIncidents(config, paths, { since: opts.since, dryRun: opts.dryRun }));
   const projects: ScopedEvolveResult["projects"] = [];
@@ -120,12 +128,35 @@ export async function runScopedEvolve(
     projects.push(completed);
     opts.onProjectResult?.(completed);
   }
-  const global = scope === "all" ? await runEvolve(config, paths, { ...opts, preCollectedSummary }) : undefined;
+  let global = scope === "all" ? await runEvolve(config, paths, { ...opts, preCollectedSummary,
+    ruleRefreshDone: refresh !== undefined }) : undefined;
+  if (global && refresh?.length) global = { ...global, warnings: [...refresh, ...(global.warnings ?? [])] };
+  if (!global && config.schemaVersion === 2 && !opts.dryRun && config.syncModel?.push.enabled &&
+      readAppliedRuleChange(paths) && !readPendingRuleConflicts(paths).rollback) {
+    const push = await reconcilePublishedPack(config, paths, { push: true, reason: "post-project evolution", mockHandler: opts.mockHandler });
+    return { scope, projects, push,
+      ok: !projects.some(({ result }) => result.action === "lint_rejected" || result.action === "reviewer_rejected"),
+      warnings: [...(refresh ?? []), ...push.warnings] };
+  }
   const rejected = (action: EvolveAction) => action === "lint_rejected" || action === "reviewer_rejected";
   return {
     scope, projects, ...(global ? { global } : {}),
+    ...(!global && refresh?.length ? { warnings: refresh } : {}),
     ok: !projects.some(({ result }) => rejected(result.action)) && (!global || !rejected(global.action)),
   };
+}
+
+async function refreshRulesBeforeEvolution(config: EvolverConfig, paths: EvolverPaths, opts: EvolveOptions): Promise<string[]> {
+  if (!config.pack.remoteUrl && !readPendingRuleConflicts(paths).connection) return [];
+  resolveGlobalRunLocation(config, paths, opts);
+  try {
+    const synced = await syncWithReconciliation(config, paths, { quiet: true },
+      { push: false, reason: "pre-evolve", mockHandler: opts.mockHandler });
+    assertCompleteSync(synced);
+    return synced.warnings ?? [];
+  } catch (error) {
+    return ["Pre-evolution rule refresh did not complete: " + (error as Error).message];
+  }
 }
 
 export async function runEvolve(
@@ -133,26 +164,20 @@ export async function runEvolve(
   paths: EvolverPaths,
   opts: EvolveOptions
 ): Promise<EvolveResult> {
+  assertEvolutionEnabled(config, paths);
   if (opts.dryRun) {
     // dryRun never writes state, so it does not need the cross-process lock.
     return runEvolveInner(config, paths, opts);
   }
   // Serialize analyses and candidate updates independently of the short pack-write lock.
   return withGlobalEvolutionLock(paths, async () => {
-    const warnings: string[] = [];
-    if (config.pack.remoteUrl) {
-      // Apply the same project/pack boundary check before mutating the subscribed pack.
-      resolveGlobalRunLocation(config, paths, opts);
-      try {
-        const synced = await syncWithReconciliation(config, paths, { quiet: true },
-          { push: false, reason: "pre-evolve", mockHandler: opts.mockHandler });
-        warnings.push(...(synced.warnings ?? []));
-        assertCompleteSync(synced);
-      } catch (error) {
-        warnings.push("Pre-evolution rule refresh did not complete: " + (error as Error).message);
-      }
+    const warnings = opts.ruleRefreshDone ? [] : await refreshRulesBeforeEvolution(config, paths, opts);
+    let evolved = await runEvolveInner(config, paths, opts);
+    if (!evolved.push && config.schemaVersion === 2 && config.syncModel?.push.enabled &&
+        readAppliedRuleChange(paths) && !readPendingRuleConflicts(paths).rollback) {
+      const push = await reconcilePublishedPack(config, paths, { push: true, reason: "post-evolution", mockHandler: opts.mockHandler });
+      evolved = { ...evolved, push };
     }
-    const evolved = await runEvolveInner(config, paths, opts);
     return warnings.length ? { ...evolved, warnings: [...warnings, ...(evolved.warnings ?? [])] } : evolved;
   });
 }
@@ -175,7 +200,7 @@ async function runEvolveInner(
   const context = evaluateGlobalRun(config, paths, opts, location, collectSummary);
   const reportEvidence = { newIncidents: collectSummary.incidentsCreated };
 
-  const rollback = tryGlobalRollback(context);
+  const rollback = await tryGlobalRollback(context);
   if (rollback) return { ...rollback, ...reportEvidence };
 
   const work = readGlobalWork(context, collectSummary);
@@ -241,7 +266,7 @@ function evaluateGlobalRun(
 
 type GlobalRun = ReturnType<typeof evaluateGlobalRun>;
 
-function tryGlobalRollback(context: GlobalRun): EvolveResult | undefined {
+async function tryGlobalRollback(context: GlobalRun): Promise<EvolveResult | undefined> {
   const { config, paths, opts, scorecard, evidenceNote, packDir, assertCurrentBase, dateStr, retroPath } = context;
 
   // Step 1: Automatic rollback closed loop takes immediate precedence when
@@ -257,18 +282,22 @@ function tryGlobalRollback(context: GlobalRun): EvolveResult | undefined {
       ? readManifest(packDir)
       : null;
     let syncNote = "";
-    const rb = withPackWriteLock(config, paths, (sync) => {
+    const rb = await withPackWriteLockAsync(config, paths, async (sync) => {
       assertCurrentBase();
-      const rollback = rollbackPack(packDir, {
+      const decided = await rollbackRulePackLocked(config, paths, {
         revertTag: scorecard.rollbackDecision.revertVersion,
         reason: scorecard.rollbackDecision.reason,
         autoGitCommitTag: config.schemaVersion === 2 || config.publish.autoGitCommitTag,
         autoGitPush: config.publish.autoGitPush,
         deferPush: true,
+        deferTag: config.schemaVersion === 2,
+        preferLocalRelease: config.schemaVersion === 2,
         extraDenylist: getGlobalDenylistPatterns(config),
         branch: config.pack.branch,
         remote: config.pack.remoteUrl,
-      });
+      }, { mockHandler: opts.mockHandler });
+      if ("pending" in decided) return undefined;
+      const rollback = decided.result;
       // Read and update candidates under the same lock used by record-mistake.
       const returned = returnPrinciplesToIncubator(
         loadCandidates(paths.candidatesFile),
@@ -287,6 +316,10 @@ function tryGlobalRollback(context: GlobalRun): EvolveResult | undefined {
       catch (err) { syncNote = ` Post-rollback sync failed: ${(err as Error).message}`; }
       return rollback;
     });
+    if (!rb) return { action: "no_change", status: "no_change", date: dateStr, scorecard, retroPath,
+      warnings: ["Evaluated rollback pending automatic retry"] };
+    const push = config.schemaVersion === 2 && config.publish.autoGitPush && !syncNote
+      ? await reconcilePublishedPack(config, paths, { push: true, reason: "automatic rollback", mockHandler: opts.mockHandler }) : undefined;
 
     writeRetroReport(retroPath, {
       date: dateStr,
@@ -304,6 +337,7 @@ function tryGlobalRollback(context: GlobalRun): EvolveResult | undefined {
       newVersion: rb.newVersion,
       rolledBackFromTag: rb.restoredFromTag,
       rollbackRedeployed: !syncNote,
+      ...(push ? { push } : {}),
       retroPath,
     };
   }
@@ -403,6 +437,7 @@ async function proposeGlobalChanges(context: GlobalRun, work: GlobalWork) {
   // also triggers the fallback retry when one is configured.
   const run = await runWithOptionalFallback(config.runner, prompt, {
     paths,
+    beforeInvoke: () => assertEvolutionEnabled(config, paths),
     mockHandler: opts.mockHandler,
     parseAndValidate: (raw) => parseEvolutionProposal(raw),
   });
@@ -490,7 +525,7 @@ async function stageAndFinishGlobalEvolution(context: GlobalRun, work: GlobalWor
       try {
         const repair = await runLintRepair(config.runner, {
           mode: opts.mode, date: dateStr, originalProposal: proposal, lintIssues: lint.issues, coreMarkdown, manifest,
-        }, { paths, mockHandler: opts.mockHandler });
+        }, { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths) });
         const repaired = repair.parsed!;
         const fresh = path.join(stagingRoot, "pack-repaired");
         stage(fresh, repaired);
@@ -544,7 +579,7 @@ async function stageAndFinishGlobalEvolution(context: GlobalRun, work: GlobalWor
       incidents,
       candidates: gated.candidates,
       redactOpts: { homeDir: paths.homeDir, denylistPatterns: getGlobalDenylistPatterns(config) },
-    }), { paths, mockHandler: opts.mockHandler });
+    }), { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths) });
     if (reviewerOutcome && !reviewerOutcome.approved) {
       if (!opts.dryRun) {
         writeRetroReport(retroPath, {
@@ -608,6 +643,7 @@ function queueGlobalReview(context: GlobalRun, verified: VerifiedGlobalProposal,
     // Must run BEFORE the finally-block removes staging: the artifact
     // snapshots the exact staged tree onto a dedicated review branch.
     const artifact = withPackWriteLock(config, paths, () => {
+      assertEvolutionEnabled(config, paths);
       assertCurrentBase();
       return publishReviewArtifact({
         repoDir: packDir,
@@ -664,6 +700,7 @@ async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGloba
 
   // Keep publish, deployment, and compensation serialized against pulls and review applies.
   const published = withPackWriteLock<EvolveResult>(config, paths, (sync) => {
+    assertEvolutionEnabled(config, paths);
     assertCurrentBase();
     const commitPublication = config.schemaVersion === 2 || config.publish.autoGitCommitTag;
     if (commitPublication && isGitRepo(packDir)) assertPublishBranch(packDir, config.pack.branch);
@@ -671,6 +708,7 @@ async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGloba
     const pub = publishStagedPack(packDir, stagingPack, {
       autoGitCommitTag: commitPublication,
       autoGitPush: false,
+      deferTag: config.schemaVersion === 2,
       extraDenylist: getGlobalDenylistPatterns(config),
       commitMessage: `chore(pack): evolve ${pubLabel(opts.mode)} v${nextVersion}`,
       branch: config.pack.branch,
@@ -679,6 +717,7 @@ async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGloba
 
     try {
       assertCompleteSync(sync({ noPull: true }));
+      recordAppliedRuleChange(config, paths, "generation");
     } catch (syncErr) {
       // Never leave a "published but unsynced" dirty state: roll back to the
       // previous stable tag immediately (auto mode).
@@ -690,6 +729,8 @@ async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGloba
           autoGitCommitTag: config.schemaVersion === 2 || config.publish.autoGitCommitTag,
           autoGitPush: config.publish.autoGitPush,
           deferPush: true,
+          deferTag: config.schemaVersion === 2,
+          preferLocalRelease: config.schemaVersion === 2,
           extraDenylist: getGlobalDenylistPatterns(config),
           branch: config.pack.branch,
           remote: config.pack.remoteUrl,
@@ -783,7 +824,8 @@ async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGloba
       reviewerOutcome,
     };
   });
-  if (published.action !== "published" || !config.publish.autoGitPush) return published;
+  if ((published.action !== "published" && !(config.schemaVersion === 2 && published.action === "rolled_back" &&
+      published.rollbackRedeployed)) || !config.publish.autoGitPush) return published;
   const push = await reconcilePublishedPack(config, paths, { push: true, reason: "publish", mockHandler: opts.mockHandler });
   return { ...published, newVersion: push.version ?? published.newVersion, push };
 }

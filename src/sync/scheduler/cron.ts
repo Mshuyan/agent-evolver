@@ -2,10 +2,115 @@ import { execFileSync } from "node:child_process";
 import type { EvolverPaths } from "../../paths.js";
 import type { EvolverConfig } from "../../types.js";
 import { DEFAULT_EXEC_TIMEOUT_MS, SCHEDULER_TRIGGER, errMessage, requireExecutor, schedulerRollback } from "./shared.js";
-import type { SchedulerAdapter, SchedulerOptions, SchedulerResult } from "./types.js";
+import { nativeScheduleExpressions, scheduleTimezone, selectedTask } from "./plan.js";
+import { SCHEDULER_TASK_KINDS, type SchedulerAdapter, type SchedulerOptions, type SchedulerResult, type SchedulerTaskKind } from "./types.js";
 
 const CRON_BEGIN = "# AGENT-EVOLVER:BEGIN";
 const CRON_END = "# AGENT-EVOLVER:END";
+const COMMANDS = ["sync --quiet", "evolve --mode daily", "evolve --mode weekly"] as const;
+const CRON_TIME_FIELDS = /^(\S+\s+\S+\s+\S+\s+\S+\s+\S+)\s+/;
+
+function requireCronTimezoneSupport(opts?: SchedulerOptions): void {
+  let supported = opts?.cronTimeZoneSupported;
+  if (supported === undefined && !opts?.crontabRead && !opts?.crontabWrite) {
+    // Only recognize a provider whose daemon documents CRON_TZ. Accepting a
+    // variable assignment in `crontab -l` alone says nothing about its effect.
+    try {
+      supported = /\bCronie\b/i.test(execFileSync("crontab", ["-V"], {
+        encoding: "utf8", timeout: DEFAULT_EXEC_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"],
+      }));
+    } catch { supported = false; }
+  }
+  if (!supported) throw new Error("未确认本机 cron 支持 CRON_TZ，未将宿主时区当作配置时区");
+}
+
+function cronModelExpressions(config: EvolverConfig, kind: SchedulerTaskKind, opts?: SchedulerOptions): string[] {
+  const parts = nativeScheduleExpressions(config, kind, opts);
+  if (parts.some((expr) => !/^[\d*/,\-]+ +[\d*/,\-]+ +[\d*/,\-]+ +[a-z\d*/,\-]+ +[a-z\d*/,\-]+$/i.test(expr))) {
+    throw new Error(`无效的 ${kind} cron 排程`);
+  }
+  return parts;
+}
+
+function parseCronBlock(raw: string, paths: EvolverPaths) {
+  const newline = raw.includes("\r\n") ? "\r\n" : "\n";
+  const lines = raw.split(/\r?\n/);
+  const starts = lines.flatMap((line, i) => line.trim() === CRON_BEGIN ? [i] : []);
+  const ends = lines.flatMap((line, i) => line.trim() === CRON_END ? [i] : []);
+  const jobs: Array<{ index: number; kind: SchedulerTaskKind; expression: string; enabled: boolean; zone: string | undefined }> = [];
+  if (!starts.length && !ends.length) return { lines, newline, jobs, start: -1, end: -1 };
+  const start = starts[0]!, end = ends[0]!;
+  if (starts.length !== 1 || ends.length !== 1 || start >= end) throw new Error("无法安全识别已有的 cron 定时任务区块");
+  let zone: string | undefined;
+  for (let i = 0; i < end; i++) {
+    const text = lines[i]!.trim();
+    const zoneMatch = /^CRON_TZ\s*=\s*["']?([^\s"']+)["']?$/.exec(text);
+    if (zoneMatch) zone = zoneMatch[1];
+    if (i <= start) continue;
+    const body = text.replace(/^#\s*/, "");
+    const expression = CRON_TIME_FIELDS.exec(body)?.[1]?.replace(/\s+/g, " ");
+    const command = COMMANDS.findIndex((cmd) => body.endsWith(" " + cmd) || body.endsWith(" " + cmd + " --trigger scheduler"));
+    if (command < 0 || !expression || !/^[0-9*/,-]/.test(expression)) continue;
+    const home = /\bAGENT_EVOLVER_HOME='([^']*)'/.exec(body)?.[1];
+    if (home !== undefined && home !== paths.evolverHome) throw new Error("cron 定时任务区块属于其他数据目录，未修改");
+    jobs.push({ index: i, kind: SCHEDULER_TASK_KINDS[command]!, expression, enabled: !text.startsWith("#"), zone });
+  }
+  return { lines, newline, jobs, start, end };
+}
+
+function installModelCron(config: EvolverConfig, paths: EvolverPaths, cliEntryPath: string, opts: SchedulerOptions | undefined,
+  warnings: string[], existing: string, readCron: () => string, writeCron: (text: string) => void): SchedulerResult {
+  const { lines, newline, jobs, start, end } = parseCronBlock(existing, paths);
+  const kinds = SCHEDULER_TASK_KINDS.filter((kind) => selectedTask(config, kind, jobs.some((job) => job.kind === kind), opts));
+  const cronLines: string[] = [];
+  if (!kinds.length) return { backend: "cron", filesWritten: [], cronLines, warnings };
+  requireCronTimezoneSupport(opts);
+  const zone = scheduleTimezone(config);
+  const quoted = (value: string) => `'${value.replaceAll("'", "'\\''").replaceAll("%", "\\%")}'`;
+  const cmdPrefix = `AGENT_EVOLVER_HOME=${quoted(paths.evolverHome)} AGENT_EVOLVER_TEST_HOME=${quoted(paths.homeDir)} TZ=${quoted(zone)} ${quoted(process.execPath)} ${quoted(cliEntryPath)}`;
+  const replacements = new Map<number, string[]>();
+  const inserted: string[] = [];
+  for (const kind of kinds) {
+    const entries = jobs.filter((job) => job.kind === kind);
+    if (opts?.taskChanges?.[kind] === undefined && opts?.refreshExisting && entries.some((entry) => entry.enabled !== entries[0]!.enabled)) {
+      throw new Error(`无法保留 ${kind} 的 cron 部分停用状态`);
+    }
+    const enabled = opts?.taskChanges?.[kind] ?? (!opts?.refreshExisting || entries[0]?.enabled === true);
+    const next = cronModelExpressions(config, kind, opts).map((expression) =>
+      `${enabled ? "" : "# "}${expression} ${cmdPrefix} ${COMMANDS[SCHEDULER_TASK_KINDS.indexOf(kind)]} ${SCHEDULER_TRIGGER.join(" ")}`);
+    cronLines.push(...next);
+    if (entries.length) entries.forEach(({ index }, i) => replacements.set(index, i === 0 ? next : []));
+    else inserted.push(...next);
+  }
+  // Give each managed set its own zone. Unchanged tasks are already built with
+  // the same zone except during a full timezone refresh.
+  let next: string;
+  if (start < 0) {
+    next = [existing.replace(/\r?\n$/, ""), CRON_BEGIN, `CRON_TZ=${zone}`, ...inserted, CRON_END, ""].filter((line, i) => line || i > 0).join(newline);
+  } else {
+    const zoneLine = lines.findIndex((line, i) => i > start && i < end && /^\s*CRON_TZ\s*=/.test(line));
+    if (lines.slice(start + 1, end).filter((line) => /^\s*CRON_TZ\s*=/.test(line)).length > 1) {
+      throw new Error("cron 区块包含多个时区赋值，未修改");
+    }
+    const zoneChanged = zoneLine < 0 || lines[zoneLine]!.trim() !== `CRON_TZ=${zone}`;
+    if (zoneChanged && lines.slice(end + 1).some((line) => line.trim() && !line.trimStart().startsWith("#"))) {
+      throw new Error("更改 cron 区块的时区会影响后续非托管条目，未修改");
+    }
+    if (zoneLine >= 0) replacements.set(zoneLine, []);
+    replacements.set(start, [CRON_BEGIN, `CRON_TZ=${zone}`]);
+    replacements.set(end, [...inserted, CRON_END]);
+    next = lines.flatMap((line, i) => replacements.get(i) ?? [line]).join(newline);
+  }
+  try {
+    if (next !== existing) {
+      writeCron(next);
+      const comparable = (text: string) => text.replaceAll("\r\n", "\n").replace(/\n*$/, "");
+      if (comparable(readCron()) !== comparable(next)) throw new Error("写入后回读的 crontab 与计划不一致");
+    }
+  }
+  catch (error) { schedulerRollback("cron 定时任务更新失败", error, (attempt) => attempt(() => writeCron(existing))); }
+  return { backend: "cron", filesWritten: [], cronLines, warnings };
+}
 
 /**
  * Read the user crontab. ONLY the explicit "no crontab for <user>" condition
@@ -114,6 +219,7 @@ function installCron(
     }
     throw error;
   }
+  if (config.syncModel) return installModelCron(config, paths, cliEntryPath, opts, warnings, existing, readCron, writeCron);
   if (opts?.refreshExisting) {
     const newline = existing.includes("\r\n") ? "\r\n" : "\n";
     const lines = existing.split(/\r?\n/);
@@ -183,6 +289,19 @@ function cronBlockJobCount(raw: string): number {
 export const cronAdapter = {
   backend: "cron",
   install: installCron,
+  expectedSchedule(config, kind, { opts }) {
+    requireCronTimezoneSupport(opts);
+    return cronModelExpressions(config, kind, opts).map((expr) => `${expr} ${scheduleTimezone(config)}`).sort().join("\n");
+  },
+  inspectTasks({ paths, opts }) {
+    const read = requireExecutor(opts?.crontabRead, defaultCrontabRead, paths, opts, "crontab");
+    const { jobs } = parseCronBlock(read(), paths);
+    return SCHEDULER_TASK_KINDS.flatMap((kind) => {
+      const found = jobs.filter((job) => job.kind === kind);
+      if (!found.length) return [];
+      return [{ kind, name: kind, enabled: found.some((job) => job.enabled), schedule: found.map((job) => `${job.expression} ${job.zone ?? "本地时区"}`).sort().join("\n") }];
+    });
+  },
   probe({ paths, opts }) {
     requireExecutor(opts?.crontabRead, defaultCrontabRead, paths, opts, "crontab")();
   },

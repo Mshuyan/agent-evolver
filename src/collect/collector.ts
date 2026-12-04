@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { isPathWithin, resolveCrossPlatformPath, toPosixSlashes } from "../utils/platform.js";
 import fs from "node:fs";
 import path from "node:path";
-import { getGlobalDenylistPatterns } from "../config.js";
+import { assertEvolutionEnabled, getGlobalDenylistPatterns } from "../config.js";
 import { expandTilde, resolveProjectPrivatePaths, resolveProjectRepoPaths, type EvolverPaths } from "../paths.js";
 import { readManifest } from "../pack/manifest.js";
 import { readProjectManifest } from "../pack/project-pack.js";
@@ -230,6 +230,7 @@ export async function collectSessionsAndIncidents(
   paths: EvolverPaths,
   opts?: CollectOptions
 ): Promise<CollectSummary> {
+  assertEvolutionEnabled(config, paths);
   const ignoreWatermarks = Boolean(opts?.ignoreWatermarks);
   // With --ignore-watermarks we run against a disposable in-memory store and
   // NEVER write it back over the persisted watermarks (which would reset
@@ -267,6 +268,7 @@ export async function collectSessionsAndIncidents(
     codex: [collectCodexSessions, paths.codexSessionsDir],
   } as const;
   for (const source of config.sources.enabled) {
+    assertEvolutionEnabled(config, paths);
     bySource[source] = 0;
     const adapter = adapters[source];
     if (!adapter) continue;
@@ -300,6 +302,7 @@ export async function collectSessionsAndIncidents(
   }
 
   const deployments = loadDeployments(paths.deploymentsFile);
+  assertEvolutionEnabled(config, paths);
   const principles = loadPackPrinciples(config, paths);
   for (const session of allSessions) {
     session.effectiveVersion = attributeVersion(session.startedAt, deployments);
@@ -459,6 +462,7 @@ export async function collectSessionsAndIncidents(
   const { incidents, projectIncidents } = opts?.dryRun
     ? { incidents: candidates.map(({ incident }) => incident), projectIncidents: commitProjects() }
     : withFileLockSync(paths.lockFile, () => {
+        assertEvolutionEnabled(config, paths);
         const incidents = persistIncidents(paths.incidentsDir, candidates);
         const projectIncidents = commitProjects();
         // A failed incident write must leave source progress retryable.

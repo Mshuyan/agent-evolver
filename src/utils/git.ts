@@ -188,13 +188,13 @@ function gitAddPaths(args: string[], opts: GitRunOptions): void {
   runGit(["--literal-pathspecs", ...args, "add", "-A", "--force", ...PATHSPEC_FROM_STDIN], opts);
 }
 
-export function gitTag(repoDir: string, tagName: string, message?: string): void {
+export function gitTag(repoDir: string, tagName: string, message?: string, target?: string): void {
   if (message) {
-    runGit([...gitIdentityArgs(repoDir), "tag", "-a", tagName, "-m", message], {
+    runGit([...gitIdentityArgs(repoDir), "tag", "-a", tagName, "-m", message, ...(target ? [target] : [])], {
       cwd: repoDir,
     });
   } else {
-    runGit(["tag", tagName], { cwd: repoDir });
+    runGit(["tag", tagName, ...(target ? [target] : [])], { cwd: repoDir });
   }
 }
 

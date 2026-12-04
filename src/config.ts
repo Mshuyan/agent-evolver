@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import type { EvolverPaths } from "./paths.js";
 import type {
   EvolutionScope,
@@ -193,6 +194,14 @@ export function saveConfig(paths: EvolverPaths, config: EvolverConfig): void {
   } else writeJsonAtomic(paths.configFile, config);
 }
 
+/** A newly disabled live policy must also stop callers holding a pre-run view. */
+export function assertEvolutionEnabled(config: EvolverConfig, paths: EvolverPaths): void {
+  if (config.syncModel?.evolve.enabled === false ||
+      (fs.existsSync(paths.configFile) && loadConfig(paths).syncModel?.evolve.enabled === false)) {
+    throw new Error("Evolution is disabled; session collection and model execution were stopped");
+  }
+}
+
 export function getGlobalDenylistPatterns(config: EvolverConfig): string[] {
   return [...new Set([...config.redaction.denylistPatterns, ...(config.redaction.globalDenylistPatterns ?? [])])];
 }
@@ -330,8 +339,9 @@ const registeredProjects: PatchField = (value, _current, key, access) => {
   });
 };
 
-const mergeConfigPatch = object({
-  pack: object({ localRepo: stringField, remoteUrl: nullable(stringField), branch: stringField, syncTtlHours: atLeastOne }),
+const packPatchFields = { localRepo: stringField, remoteUrl: nullable(stringField), branch: stringField, syncTtlHours: atLeastOne };
+const legacyPatchFields = {
+  pack: object(packPatchFields),
   sources: object({
     enabled: listOf(VALID_SOURCE_NAMES),
     autoDetect: booleanField,
@@ -352,7 +362,17 @@ const mergeConfigPatch = object({
     defaultScope: oneOf(VALID_SCOPES),
     crossProjectPromoteMinProjects: field("an integer >= 1", (v) => typeof v === "number" && Number.isInteger(v) && v >= 1),
   }, { registered: registeredProjects }),
-}, { schemaVersion: atLeastOne });
+};
+const mergeConfigPatch = object(legacyPatchFields, { schemaVersion: atLeastOne });
+const credentialsModePatch = object({ mode: oneOf(["system", "managed"]) });
+const mergeSyncModelPatch = object({
+  ...legacyPatchFields,
+  pack: object({ ...packPatchFields, credentials: object({ https: credentialsModePatch, ssh: credentialsModePatch }) }),
+  syncModel: object({ evolve: object({ enabled: booleanField }),
+    pull: object({ enabled: booleanField, checkOnOpen: booleanField }), push: object({ enabled: booleanField }) }),
+  targets: object({ enabled: listOf(VALID_TARGET_NAMES), claudeMode: oneOf(["rules", "claude-md"]) }),
+  publish: object({ mode: oneOf(["auto", "review"]) }),
+});
 
 function assertSyncModel(value: unknown): asserts value is SyncModelConfig {
   if (!isPlainObject(value)) throw new Error("Invalid syncModel: expected an object");
@@ -437,6 +457,17 @@ export function runtimeConfigFromView(view: EvolverConfigV2): EvolverConfig {
 
 export function saveSyncModelConfig(paths: EvolverPaths, view: EvolverConfigV2): void {
   validateSyncModel(view);
+  const existing = readConfigDocument(paths);
+  if (existing && (existing.schemaVersion === undefined || existing.schemaVersion === 1)) {
+    const directory = path.join(paths.privateDir, "migration");
+    const backup = path.join(directory, "config-before-v2.json");
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (!fs.existsSync(backup)) {
+      const original = fs.readFileSync(paths.configFile);
+      fs.writeFileSync(backup, original, { flag: "wx", mode: 0o600 });
+      if (!fs.readFileSync(backup).equals(original)) throw new Error("Cannot verify pre-migration configuration backup");
+    }
+  }
   writeJsonAtomic(paths.configFile, view);
 }
 
@@ -457,6 +488,24 @@ function applyValidatedPatch(config: EvolverConfig, patch: unknown): EvolverConf
   const current = structuredClone(config);
   if (!current.projects && isPlainObject(patch) && Object.hasOwn(patch, "projects")) {
     current.projects = structuredClone(DEFAULT_PROJECTS_CONFIG);
+  }
+  if (current.schemaVersion === 2) {
+    const next = mergeSyncModelPatch(patch, current, "") as EvolverConfig;
+    const delta = isPlainObject(patch) && isPlainObject(patch.syncModel) ? patch.syncModel : {};
+    const flags = next.syncModel!;
+    const change = (key: "evolve" | "pull" | "push") => isPlainObject(delta[key]) ? delta[key].enabled : undefined;
+    if (change("push") === true) {
+      if (!flags.evolve.enabled || change("pull") === false) {
+        throw new Error("syncModel.push.enabled requires both evolve and pull to be enabled");
+      }
+      flags.pull.enabled = true;
+    } else if (change("pull") === false || change("evolve") === false) {
+      flags.push.enabled = false;
+    }
+    validateSyncModel({ syncModel: next.syncModel, pack: { ...next.pack, credentials: next.pack.credentials } });
+    next.publish.autoGitPush = flags.push.enabled;
+    next.targets.syncHooks = flags.pull.enabled && flags.pull.checkOnOpen;
+    return next;
   }
   return mergeConfigPatch(patch, current, "") as EvolverConfig;
 }

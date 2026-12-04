@@ -52,18 +52,21 @@ export async function applyGlobalReview(
         lint.issues.filter((issue) => issue.severity === "error").map((issue) => "[" + issue.code + "] " + issue.message).join("; "));
     };
     const policy = {
-      autoGitCommitTag: config.publish.autoGitCommitTag,
+      autoGitCommitTag: config.schemaVersion === 2 || config.publish.autoGitCommitTag,
+      deferTag: config.schemaVersion === 2,
       branch: config.pack.branch,
       remote: config.pack.remoteUrl,
       ...lintOpts,
       commitMessage: "chore(pack): apply reviewed v" + record.version,
     };
-    const gitRelease = config.publish.autoGitCommitTag && isGitRepo(packDir);
+    const gitRelease = policy.autoGitCommitTag && isGitRepo(packDir);
     const releaseTag = "v" + record.version;
-    const matchesTaggedTree = () => !gitRelease || (gitTagExists(packDir, releaseTag) &&
-      gitIndexTreeOid(packDir) === gitTreeOid(packDir, "refs/tags/" + releaseTag));
+    const releaseRef = policy.deferTag ? "refs/agent-evolver/local-releases/" + releaseTag : "refs/tags/" + releaseTag;
+    const matchesTaggedTree = () => !gitRelease || ((policy.deferTag
+      ? Boolean(runGit(["for-each-ref", "--format=%(refname)", releaseRef], { cwd: packDir }))
+      : gitTagExists(packDir, releaseTag)) && gitIndexTreeOid(packDir) === gitTreeOid(packDir, releaseRef));
     const matchesPublishedBundle = () => gitRelease
-      ? gitIndexTreeOid(packDir, bundle, gitOwnedPackPaths(packDir, bundle)) === gitTreeOid(packDir, "refs/tags/" + releaseTag)
+      ? gitIndexTreeOid(packDir, bundle, gitOwnedPackPaths(packDir, bundle)) === gitTreeOid(packDir, releaseRef)
       : liveFingerprint === fingerprintPackTree(bundle);
     if (!record.publishedFingerprint && before === record.version &&
         matchesTaggedTree() && matchesPublishedBundle()) {
@@ -110,6 +113,7 @@ export async function applyGlobalReview(
       publishPackChanges(packDir, { ...policy, autoGitPush: false });
     }
     assertCompleteSync(sync({ noPull: true }));
+    recordAppliedRuleChange(config, paths, "review");
     markCandidatesPromoted(paths.candidatesFile, promotedMistakeClasses(record.proposal));
     const finishedAt = new Date();
     writeJsonAtomic(reviewArtifactPath, { ...record, appliedAt: finishedAt.toISOString(), appliedVersion: record.version });
@@ -149,9 +153,17 @@ export function inspectGlobalPack(config: EvolverConfig, paths: EvolverPaths) {
     }),
     changelogMarkdown: visibleText(path.join(packDir, "CHANGELOG.md")),
     pendingReviews: listGlobalReviews(paths),
+    pendingRuleConflicts: pendingRuleConflictStatus(paths),
+    pendingPublication: (() => {
+      const pending = readAppliedRuleChange(paths);
+      return pending ? { kind: pending.kind, appliedAt: pending.appliedAt,
+        tag: pending.release?.tag, branchConfirmed: pending.release?.branchConfirmed ?? false } : null;
+    })(),
     hardenSuggestions: readJson<HardenSuggestion[]>(paths.hardenSuggestionsFile, []),
     candidates: loadCandidates(paths.candidatesFile),
     recentRetros: loadRecentRetros(paths.retrosDir, formatDateInTimezone(new Date(), config.schedule.timezone), 7),
     rollbackTags: isGitRepo(packDir) ? gitListSemverTags(packDir) : [],
   };
 }
+import { recordAppliedRuleChange, readAppliedRuleChange } from "../../sync/rule-publication.js";
+import { pendingRuleConflictStatus } from "../../sync/conflict-state.js";

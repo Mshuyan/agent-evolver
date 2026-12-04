@@ -275,10 +275,10 @@ export function mergeChangelogs(base: string, local: string, remote: string, tem
 }
 
 /** Returns null only for an actual Git content conflict. */
-export function mergeText(base: string, local: string, remote: string, temp: string): string | null {
+export function mergeText(base: string, local: string, remote: string, temp: string, favor?: "ours" | "theirs"): string | null {
   const inputs = ["local", "base", "remote"].map((name) => path.join(temp, name));
   [local, base, remote].forEach((content, i) => fs.writeFileSync(inputs[i]!, content));
-  const result = spawnSync("git", ["merge-file", "-p", "--diff3", ...inputs], {
+  const result = spawnSync("git", ["merge-file", "-p", ...(favor ? ["--" + favor] : ["--diff3"]), ...inputs], {
     encoding: "utf8", windowsHide: true, timeout: 15_000, maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error) throw result.error;

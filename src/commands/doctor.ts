@@ -2,14 +2,17 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { loadDeployments } from "../collect/attribution.js";
-import { getGlobalDenylistPatterns } from "../config.js";
+import { getGlobalDenylistPatterns, loadConfig } from "../config.js";
+import { pendingRuleConflictStatus } from "../sync/conflict-state.js";
+import { withPackReconcileLock } from "../sync/reconcile.js";
 import { describeRunnerFailure } from "../evolve/runner-diagnostics.js";
 import { lintPack } from "../pack/lint.js";
 import { lintProjectPack } from "../pack/project-pack.js";
 import { checkPackPushReadiness, DEFAULT_PUSH_PROBE_TIMEOUT_MS } from "../pack/push-check.js";
 import type { EvolverPaths } from "../paths.js";
 import { expandTilde, resolveProjectRepoPaths } from "../paths.js";
-import { checkSchedulerHealth } from "../sync/scheduler.js";
+import { checkSchedulerHealth, refreshSchedulerOnDrift, type SchedulerHealthOptions } from "../sync/scheduler.js";
+import { readAppliedRuleChange } from "../sync/rule-publication.js";
 import type { EvolverConfig, SyncState } from "../types.js";
 import { readJson } from "../utils/fs.js";
 import { execCliSync, findExecutable } from "../utils/proc.js";
@@ -23,6 +26,8 @@ export interface DoctorOptions {
   runnerTimeoutMs?: number;
   pushTimeoutMs?: number;
   skipPushCheck?: boolean;
+  skipSchedulerRefresh?: boolean;
+  scheduler?: SchedulerHealthOptions;
   pathEnv?: string;
 }
 
@@ -249,6 +254,13 @@ export async function runDoctor(
   }
 
   // 4. Sync & deployment state
+  const pending = pendingRuleConflictStatus(paths);
+  if (pending.length) checks.push({ name: "pending-rule-conflicts", status: "warn",
+    detail: "Rule conflicts pending automatic retry: " + pending.map(({ kind, recoveryId }) => kind + " (" + recoveryId + ")").join(", ") });
+  const publication = readAppliedRuleChange(paths);
+  if (publication) checks.push({ name: "pending-rule-publication", status: "info",
+    detail: publication.release?.branchConfirmed ? "Branch confirmed; tag pending automatic retry: " + publication.release.tag
+      : "Applied local rules pending publication" });
   const lastRunnerFailure = readRunLogs(paths, { limit: 1, runnerFailure: true }).entries[0];
   if (lastRunnerFailure?.runnerFailure) {
     const failure = lastRunnerFailure.runnerFailure;
@@ -271,7 +283,17 @@ export async function runDoctor(
   });
 
   // 4b. OS scheduler health (systemd / cron / launchd / windows-task)
-  const schedHealth = checkSchedulerHealth(config, { paths });
+  if (config.schemaVersion === 2 && !opts?.skipSchedulerRefresh) {
+    try {
+      const drift = await withPackReconcileLock(paths, () => {
+        const live = fs.existsSync(paths.configFile) ? loadConfig(paths) : config;
+        return refreshSchedulerOnDrift(live, paths, opts?.scheduler);
+      });
+      if (drift.refreshAttempted || drift.warnings.length) checks.push({ name: "scheduler-refresh",
+        status: drift.warnings.length || !drift.refreshed ? "warn" : "ok", detail: [...drift.details, ...drift.warnings].join("; ") });
+    } catch { checks.push({ name: "scheduler-refresh", status: "warn", detail: "Could not check and refresh existing scheduler triggers" }); }
+  }
+  const schedHealth = checkSchedulerHealth(config, { ...opts?.scheduler, paths });
   checks.push({
     name: "scheduler",
     status:

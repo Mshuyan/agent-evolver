@@ -5,7 +5,8 @@ import type { EvolverPaths } from "../../paths.js";
 import type { EvolverConfig } from "../../types.js";
 import { ensureDir, writeFileAtomic } from "../../utils/fs.js";
 import { DEFAULT_EXEC_TIMEOUT_MS, SCHEDULER_TRIGGER, errMessage, requireExecutor, restoreSchedulerFile, schedulerRollback, snapshotSchedulerFiles, xmlEscape } from "./shared.js";
-import type { SchedulerAdapter, SchedulerOptions, SchedulerResult } from "./types.js";
+import { calendarSlotKeys, hostSchedulePlans, selectedTask } from "./plan.js";
+import { SCHEDULER_TASK_KINDS, type SchedulerAdapter, type SchedulerOptions, type SchedulerResult } from "./types.js";
 
 const LAUNCHD_LABELS = [
   "com.agent-evolver.sync",
@@ -30,6 +31,34 @@ interface LaunchdSchedule {
   xml: string;
   warning?: string;
 }
+
+function launchdModelXml(slots: string[]): string {
+  const getDict = (slot: string) => {
+    const [day, hour, minute] = slot.split(":");
+    return `<dict><key>Hour</key><integer>${hour}</integer><key>Minute</key><integer>${minute}</integer>${day === "*" ? "" : `<key>Weekday</key><integer>${day}</integer>`}</dict>`;
+  };
+  return `  <key>StartCalendarInterval</key>\n  ${slots.length === 1 ? getDict(slots[0]!) : `<array>${slots.map(getDict).join("\n")}</array>`}`;
+}
+
+function readLaunchdCalendar(plist: string): string | null {
+  if (/<key>\s*StartInterval\s*<\/key>/.test(plist)) return null;
+  const list = /<key>\s*StartCalendarInterval\s*<\/key>\s*(?:<array>([\s\S]*?)<\/array>|(<dict>[\s\S]*?<\/dict>))/i.exec(plist);
+  if (!list) return null;
+  const slots: string[] = [];
+  for (const [dict] of (list[1] ?? list[2] ?? "").matchAll(/<dict>[\s\S]*?<\/dict>/gi)) {
+    const entries = [...dict.matchAll(/<key>\s*(\w+)\s*<\/key>\s*<integer>\s*(\d+)\s*<\/integer>/gi)];
+    if (entries.length !== [...dict.matchAll(/<key>/gi)].length || entries.some((entry) => !["Hour", "Minute", "Weekday"].includes(entry[1]!))) return null;
+    const values = new Map(entries.map((entry) => [entry[1]!, Number(entry[2])]));
+    if (entries.length !== values.size || !values.has("Hour") || !values.has("Minute")) return null;
+    slots.push(`${values.has("Weekday") ? values.get("Weekday")! % 7 : "*"}:${values.get("Hour")}:${values.get("Minute")}`);
+  }
+  return slots.sort().join("\n") || null;
+}
+
+const isDisabled = (overrides: string, label: string) =>
+  [...overrides.matchAll(/"([^"]+)"\s*=>\s*(true|false|disabled|enabled)\b/g)]
+    .some((match) => match[1] === label && /^(true|disabled)$/.test(match[2]!));
+const launchdDomain = () => "gui/" + (process.getuid?.() ?? 0);
 
 /** Map a cron expression onto StartInterval / StartCalendarInterval XML. */
 function launchdScheduleXml(
@@ -84,7 +113,8 @@ function buildLaunchdPlist(
   cliEntryPath: string,
   scheduleXml: string
 ): string {
-  const programArgs = [process.execPath, cliEntryPath, ...args, ...SCHEDULER_TRIGGER]
+  const launcher = config.syncModel && args[0] === "sync" ? [path.join(import.meta.dirname, "launchd-sync-entry.js")] : [];
+  const programArgs = [process.execPath, ...launcher, cliEntryPath, ...args, ...SCHEDULER_TRIGGER]
     .map((a) => `    <string>${xmlEscape(a)}</string>`)
     .join("\n");
   const envEntries = [
@@ -143,24 +173,22 @@ function installLaunchd(
     { label: LAUNCHD_LABELS[1]!, args: ["evolve", "--mode", "daily"], cron: config.schedule.dailyEvolveCron, fallbackInterval: 24 * 3600 },
     { label: LAUNCHD_LABELS[2]!, args: ["evolve", "--mode", "weekly"], cron: config.schedule.weeklyEvolveCron, fallbackInterval: 7 * 24 * 3600 },
   ];
-  const specs = refresh ? all.filter(({ label }) => fs.existsSync(path.join(dir, label + ".plist"))) : all;
+  const specs = all.map((spec, i) => ({ ...spec, kind: SCHEDULER_TASK_KINDS[i]! }))
+    .filter(({ label, kind }) => selectedTask(config, kind, fs.existsSync(path.join(dir, label + ".plist")), opts));
   if (!specs.length) {
-    if (refresh && all.some(({ label }) => launchJobLoaded(launchctl, label))) {
+    if (refresh && all.some(({ label }) => !fs.existsSync(path.join(dir, label + ".plist")) && launchJobLoaded(launchctl, label))) {
       throw new Error("找不到已加载的 launchd 定时任务 plist，未更新");
     }
     return { backend: "launchd", filesWritten: [], cronLines: [], warnings };
   }
-  if (refresh && all.some(({ label }) => !specs.some((spec) => spec.label === label) && launchJobLoaded(launchctl, label))) {
+  if (refresh && all.some(({ label }) => !fs.existsSync(path.join(dir, label + ".plist")) && launchJobLoaded(launchctl, label))) {
     throw new Error("找不到已加载的 launchd 定时任务 plist，未更新");
   }
   ensureDir(dir);
 
   const filesWritten = specs.map(({ label }) => path.join(dir, label + ".plist"));
   const before = snapshotSchedulerFiles(filesWritten);
-  const domain = "gui/" + (process.getuid?.() ?? 0);
-  const isDisabled = (overrides: string, label: string) =>
-    [...overrides.matchAll(/"([^"]+)"\s*=>\s*(true|false|disabled|enabled)\b/g)]
-      .some((match) => match[1] === label && /^(true|disabled)$/.test(match[2]!));
+  const domain = launchdDomain();
   const overrides = launchctl(["print-disabled", domain]);
   const states = specs.map(({ label }, i) => {
     const disabled = isDisabled(overrides, label);
@@ -176,20 +204,34 @@ function installLaunchd(
   try {
     for (const [i, spec] of specs.entries()) {
       const file = filesWritten[i]!;
-      const schedule = launchdScheduleXml(spec.cron, spec.fallbackInterval, spec.label);
+      const schedule: LaunchdSchedule = config.syncModel
+        ? { xml: launchdModelXml(calendarSlotKeys(hostSchedulePlans(config, spec.kind, opts))) }
+        : launchdScheduleXml(spec.cron, spec.fallbackInterval, spec.label);
       if (refresh && schedule.warning) throw new Error(schedule.warning);
       if (schedule.warning) localWarnings.push(schedule.warning);
       const original = states[i]!;
+      const desired = opts?.taskChanges?.[spec.kind];
+      if (config.syncModel && refresh && spec.kind === "sync" && original.loaded && !opts?.launchctlExec &&
+          process.platform === "darwin" && process.argv.includes("sync") && process.argv.includes("scheduler") &&
+          process.env.AGENT_EVOLVER_LAUNCHD_SYNC_ISOLATED !== "1") {
+        throw new Error("当前旧版 launchd 同步进程不能安全重载自身，已保留现有任务。请由安装器或 doctor 刷新已有任务。");
+      }
+      if (config.syncModel && refresh && desired === undefined && original.loaded && original.disabled) {
+        throw new Error("无法在不临时启用任务的情况下刷新已加载但停用的 launchd 任务：" + spec.label);
+      }
       changed.push(i);
       if (original.loaded) launchctl(["unload", file]);
       writeFileAtomic(file, buildLaunchdPlist(spec.label, spec.args, config, paths, cliEntryPath, schedule.xml));
-      if (!refresh || original.loaded) {
-        attemptedLoad.add(i);
-        launchctl(["load", ...(original.disabled ? ["-w"] : []), file]);
-        if (refresh && original.disabled) launchctl(["disable", domain + "/" + spec.label]);
+      if (desired !== undefined && desired === original.disabled) {
+        launchctl([desired ? "enable" : "disable", domain + "/" + spec.label]);
       }
-      if (refresh && (launchJobLoaded(launchctl, spec.label) !== original.loaded ||
-        isDisabled(launchctl(["print-disabled", domain]), spec.label) !== original.disabled)) {
+      if (!refresh || (desired ?? original.loaded)) {
+        attemptedLoad.add(i);
+        launchctl(["load", ...(desired === undefined && original.disabled ? ["-w"] : []), file]);
+        if (refresh && desired === undefined && original.disabled) launchctl(["disable", domain + "/" + spec.label]);
+      }
+      if (refresh && (launchJobLoaded(launchctl, spec.label) !== (desired ?? original.loaded) ||
+        isDisabled(launchctl(["print-disabled", domain]), spec.label) !== (desired === undefined ? original.disabled : !desired))) {
         throw new Error("未能保留 launchd 定时任务的启停状态：" + spec.label);
       }
     }
@@ -203,10 +245,13 @@ function installLaunchd(
           if (launchJobLoaded(launchctl, label)) launchctl(["unload", file]);
         });
         attempt(() => restoreSchedulerFile(file, before.get(file)));
+        if (opts?.taskChanges?.[specs[i]!.kind] !== undefined) attempt(() => {
+          if (isDisabled(launchctl(["print-disabled", domain]), label) && !original.disabled) launchctl(["enable", domain + "/" + label]);
+        });
         if (original.loaded) attempt(() => {
           if (!launchJobLoaded(launchctl, label)) launchctl(["load", ...(original.disabled ? ["-w"] : []), file]);
         });
-        if (original.disabled && attemptedLoad.has(i)) attempt(() => launchctl(["disable", domain + "/" + label]));
+        if (original.disabled && (attemptedLoad.has(i) || opts?.taskChanges?.[specs[i]!.kind] !== undefined)) attempt(() => launchctl(["disable", domain + "/" + label]));
       }
     });
   }
@@ -218,6 +263,19 @@ function installLaunchd(
 export const launchdAdapter = {
   backend: "launchd",
   install: installLaunchd,
+  expectedSchedule(config, kind, { opts }) { return calendarSlotKeys(hostSchedulePlans(config, kind, opts)).join("\n"); },
+  inspectTasks({ paths, opts }) {
+    const launchctl = requireExecutor(opts?.launchctlExec, defaultLaunchctl, paths, opts, "launchctl");
+    const dir = launchAgentsDir(paths, opts);
+    const overrides = launchctl(["print-disabled", launchdDomain()]);
+    return SCHEDULER_TASK_KINDS.flatMap((kind, i) => {
+      const name = LAUNCHD_LABELS[i]!;
+      const file = path.join(dir, name + ".plist");
+      const active = launchJobLoaded(launchctl, name);
+      if (!fs.existsSync(file) && !active) return [];
+      return [{ kind, name, active, enabled: !isDisabled(overrides, name), schedule: fs.existsSync(file) ? readLaunchdCalendar(fs.readFileSync(file, "utf8")) : null }];
+    });
+  },
   probe({ paths, opts }) {
     requireExecutor(opts?.launchctlExec, defaultLaunchctl, paths, opts, "launchctl")(["list"]);
   },

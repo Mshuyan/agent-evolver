@@ -26,6 +26,50 @@ export interface SchedulerOptions {
   launchAgentsDir?: string;
   launchctlExec?: (args: string[]) => string;
   schtasksExec?: (args: string[]) => string;
+  hostname?: string;
+  hostTimezone?: string;
+  now?: Date;
+  /** Positive verification of cron daemon CRON_TZ support, injectable for tests. */
+  cronTimeZoneSupported?: boolean;
+  /** Internal selectors shared by explicit config changes and refresh-existing. */
+  taskKinds?: readonly SchedulerTaskKind[];
+  taskChanges?: Partial<Record<SchedulerTaskKind, boolean>>;
+  createEnabledTasks?: boolean;
+}
+
+export const SCHEDULER_TASK_KINDS = ["sync", "daily", "weekly"] as const;
+export type SchedulerTaskKind = typeof SCHEDULER_TASK_KINDS[number];
+
+export interface SchedulerTaskState {
+  kind: SchedulerTaskKind;
+  name: string;
+  enabled: boolean;
+  active?: boolean;
+  schedule: string | null;
+}
+
+export interface SchedulerTaskStatus {
+  kind: SchedulerTaskKind;
+  backend: ActiveSchedulerBackend;
+  expected: { enabled: boolean; schedule: string };
+  actual: SchedulerTaskState | null;
+  drift: boolean;
+  scheduleDrift: boolean;
+}
+
+export interface SchedulerDriftReport {
+  available: boolean;
+  refreshAttempted: boolean;
+  refreshed: boolean;
+  details: string[];
+  warnings: string[];
+  tasks: SchedulerTaskStatus[];
+}
+
+export interface SchedulerConfigResult {
+  ok: boolean;
+  skipped?: boolean;
+  warnings: string[];
 }
 
 export interface SchedulerResult {
@@ -78,6 +122,8 @@ export interface SchedulerAdapter {
     warnings: string[],
   ): SchedulerResult;
   uninstall(context: SchedulerHostContext, result: SchedulerUninstallResult): void;
+  inspectTasks(context: SchedulerHostContext): SchedulerTaskState[];
+  expectedSchedule(config: EvolverConfig, kind: SchedulerTaskKind, context: SchedulerHostContext): string;
   /** Check access to the backend without creating, enabling, or removing anything. */
   probe(context: SchedulerHostContext): void;
   inspect(config: EvolverConfig, context: SchedulerHostContext, details: string[]): SchedulerHealthReport | null;

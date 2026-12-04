@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { resolvePaths, type EvolverPaths } from "../paths.js";
 import type { EvolverConfig, ReviewerFeedback, RunnerSpec } from "../types.js";
@@ -12,6 +13,9 @@ export interface RunnerExecutionOptions {
   paths?: EvolverPaths;
   /** Keep merge prompts detached from the user's Codex configuration. */
   ignoreCodexUserConfig?: boolean;
+  /** Untrusted rule text is data. Only this enforced runner profile may see it. */
+  ruleDecision?: boolean;
+  beforeInvoke?: () => void;
 }
 
 function runnerEffort(spec: RunnerSpec): string | undefined {
@@ -23,13 +27,41 @@ export function runnerWorkRoot(paths: EvolverPaths): string {
   return path.join(paths.privateDir, "runner-work");
 }
 
-export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string, cwd: string, ignoreCodexUserConfig = false) {
+const agyRuleSettings = JSON.stringify({
+  allowNonWorkspaceAccess: false,
+  toolPermission: "request-review",
+  permissions: { deny: ["read_file(*)", "write_file(*)", "command(*)", "unsandboxed(*)",
+    "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"] },
+});
+
+/** Do not silently fall back to a writable CLI profile for a rule decision. */
+export function supportsRuleDecisions(spec: RunnerSpec): boolean {
+  return ["openai-compatible", "mock", "codex-cli", "antigravity-cli", "claude-cli"].includes(spec.adapter);
+}
+
+function hasAgyExecutableCustomizations(paths: EvolverPaths): boolean {
+  // Session permission settings do not disable startup hooks or plugin code.
+  // Do not modify or copy the user's configuration or authentication material.
+  if (process.env.ANTIGRAVITY_CONFIG_REL_DIR) return true;
+  return [...new Set([paths.homeDir, os.homedir()])].some((home) => {
+    const config = path.join(home, ".gemini", "config");
+    if (["hooks.json", "mcp_config.json"].some((file) =>
+      fs.lstatSync(path.join(config, file), { throwIfNoEntry: false }))) return true;
+    const plugins = path.join(config, "plugins");
+    const entries = fs.lstatSync(plugins, { throwIfNoEntry: false });
+    return Boolean(entries && (!entries.isDirectory() || fs.readdirSync(plugins).length));
+  });
+}
+
+export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string, cwd: string, ignoreCodexUserConfig = false, ruleDecision = false) {
   const effort = runnerEffort(spec);
   const cli = (command: string, args: string[], stdinArgs?: string[]) =>
     ({ command, args, windowsPrompt: { text: prompt, stdinArgs } });
 
   if (spec.adapter === "claude-cli") {
     const args = ["--output-format", "text", "--no-session-persistence", "--tools", "", "--disable-slash-commands"];
+    if (ruleDecision) args.push("--bare", "--disallowedTools", "*", "--strict-mcp-config",
+      "--mcp-config", '{"mcpServers":{}}');
     if (spec.model && spec.model !== "default") {
       args.push("--model", spec.model);
     }
@@ -39,6 +71,7 @@ export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string, cwd: 
 
   if (spec.adapter === "antigravity-cli") {
     const args = ["-p", prompt, "--output-format", "text", "--disable-slash-commands"];
+    if (ruleDecision) args.push("--mode=plan", "--settings", agyRuleSettings);
     if (spec.model && spec.model !== "default") {
       args.push("--model", spec.model);
     }
@@ -62,7 +95,8 @@ export function buildRunnerCliInvocation(spec: RunnerSpec, prompt: string, cwd: 
   if (spec.adapter === "codex-cli") {
     // Codex returns the proposal on stdout. The core alone stages and publishes it.
     const args = ["exec", "--cd", cwd, "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check"];
-    if (ignoreCodexUserConfig) args.push("--ignore-user-config");
+    if (ignoreCodexUserConfig || ruleDecision) args.push("--ignore-user-config");
+    if (ruleDecision) args.unshift("--ask-for-approval", "never");
     if (spec.model && spec.model !== "default") {
       args.push("-m", spec.model);
     }
@@ -78,6 +112,7 @@ export async function invokeRunner(
   prompt: string,
   opts?: RunnerExecutionOptions
 ): Promise<string> {
+  opts?.beforeInvoke?.();
   const effort = runnerEffort(spec);
   const timeoutMs = Math.max(5, spec.timeoutSeconds || 600) * 1000;
   if (spec.adapter === "mock") {
@@ -91,13 +126,17 @@ export async function invokeRunner(
   }
 
   const root = runnerWorkRoot(opts?.paths ?? resolvePaths());
-  const cli = buildRunnerCliInvocation(spec, prompt, root, opts?.ignoreCodexUserConfig);
+  if (opts?.ruleDecision && (!supportsRuleDecisions(spec) ||
+      (spec.adapter === "antigravity-cli" && hasAgyExecutableCustomizations(opts.paths ?? resolvePaths())))) {
+    throw new Error(spec.adapter + " is not eligible for rule decisions in this configuration");
+  }
+  const cli = buildRunnerCliInvocation(spec, prompt, root, opts?.ignoreCodexUserConfig, opts?.ruleDecision);
   if (cli) {
     let cwd: string | undefined;
     try {
       fs.mkdirSync(root, { recursive: true, mode: 0o700 });
       cwd = fs.mkdtempSync(path.join(root, "run-"));
-      const invocation = buildRunnerCliInvocation(spec, prompt, cwd, opts?.ignoreCodexUserConfig)!;
+      const invocation = buildRunnerCliInvocation(spec, prompt, cwd, opts?.ignoreCodexUserConfig, opts?.ruleDecision)!;
       return (opts?.execCli ?? execCliSync)(invocation.command, invocation.args, {
         cwd,
         stdio: ["pipe", "pipe", "pipe"],

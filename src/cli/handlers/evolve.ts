@@ -9,11 +9,12 @@ import { writeReport } from "../../evolve/reports.js";
 import { pruneRetros } from "../../evolve/retros.js";
 import { lintPack } from "../../pack/lint.js";
 import { inspectRuleRemote, requireRuleRemote, ruleGitEnv } from "../../pack/git-transport.js";
-import { previewPackRollback, rollbackPack } from "../../pack/publish.js";
+import { previewPackRollback } from "../../pack/publish.js";
 import { expandTilde, resolveProjectPrivatePaths, resolveProjectRepoPaths } from "../../paths.js";
-import { pushAppliedRollback, withPackWriteLock } from "../../sync/syncer.js";
+import { pushAppliedRollback, reconcilePublishedPack, withPackWriteLockAsync } from "../../sync/syncer.js";
+import { rollbackRulePackLocked } from "../../sync/rollback-decision.js";
 import type { EvolutionScope } from "../../types.js";
-import { resolveGitRemote, runGit } from "../../utils/git.js";
+import { gitLsRemoteTags, parseSemverTuple, resolveGitRemote, runGit } from "../../utils/git.js";
 import { readRunLogs } from "../../utils/run-log.js";
 import { formatDateInTimezone } from "../../utils/time.js";
 import { asString, oneOfFlag, rejectUnsupportedDryRun, textFlag, validateDateFlag, versionAt } from "../args.js";
@@ -183,54 +184,88 @@ export async function rollback({ flags, config, paths, logRun, globalVersion, cl
   const toTag = asString(flags.to);
   const revertTag = asString(flags.revert);
   if ((flags.to && !toTag) || (flags.revert && !revertTag)) throw new Error("Rollback selection requires a version");
+  if (toTag && revertTag) throw new Error("--to and --revert select different rollback operations");
   const remote = config.pack.remoteUrl && resolveGitRemote(config.pack.remoteUrl);
   const checkRemoteBase = () => {
     if (!config.syncModel?.pull.enabled || !remote) return;
-    const probe = inspectRuleRemote(remote, config.pack.branch, ruleGitEnv(remote, paths, config.pack.credentials));
+    const env = ruleGitEnv(remote, paths, config.pack.credentials);
+    const probe = inspectRuleRemote(remote, config.pack.branch, env);
     if (probe.status === "empty") return;
     requireRuleRemote(probe);
     try { runGit(["merge-base", "--is-ancestor", probe.head, "HEAD"], { cwd: packDir }); }
     catch { throw new Error("Remote rules have not been incorporated; sync before rolling back"); }
+    // A branch may have been fetched before the publisher confirmed its tag.
+    // Read the advertised tags without importing or moving any local refs.
+    const tags = gitLsRemoteTags(remote, packDir, true, env).flatMap(({ tag, hash, peeled }) => {
+      const oid = peeled ?? hash;
+      return parseSemverTuple(tag) && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(oid) ? [[tag, oid] as const] : [];
+    });
+    if (!tags.length) return;
+    const input = [...new Set(tags.map(([, oid]) => oid))].join("\n") + "\n";
+    const commits = new Set(runGit(["cat-file", "--batch-check=%(objectname) %(objecttype)"], { cwd: packDir, input })
+      .split("\n").filter((line) => line.endsWith(" commit")).map((line) => line.split(" ")[0]));
+    return new Map(tags.filter(([, oid]) => commits.has(oid)));
   };
   if (flags.preview === true) {
     if (!toTag || revertTag) throw new Error("Rollback preview requires --to <tag>");
-    checkRemoteBase();
-    process.stdout.write(JSON.stringify(previewPackRollback(packDir, toTag), null, 2) + "\n");
+    const remoteReleases = checkRemoteBase();
+    process.stdout.write(JSON.stringify(previewPackRollback(packDir, toTag, remoteReleases), null, 2) + "\n");
     return;
   }
-  const result = await logRun("rollback", { version: globalVersion }, (log) => withPackWriteLock(config, paths, (sync) => {
-    checkRemoteBase();
-    const rb = rollbackPack(packDir, {
-      toTag,
-      revertTag,
-      expectedHead: asString(flags["expect-head"]),
-      expectedPreview: asString(flags["expect-preview"]),
-      reason,
-      autoGitCommitTag: config.schemaVersion === 2 || config.publish.autoGitCommitTag,
-      autoGitPush: config.publish.autoGitPush,
-      deferPush: true,
-      branch: config.pack.branch,
-      remote: config.pack.remoteUrl,
-      extraDenylist: getGlobalDenylistPatterns(config),
-    });
-    const synced = sync({ noPull: true, cliEntryPath, force: true });
-    let pushed = false;
-    if (!synced.incompleteTargets.length && config.publish.autoGitPush &&
-        (config.schemaVersion === 2 || config.publish.autoGitCommitTag)) {
-      try {
-        pushed = pushAppliedRollback(config, paths, rb.newTag);
-      } catch (error) {
-        if (config.schemaVersion === 1) {
-          const denied = /pre-receive hook declined/i.test(String((error as { stderr?: unknown }).stderr ?? ""));
-          throw new Error("Rollback applied locally; Git push failed" + (denied ? " (pre-receive hook declined)" : ""));
-        }
-        synced.warnings = [...(synced.warnings ?? []), "Rollback applied locally; ordinary Git push was not confirmed"];
+  const result = await logRun("rollback", { version: globalVersion }, async (log) => {
+    const applied = await withPackWriteLockAsync(config, paths, async (sync) => {
+      const remoteReleases = revertTag ? undefined : checkRemoteBase();
+      const decision = await rollbackRulePackLocked(config, paths, {
+        toTag,
+        revertTag,
+        expectedHead: asString(flags["expect-head"]),
+        expectedPreview: asString(flags["expect-preview"]),
+        reason,
+        autoGitCommitTag: config.schemaVersion === 2 || config.publish.autoGitCommitTag,
+        autoGitPush: config.publish.autoGitPush,
+        deferPush: true,
+        deferTag: config.schemaVersion === 2,
+        branch: config.pack.branch,
+        remote: config.pack.remoteUrl,
+        remoteReleases,
+        extraDenylist: getGlobalDenylistPatterns(config),
+      });
+      if ("pending" in decision) {
+        log.status = "warn";
+        log.summary = "Rollback pending automatic retry";
+        return { ...decision, pushed: false };
       }
+      const rb = decision.result;
+      let synced;
+      try { synced = sync({ noPull: true, cliEntryPath, force: true }); }
+      catch (error) {
+        if (config.schemaVersion !== 2) throw error;
+        throw new Error("Rollback committed locally but application did not complete; no push attempted: " + (error as Error).message);
+      }
+      let pushed = false;
+      if (!synced.incompleteTargets.length && (config.schemaVersion === 2 ||
+          (config.publish.autoGitPush && config.publish.autoGitCommitTag))) {
+        try {
+          pushed = pushAppliedRollback(config, paths, rb.newTag);
+        } catch (error) {
+          if (config.schemaVersion === 1) {
+            const denied = /pre-receive hook declined/i.test(String((error as { stderr?: unknown }).stderr ?? ""));
+            throw new Error("Rollback applied locally; Git push failed" + (denied ? " (pre-receive hook declined)" : ""));
+          }
+          synced.warnings = [...(synced.warnings ?? []), "Rollback applied locally; ordinary Git push was not confirmed"];
+        }
+      }
+      log.status = synced.warnings?.length || synced.incompleteTargets.length ? "warn" : "ok";
+      log.versionAfter = rb.newVersion;
+      return { rollback: rb, synced, pushed };
+    });
+    if (applied.synced && !applied.synced.incompleteTargets.length && config.schemaVersion === 2 && config.publish.autoGitPush) {
+      const push = await reconcilePublishedPack(config, paths, { push: true, reason: "rollback" });
+      if (push.warnings.length) log.status = "warn";
+      return { ...applied, pushed: push.pushed, push };
     }
-    log.status = synced.warnings?.length ? "warn" : "ok";
-    log.versionAfter = rb.newVersion;
-    return { rollback: rb, synced, pushed };
-  }));
+    return applied;
+  });
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }
 

@@ -10,6 +10,8 @@ import {
   uninstallProject,
 } from "../../commands/project.js";
 import { recordMistake } from "../../commands/record-mistake.js";
+import { loadConfig } from "../../config.js";
+import { withPackReconcileLock } from "../../sync/reconcile.js";
 import { asString, oneOfFlag, optionalBooleanFlag, rejectUnsupportedDryRun, textFlag } from "../args.js";
 import type { CliContext } from "../context.js";
 
@@ -38,7 +40,7 @@ export async function project({ positional, flags, config, paths, logRun }: CliC
     throw new Error("Supply a single project directory as [dir] or --project <dir>");
   }
   const dir = flaggedDir ?? positionalDir;
-  const execute = () => {
+  const execute = (config: CliContext["config"]) => {
     switch (sub) {
       case "enable": {
         const { config: _updatedConfig, ...enabled } = enableProject(config, paths, {
@@ -72,7 +74,18 @@ export async function project({ positional, flags, config, paths, logRun }: CliC
         throw new Error("Usage: agent-evolver project <enable|disable|list|status|apply|rollback|uninstall> [dir] [options]");
     }
   };
-  const result = mutating ? await logRun("project", { action: sub, scope: "project" }, execute) : execute();
+  const writesConfig = sub === "enable" || sub === "disable" || (sub === "uninstall" && flags["keep-config"] !== true);
+  const run = () => writesConfig ? withPackReconcileLock<Awaited<ReturnType<typeof execute>>>(
+    paths, () => execute(loadConfig(paths)),
+  ) : execute(config);
+  const result = mutating ? await logRun("project", { action: sub, scope: "project" }, async (log) => {
+    const result = await run();
+    if (sub === "rollback" && result && "pending" in result && result.pending) {
+      log.status = "warn";
+      log.summary = "Project rollback pending automatic retry";
+    }
+    return result;
+  }) : await run();
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }
 

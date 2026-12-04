@@ -6,12 +6,12 @@ import path from "node:path";
 import { redactText } from "../collect/redactor.js";
 import { getGlobalDenylistPatterns } from "../config.js";
 import { parseRunnerObject } from "../evolve/prompts.js";
-import { runWithOptionalFallback, type RunnerExecutionOptions } from "../evolve/runners.js";
+import { invokeRunner, supportsRuleDecisions, type RunnerExecutionOptions } from "../evolve/runners.js";
 import { lintPack } from "../pack/lint.js";
 import { inspectRuleRemote, requireRuleRemote, ruleGitEnv, validateRuleRemote } from "../pack/git-transport.js";
 import { parseCoreSections, parseManifest, prependChangelogEntry, readManifest } from "../pack/manifest.js";
 import { expandTilde, type EvolverPaths } from "../paths.js";
-import type { EvolverConfig, LintIssue, PackManifest } from "../types.js";
+import type { EvolverConfig, LintIssue, PackManifest, RunnerSpec } from "../types.js";
 import { readJson, writeJsonAtomic } from "../utils/fs.js";
 import {
   gitCurrentBranch, gitExportRefToDir, gitHasChanges, gitHeadHash, gitIdentityArgs, gitLatestSemverTag,
@@ -20,6 +20,7 @@ import {
 } from "../utils/git.js";
 import { withFileLock } from "../utils/lock.js";
 import { formatDateInTimezone } from "../utils/time.js";
+import { readPendingRuleConflicts, updatePendingRuleConflict } from "./conflict-state.js";
 import { applyManifestRepair, mergeChangelogs, mergeManifests, mergeText, nextMergeVersion, repairManifestProjection } from "./reconcile-content.js";
 import {
   checkoutBlockers, hasInterruptedActivation, prunePackRecoveries, recoveryState, recoveryWarning, resolvePackRecovery,
@@ -43,6 +44,7 @@ export interface ReconcileOptions extends RunnerExecutionOptions {
   strictPull?: boolean;
   expectedRemoteHead?: string;
   gitEnv?: NodeJS.ProcessEnv;
+  beforeRuleDecision?: () => void;
 }
 
 export interface RemoteObservation {
@@ -233,7 +235,7 @@ function readMergedOutput(raw: string, conflicts: Conflict[]): Map<string, strin
   }));
 }
 
-async function resolveConflicts(conflicts: Conflict[], config: EvolverConfig, opts: ReconcileOptions, feedback?: string) {
+async function resolveConflicts(conflicts: Conflict[], config: EvolverConfig, opts: ReconcileOptions, runner: RunnerSpec, feedback?: string) {
   const sanitize = (text: string | null | undefined) => {
     if (text == null) return text;
     const suffix = /[ \t\r\n]+$/.exec(text)?.[0] ?? "";
@@ -264,17 +266,7 @@ async function resolveConflicts(conflicts: Conflict[], config: EvolverConfig, op
   ].filter(Boolean).join("\n");
   let output: string;
   try {
-    const safeAdapter = (adapter: string) => adapter === "openai-compatible" || adapter === "mock";
-    const runner = opts.strictPull ? {
-      ...config.runner,
-      primary: safeAdapter(config.runner.primary.adapter) ? config.runner.primary :
-        config.runner.fallback && safeAdapter(config.runner.fallback.adapter) ? config.runner.fallback : null,
-      fallback: config.runner.fallback && safeAdapter(config.runner.fallback.adapter) ? config.runner.fallback : null,
-    } : config.runner;
-    if (!runner.primary) throw new MergeRunnerUnavailable("No tool-free rule merge runner is configured");
-    output = (await runWithOptionalFallback({ ...runner, primary: runner.primary }, prompt, {
-      ...opts, ignoreCodexUserConfig: true,
-    })).output;
+    output = await invokeRunner(runner, prompt, { ...opts, ruleDecision: true });
   } catch (error) {
     // Runner errors can include a command line with the private prompt or provider body.
     throw new MergeRunnerUnavailable("No configured merge runner completed successfully");
@@ -508,11 +500,18 @@ async function replay(
     feedback = "Merged pack failed lint: " + codeSummary(candidate.issues);
     addRepair(candidate.issues);
   }
-  if (!config.runner?.primary) throw new MergeRunnerUnavailable("No merge runner is configured");
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const configured = [config.runner?.primary, config.runner?.fallback, config.runner?.reviewer];
+  const runners = [...new Map(configured.filter((candidate): candidate is RunnerSpec =>
+    Boolean(candidate && supportsRuleDecisions(candidate))).map((candidate) => [JSON.stringify(candidate), candidate])).values()];
+  const unavailable = new Set<RunnerSpec>();
+  let lastFailure: Error = new MergeRunnerUnavailable("No restricted rule merge runner is configured");
+  for (const runner of Array.from({ length: 3 }, () => runners).flat()) {
+    if (opts.strictPull && unavailable.has(runner)) continue;
+    const before = new Map(files);
     try {
       if (conflicts.length) {
-        const outputs = await resolveConflicts(conflicts, config, opts, feedback);
+        opts.beforeRuleDecision?.();
+        const outputs = await resolveConflicts(conflicts, config, opts, runner, feedback);
         for (const { file, mode, repair } of conflicts) {
           let content = outputs.get(file)!;
           if (file === "manifest.json") {
@@ -536,22 +535,41 @@ async function replay(
       }
       return done(candidate.mergedTree, conflicts.map(({ file }) => file));
     } catch (error) {
-      if (!conflicts.length || !(error instanceof InvalidMergeOutput) || attempt === 2) throw error;
+      if (!(error instanceof InvalidMergeOutput || error instanceof MergeRunnerUnavailable)) throw error;
+      files = before;
+      if (error instanceof MergeRunnerUnavailable) unavailable.add(runner);
+      lastFailure = error;
       feedback = error.message;
     }
   }
-  throw new Error("Merge attempts exhausted");
+  throw lastFailure;
 }
 
 async function replayWithRecovery(
   repo: GitRunOptions, base: string | undefined, local: string, remote: string, tags: RemoteTagRef[], temp: string,
   config: EvolverConfig, paths: EvolverPaths, opts: ReconcileOptions,
 ) {
+  if (opts.strictPull) {
+    const previous = readPendingRuleConflicts(paths).pull;
+    let recoveryId = previous?.local === local && previous.incoming === remote && previous.base === (base ?? null)
+      ? previous.recoveryId : undefined;
+    const save = () => { recoveryId ??= snapshotRecovery(repo.cwd!, temp, "ai-conflict-pending", [], remote).id; };
+    try {
+      return { ...await replay(repo, base, local, remote, tags, temp, config,
+        { ...opts, paths: opts.paths ?? paths, beforeRuleDecision: save }), fallback: false };
+    } catch (error) {
+      if (!(error instanceof InvalidMergeOutput || error instanceof MergeRunnerUnavailable)) throw error;
+      save();
+      updatePendingRuleConflict(paths, "pull", { local, incoming: remote, base: base ?? null,
+        recoveryId: recoveryId!, attemptedAt: new Date().toISOString() });
+      throw error;
+    }
+  }
   const stateFile = path.join(paths.privateDir, "merge-ai-failures.json");
   const key = JSON.stringify([repo.cwd, config.pack.remoteUrl, config.pack.branch]);
   const state = readJson<{ key: string; consecutive: number } | null>(stateFile, null);
   try {
-    const merged = await replay(repo, base, local, remote, tags, temp, config, { ...opts, paths });
+    const merged = await replay(repo, base, local, remote, tags, temp, config, { ...opts, paths: opts.paths ?? paths });
     if (state?.key === key) writeJsonAtomic(stateFile, { key, consecutive: 0 });
     return { ...merged, fallback: false };
   } catch (error) {
@@ -559,7 +577,7 @@ async function replayWithRecovery(
     const consecutive = Math.min(3, (state?.key === key && Number.isInteger(state.consecutive) ? state.consecutive : 0) + 1);
     writeJsonAtomic(stateFile, { key, consecutive });
     if (consecutive < 3) throw error;
-    return { ...await replay(repo, base, local, remote, tags, temp, config, { ...opts, paths }, true), fallback: true };
+    return { ...await replay(repo, base, local, remote, tags, temp, config, { ...opts, paths: opts.paths ?? paths }, true), fallback: true };
   }
 }
 
@@ -828,6 +846,7 @@ export async function reconcilePackLocked(config: EvolverConfig, paths: EvolverP
       const blockers = dir ? checkoutBlockers(cwd, tree(repo, next).keys()) : [];
       const blocked = blockers.length ? snapshotRecovery(cwd, temp, "checkout-blocker", blockers) : undefined;
       activate(repo, branchRef, local, next, dir, changes, blockers);
+      if (strict) updatePendingRuleConflict(paths, "pull", undefined);
       if (blocked) warnings.push(recoveryWarning(blocked.ref, "隔离挡住规则更新的本机文件（" + blockers.join("、") + "）"));
       const failuresFile = path.join(paths.privateDir, "merge-ai-failures.json");
       if (fs.existsSync(failuresFile)) {
@@ -851,7 +870,9 @@ export async function reconcilePackLocked(config: EvolverConfig, paths: EvolverP
     } catch (error) {
       warnings.push("Rule repository reconciliation (" + opts.reason + ") failed: " +
         ((error as Error).message.split("\n")[0] ?? "unknown error") + "; the next check will retry");
-      return { result: activated ? { ...activated, warnings } : result("failed", { warnings }),
+      const pending = strict && (error instanceof InvalidMergeOutput || error instanceof MergeRunnerUnavailable);
+      return { result: activated ? { ...activated, warnings } : result("failed", { warnings,
+        ...(pending ? { reason: "ai-conflict-pending" } : {}) }),
         ...(activated ? { remote: observed } : {}) };
     } finally {
       try { runGit(["update-ref", "-d", incomingRef], repo); } catch { /* Temporary ref only. */ }

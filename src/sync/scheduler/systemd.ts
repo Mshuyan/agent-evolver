@@ -7,7 +7,8 @@ import type { EvolverConfig } from "../../types.js";
 import { ensureDir, writeFileAtomic } from "../../utils/fs.js";
 import { toPosixSlashes } from "../../utils/platform.js";
 import { DEFAULT_EXEC_TIMEOUT_MS, DOW_NAMES, SCHEDULER_TRIGGER, allowHostScheduler, errMessage, isValidIanaTimeZone, pad2, requireExecutor, restoreSchedulerFile, schedulerRollback, snapshotSchedulerFiles } from "./shared.js";
-import type { SchedulerAdapter, SchedulerOptions, SchedulerResult } from "./types.js";
+import { nativeScheduleExpressions, scheduleTimezone, selectedTask } from "./plan.js";
+import { SCHEDULER_TASK_KINDS, type SchedulerAdapter, type SchedulerOptions, type SchedulerResult, type SchedulerTaskKind } from "./types.js";
 
 const UNIT_NAMES = [
   "agent-evolver-sync",
@@ -219,9 +220,10 @@ export function buildSchedulerUnits(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
-  warnings?: string[]
+  warnings?: string[],
+  opts?: SchedulerOptions
 ): Array<{ name: string; service: string; timer: string }> {
-  const tz = config.schedule.timezone;
+  const tz = config.syncModel ? scheduleTimezone(config) : config.schedule.timezone;
   const tzValid = isValidIanaTimeZone(tz);
   if (!tzValid) {
     warnings?.push(
@@ -247,9 +249,10 @@ export function buildSchedulerUnits(
     description: string,
     args: string,
     cronExpr: string,
-    fallbackCalendar: string
+    fallbackCalendar: string,
+    kind: SchedulerTaskKind
   ) => {
-    const conv = convertCronToCalendar(cronExpr, fallbackCalendar);
+    const conv = config.syncModel ? { calendar: systemdCalendar(config, kind, opts) } : convertCronToCalendar(cronExpr, fallbackCalendar);
     if (conv.warning) warnings?.push(`${name}: ${conv.warning}`);
     return {
       name,
@@ -265,7 +268,7 @@ ExecStart="${process.execPath}" "${cliEntryPath}" ${args} ${SCHEDULER_TRIGGER.jo
 Description=Timer for ${description}
 
 [Timer]
-OnCalendar=${conv.calendar}${tzSuffix}
+${config.syncModel ? conv.calendar.split("\n").map((line) => `OnCalendar=${line}`).join("\n") : `OnCalendar=${conv.calendar}${tzSuffix}`}
 Persistent=true
 
 [Install]
@@ -275,28 +278,37 @@ WantedBy=timers.target
   };
 
   return [
-    makeUnit(
+    () => makeUnit(
       "agent-evolver-sync",
       "Agent Evolver periodic methodology sync",
       "sync --quiet",
       config.schedule.syncCron,
-      "*-*-* 00/6:00:00"
+      "*-*-* 00/6:00:00", "sync"
     ),
-    makeUnit(
+    () => makeUnit(
       "agent-evolver-daily",
       "Agent Evolver daily retrospective and evaluation",
       "evolve --mode daily",
       config.schedule.dailyEvolveCron,
-      "*-*-* 03:00:00"
+      "*-*-* 03:00:00", "daily"
     ),
-    makeUnit(
+    () => makeUnit(
       "agent-evolver-weekly",
       "Agent Evolver weekly holistic methodology refactor",
       "evolve --mode weekly",
       config.schedule.weeklyEvolveCron,
-      "Sun *-*-* 04:00:00"
+      "Sun *-*-* 04:00:00", "weekly"
     ),
-  ];
+  ].flatMap((build, i) => !opts?.taskKinds || opts.taskKinds.includes(SCHEDULER_TASK_KINDS[i]!) ? [build()] : []);
+}
+
+function systemdCalendar(config: EvolverConfig, kind: SchedulerTaskKind, opts?: SchedulerOptions): string {
+  const zone = scheduleTimezone(config);
+  return nativeScheduleExpressions(config, kind, opts).map((expr) => {
+    const result = convertCronToCalendar(expr, "");
+    if (result.warning) throw new Error(`systemd 无法无损转换 ${kind} 排程：${expr}`);
+    return `${result.calendar} ${zone}`;
+  }).sort().join("\n");
 }
 
 function systemdUserDir(paths: EvolverPaths, opts?: SchedulerOptions): string {
@@ -326,8 +338,9 @@ function installSystemd(
   const dir = systemdUserDir(paths, opts);
   const refresh = opts?.refreshExisting === true;
   const unitWarnings: string[] = [];
-  const units = buildSchedulerUnits(config, paths, cliEntryPath, unitWarnings)
-    .filter(({ name }) => !refresh || fs.existsSync(path.join(dir, name + ".timer")));
+  const kinds = SCHEDULER_TASK_KINDS.filter((kind, i) => selectedTask(config, kind, fs.existsSync(path.join(dir, UNIT_NAMES[i] + ".timer")), opts));
+  if (!kinds.length) return { backend: "systemd", filesWritten: [], cronLines: [], warnings };
+  const units = buildSchedulerUnits(config, paths, cliEntryPath, unitWarnings, { ...opts, taskKinds: kinds });
   if (!units.length) return { backend: "systemd", filesWritten: [], cronLines: [], warnings };
   const applicableWarnings = refresh ? unitWarnings.filter((warning) => units.some(({ name }) => warning.includes(name))) : [];
   if (applicableWarnings.length) throw new Error(applicableWarnings.join("；"));
@@ -336,6 +349,7 @@ function installSystemd(
   // inject a mock executor and skip the probe).
   if (opts?.backend !== "systemd") {
     systemctl(["--version"]);
+    systemctl(["list-timers", "--all", "--no-pager", "--no-legend"]);
   }
 
   ensureDir(dir);
@@ -363,14 +377,21 @@ function installSystemd(
       changed.push(file);
     }
     systemctl(["daemon-reload"]);
-    for (const timer of timers) {
+    for (const [i, timer] of timers.entries()) {
       attempted.push(timer);
       if (!refresh) systemctl(["enable", "--now", timer]);
       else {
         const original = states.get(timer)!;
-        if (original.active) systemctl(["restart", timer]);
-        if (systemdState(systemctl, "is-enabled", timer) !== original.enabled ||
-          (systemdState(systemctl, "is-active", timer) === "active") !== original.active) {
+        const desired = opts?.taskChanges?.[kinds[i]!];
+        if (desired === true) systemctl(["enable", "--now", timer]);
+        else if (desired === false) {
+          if (original.enabled === "enabled-runtime") systemctl(["disable", "--runtime", timer]);
+          systemctl(["disable", "--now", timer]);
+        } else if (original.active) systemctl(["restart", timer]);
+        const enabled = systemdState(systemctl, "is-enabled", timer);
+        const active = systemdState(systemctl, "is-active", timer) === "active";
+        if ((desired === undefined ? enabled !== original.enabled : (enabled === "enabled" || enabled === "enabled-runtime") !== desired) ||
+          active !== (desired ?? original.active)) {
           throw new Error("未能保留 systemd 任务的启停状态：" + timer);
         }
       }
@@ -419,6 +440,21 @@ function installSystemd(
 export const systemdAdapter = {
   backend: "systemd",
   install: installSystemd,
+  expectedSchedule(config, kind, { opts }) { return systemdCalendar(config, kind, opts); },
+  inspectTasks({ paths, opts }) {
+    const execute = requireExecutor(opts?.systemctlExec, defaultSystemctl, paths, opts, "systemctl");
+    const dir = systemdUserDir(paths, opts);
+    return SCHEDULER_TASK_KINDS.flatMap((kind, i) => {
+      const name = UNIT_NAMES[i]! + ".timer";
+      const file = path.join(dir, name);
+      if (!fs.existsSync(file)) return [];
+      const contents = fs.readFileSync(file, "utf8");
+      const lines = [...contents.matchAll(/^OnCalendar=(.+)$/gm)].map((match) => match[1]!.trim()).sort();
+      const enabled = systemdState(execute, "is-enabled", name);
+      const active = systemdState(execute, "is-active", name);
+      return [{ kind, name, enabled: enabled === "enabled" || enabled === "enabled-runtime", active: active === "active", schedule: lines.join("\n") || null }];
+    });
+  },
   probe({ paths, opts }) {
     requireExecutor(opts?.systemctlExec, defaultSystemctl, paths, opts, "systemctl")(["list-timers", "--all", "--no-pager", "--no-legend"]);
   },

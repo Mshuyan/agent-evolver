@@ -97,7 +97,7 @@ function transaction(cwd: string, commands: string[]): void {
 /** The worktree ref holds raw tracked and publishable untracked bytes. The
  * paired private ref roots the index, every stage blob, ignored files and
  * operation metadata, so Git GC cannot drop any of them. */
-export function snapshotRecovery(cwd: string, temp: string, reason: string, involved: string[] = []): PackRecovery {
+export function snapshotRecovery(cwd: string, temp: string, reason: string, involved: string[] = [], incoming?: string): PackRecovery {
   if (!/^[a-z][a-z0-9-]*$/.test(reason)) throw new Error("Invalid recovery reason");
   const state = recoveryState(cwd);
   const head = gitHeadHash(cwd);
@@ -175,9 +175,9 @@ export function snapshotRecovery(cwd: string, temp: string, reason: string, invo
   const record: RecoveryRecord = { id, reason, ref: REF + id, createdAt: new Date(now).toISOString(), head, branch,
     files: [...new Set([...affected, ...involved, ...state.hidden, ...state.untracked,
       ...stage.flatMap((entry) => /^[^\t]+ [123]\t/.test(entry) ? [entry.slice(entry.indexOf("\t") + 1)] : [])])].sort() };
-  const metadata = { ...record, originalIndex: stage, missingHidden, privateFiles, auxiliaryRefs };
+  const metadata = { ...record, originalIndex: stage, missingHidden, privateFiles, auxiliaryRefs, incoming };
   recovery.set("snapshot.json", { mode: "100644", oid: hash(cwd, JSON.stringify(metadata, null, 2) + "\n") });
-  const metadataOid = commitTree(cwd, writeTree(cwd, path.join(temp, "recovery-meta-" + id), recovery), "记录规则包恢复现场");
+  const metadataOid = commitTree(cwd, writeTree(cwd, path.join(temp, "recovery-meta-" + id), recovery), "记录规则包恢复现场", incoming);
   transaction(cwd, ["create " + record.ref + " " + commit, "create " + DATA + id + " " + metadataOid]);
   return { ...record, commit, untracked: state.untracked, hidden: state.hidden };
 }

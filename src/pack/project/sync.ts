@@ -40,7 +40,7 @@ import {
   type ParsedCoreCard,
 } from "../manifest.js";
 import { fingerprintReviewBundle } from "../review-content.js";
-import { reversePackTree, singleRevertedVersion } from "../forward-revert.js";
+import { ForwardRevertValidationError, reversePackTree, singleRevertedVersion, type InverseChoices } from "../forward-revert.js";
 import { lintProjectPack } from "./lint.js";
 import {
   createInitialProjectManifest,
@@ -453,7 +453,7 @@ export function syncProjectArtifacts(
 export function rollbackProjectFromSnapshot(
   project: ProjectEvolutionEntry,
   privatePaths: ProjectPrivatePaths,
-  opts?: { toVersion?: string; revertVersion?: string; reason?: string; extraDenylist?: string[] }
+  opts?: { toVersion?: string; revertVersion?: string; reason?: string; extraDenylist?: string[]; inverseChoices?: InverseChoices }
 ): {
   newVersion: string;
   restoredFromVersion: string;
@@ -512,7 +512,7 @@ export function rollbackProjectFromSnapshot(
     if (selectedTag) {
       stageCurrentProjectPack(project, stagingDir);
       reversePackTree(stagingDir, path.join(privatePaths.snapshotsDir, selectedTag),
-        path.join(privatePaths.snapshotsDir, targetTag), stagingRoot, (dir) => readProjectManifest(path.join(dir, "manifest.json")));
+        path.join(privatePaths.snapshotsDir, targetTag), stagingRoot, (dir) => readProjectManifest(path.join(dir, "manifest.json")), opts?.inverseChoices);
     } else {
       copyDirAtomic(path.join(privatePaths.snapshotsDir, targetTag), stagingDir, { preserveSymlinks: true });
     }
@@ -530,7 +530,7 @@ export function rollbackProjectFromSnapshot(
 
     const lint = lintProjectPack(stagingDir, { extraDenylist: opts?.extraDenylist, layout: "staged" });
     if (!lint.ok) {
-      throw new Error(
+      throw new ForwardRevertValidationError(
         `Project rollback snapshot failed lint: ${lint.issues.map((i) => `[${i.code}] ${i.message}`).join("; ")}`
       );
     }

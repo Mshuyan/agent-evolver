@@ -19,6 +19,7 @@ import {
   uninstallProjectArtifacts,
 } from "../pack/project-pack.js";
 import { fingerprintReviewBundle, sha256 } from "../pack/review-content.js";
+import { projectRollbackPendingStatus, readPendingProjectRollback, rollbackProjectReleaseLocked } from "../pack/project/rollback.js";
 import {
   computeProjectId,
   resolveProjectPrivatePaths,
@@ -27,7 +28,7 @@ import {
 } from "../paths.js";
 import type { EvolverConfig, ProjectEvolutionEntry, ProjectPublishMode } from "../types.js";
 import { readJson } from "../utils/fs.js";
-import { withFileLockSync } from "../utils/lock.js";
+import { withFileLock, withFileLockSync } from "../utils/lock.js";
 import { compareSemverStrings, gitResolveRepoRoot } from "../utils/git.js";
 import { formatDateInTimezone } from "../utils/time.js";
 
@@ -214,6 +215,7 @@ export function getProjectStatus(config: EvolverConfig, paths: EvolverPaths, dir
     snapshotCount: snapshots.length,
     pendingReviews: reviews,
     pendingReviewsCount: reviews.length,
+    rollbackPending: projectRollbackPendingStatus(readPendingProjectRollback(privatePaths)),
     latestScorecard: loadRecentScorecards(privatePaths.evalsDir, date, Infinity).at(-1) ?? null,
     recentIncidentsCount: loadRecentIncidents(privatePaths.incidentsDir, 7, date).length,
   };
@@ -257,6 +259,12 @@ export function rollbackProject(
     return { target, current: state.version, releases, confirmation: sha256(JSON.stringify([state, backups])) };
   };
   if (opts?.preview) return preview(opts.toVersion);
+  if (opts?.revertVersion) {
+    if (opts.toVersion || opts.expectedPreview) throw new Error("--to and --revert select different rollback operations");
+    const revertVersion = opts.revertVersion;
+    return withFileLock(privatePaths.lockFile, () => rollbackProjectReleaseLocked(config, paths, entry, privatePaths,
+      { revertVersion, reason: opts.reason }));
+  }
   return withFileLockSync(privatePaths.lockFile, () => {
     if (listProjectSnapshots(privatePaths).length === 0) {
       throw new Error("No project snapshots found for " + entry.name);
@@ -266,7 +274,6 @@ export function rollbackProject(
     }
     return rollbackProjectFromSnapshot(entry, privatePaths, {
       toVersion: opts?.toVersion,
-      revertVersion: opts?.revertVersion,
       reason: opts?.reason,
       extraDenylist: config.redaction.denylistPatterns,
     });

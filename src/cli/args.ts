@@ -21,7 +21,7 @@ export function parseArgs(argv: string[]): ParsedFlags {
   const projectBooleans = new Set(["claude-rules", "skills", "keep-config", "remove-private", "keep-default-scope"]);
   const freeText = new Set(["summary", "context", "reason", "patch", "set", "name", "digest", "evolver-home"]);
   const textOptions = new Set([...freeText, "backend", "command", "limit", "review", "status", "trigger",
-    "scope", "mode", "project", "publish-mode", "to", "revert", "expect-head", "expect-preview", "branch", "confirm",
+    "scope", "mode", "project", "publish-mode", "to", "revert", "expect-head", "expect-preview", "branch", "confirm", "role-choice",
     "severity", "principle", "session-id", "source",
     "since", "date", "runner", "set-runner", "set-fallback", "set-reviewer", "sources", "targets", "pack", "id"]);
 
@@ -88,6 +88,8 @@ Commands:
   config [show] [--set k=v]           View or modify configuration
   config --capabilities               Report supported config capabilities without changing settings
   config --check-push                 Check Git push connectivity and authentication without updating the remote
+  config --patch <json> --preview     Preview a transition to pull-only with local generation
+         [--role-choice keep|overwrite --confirm <preview>]
          [--set-runner adapter/model] Configure single primary runner (and optional --set-fallback / --set-reviewer)
          [--sources a,b,c] [--targets a,b,c] Shortcut list updates
          [--patch <json>] [--reload-scheduler]
@@ -97,6 +99,10 @@ Commands:
        [--project <dir>] [--quiet] [--force] [--dry-run]
   recovery list [--json]             List local rule pack recovery snapshots
   recovery restore <id>              Replay a saved rule pack and sync it
+  recovery export <id> <directory>   Recover a saved checkout into a new directory
+  credentials https <status|store|clear>       Store reads username/token JSON from private stdin only
+  credentials ssh <status|generate|select|inspect-host|trust-host> [path-or-fingerprint]
+  credentials test                             Check scoped Git fetch or push access
   scheduler <status|install|refresh-existing|uninstall> [--backend auto|systemd|cron|launchd|windows-task]
   logs [--limit <n>] [--command <cmd>] [--status <status>] [--trigger <trigger>]
   report [--list | --id <id>] [--limit <n>] [--json]  View evolution reports (last 30 days)

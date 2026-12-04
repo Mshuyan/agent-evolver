@@ -6,8 +6,9 @@ import path from "node:path";
 import type { EvolverPaths } from "../../paths.js";
 import type { EvolverConfig } from "../../types.js";
 import { isWindows } from "../../utils/platform.js";
-import { DEFAULT_EXEC_TIMEOUT_MS, DOW_NAMES, SCHEDULER_TRIGGER, errMessage, pad2, requireExecutor, schedulerRollback } from "./shared.js";
-import type { SchedulerAdapter, SchedulerOptions, SchedulerResult } from "./types.js";
+import { DEFAULT_EXEC_TIMEOUT_MS, DOW_NAMES, SCHEDULER_TRIGGER, errMessage, pad2, requireExecutor, schedulerRollback, xmlEscape } from "./shared.js";
+import { calendarSlotKeys, hostDate, hostSchedulePlans, selectedTask } from "./plan.js";
+import { SCHEDULER_TASK_KINDS, type SchedulerAdapter, type SchedulerOptions, type SchedulerResult, type SchedulerTaskKind } from "./types.js";
 
 const WINDOWS_TASK_LABELS = ["Sync", "EvolveDaily", "EvolveWeekly"] as const;
 
@@ -36,6 +37,67 @@ function defaultSchtasks(args: string[]): string {
 interface WindowsSchedule {
   args: string[];
   warning?: string;
+}
+
+function windowsModelSchedule(config: EvolverConfig, kind: SchedulerTaskKind, opts?: SchedulerOptions) {
+  const plans = hostSchedulePlans(config, kind, opts);
+  const plan = plans[0]!;
+  const { hours, minute, weekdays } = plan;
+  const interval = hours.length > 1 ? 24 / hours.length : undefined;
+  const unsupported = () => new Error(`Windows 无法无损登记 ${kind} 的重复排程`);
+  if (plans.length !== 1 || (interval !== undefined && (weekdays || !Number.isInteger(interval) || hours.some((hour, i) => hour !== hours[0]! + i * interval)))) throw unsupported();
+  const start = `${pad2(hours[0]!)}:${pad2(minute)}`;
+  const args = interval ? ["/SC", "HOURLY", "/MO", String(interval), "/ST", start]
+    : weekdays ? ["/SC", "WEEKLY", "/D", weekdays.map((day) => DOW_NAMES[day]!.toUpperCase()).join(","), "/ST", start]
+      : ["/SC", "DAILY", "/ST", start];
+  const boundary = `<StartBoundary>${hostDate(opts)}T${start}:00</StartBoundary>`;
+  const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const calendar = weekdays ? `<ScheduleByWeek><WeeksInterval>1</WeeksInterval><DaysOfWeek>${weekdays.map((day) => `<${days[day]}/>`).join("")}</DaysOfWeek></ScheduleByWeek>`
+    : "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>";
+  const xml = interval ? `<TimeTrigger><Repetition><Interval>PT${interval}H</Interval></Repetition>${boundary}</TimeTrigger>`
+    : `<CalendarTrigger>${boundary}${calendar}</CalendarTrigger>`;
+  return { args, xml, signature: calendarSlotKeys(plans).join("\n") };
+}
+
+function readWindowsCalendar(xml: string): string | null {
+  const triggers = /<Triggers\b[^>]*>([\s\S]*?)<\/Triggers>/i.exec(xml)?.[1];
+  if (!triggers || /<Enabled>\s*(false|0)\s*<\/Enabled>|<EndBoundary>/i.test(triggers)) return null;
+  const trigger = /^\s*<(TimeTrigger|CalendarTrigger)\b[^>]*>([\s\S]*?)<\/\1>\s*$/i.exec(triggers);
+  if (!trigger) return null;
+  // An offset or Z would pin the trigger to another zone, not host wall time.
+  const start = /<StartBoundary>\s*\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2}):00\s*<\/StartBoundary>/i.exec(trigger[2]!);
+  if (!start) return null;
+  const hour = Number(start[1]), minute = Number(start[2]);
+  if (hour > 23 || minute > 59) return null;
+  if (trigger[1]!.toLowerCase() === "timetrigger") {
+    const repeat = /<Interval>\s*PT(?:(\d+)H|(\d+)M)\s*<\/Interval>/i.exec(trigger[2]!);
+    if (!repeat || /<Duration>/i.test(trigger[2]!)) return null;
+    const n = repeat[1] === undefined ? Number(repeat[2]) / 60 : Number(repeat[1]);
+    if (!Number.isInteger(n) || n < 1 || 24 % n !== 0) return null;
+    return calendarSlotKeys([{ minute, hours: Array.from({ length: 24 / n }, (_, i) => hour % n + i * n), weekdays: null }]).join("\n");
+  }
+  if (/<Repetition>/i.test(trigger[2]!)) return null;
+  if (/<ScheduleByDay>\s*<DaysInterval>\s*1\s*<\/DaysInterval>\s*<\/ScheduleByDay>/i.test(trigger[2]!)) return `*:${hour}:${minute}`;
+  if (!/<WeeksInterval>\s*1\s*<\/WeeksInterval>/i.test(trigger[2]!)) return null;
+  const dow = /<DaysOfWeek>([\s\S]*?)<\/DaysOfWeek>/i.exec(trigger[2]!)?.[1];
+  if (!dow) return null;
+  const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const weekdays = days.flatMap((day, i) => new RegExp(`<${day}\\s*/>`, "i").test(dow) ? [i] : []);
+  return weekdays.length ? calendarSlotKeys([{ minute, hours: [hour], weekdays }]).join("\n") : null;
+}
+
+function rewritePausedTask(original: string, trigger: string, argumentsText: string): string {
+  const settings = /<Settings\b[^>]*>[\s\S]*?<\/Settings>/i;
+  const enabled = /<Enabled\b[^>]*>[\s\S]*?<\/Enabled>/i;
+  const triggers = /<Triggers\b[^>]*>[\s\S]*?<\/Triggers>|<Triggers\s*\/>/i;
+  const actions = /(<Actions\b[^>]*>)[\s\S]*?(<\/Actions>)/i;
+  if (!settings.test(original) || !actions.test(original)) throw new Error("无法安全更新已有 Windows 任务 XML");
+  const next = original.replace(settings, (body) => enabled.test(body)
+    ? body.replace(enabled, "<Enabled>false</Enabled>") : body.replace(/<\/Settings>/i, "<Enabled>false</Enabled></Settings>"));
+  const updated = triggers.test(next) ? next.replace(triggers, `<Triggers>${trigger}</Triggers>`)
+    : next.replace(/(<Task\b[^>]*>)/i, `$1<Triggers>${trigger}</Triggers>`);
+  return updated.replace(actions, (_all, open: string, close: string) =>
+    `${open}<Exec><Command>${xmlEscape(process.execPath)}</Command><Arguments>${xmlEscape(argumentsText)}</Arguments></Exec>${close}`);
 }
 
 function windowsScheduleArgs(
@@ -80,16 +142,26 @@ function windowsScheduleArgs(
 
 type SchtasksExec = NonNullable<SchedulerOptions["schtasksExec"]>;
 
-function snapshotWindowsTask(schtasks: SchtasksExec, name: string): string | undefined {
+function snapshotWindowsTask(schtasks: SchtasksExec, name: string, strict = false): string | undefined {
   let raw: string;
   try { raw = schtasks(["/Query", "/TN", name, "/XML"]).trim(); }
   catch (error) {
     // Do not interpret a failed XML export of an existing task as absence.
     try { schtasks(["/Query", "/TN", name]); }
-    catch { return undefined; }
+    catch (queryError) {
+      if (strict && !/cannot find|not found|does not exist|missing task|找不到|不存在/i.test(errMessage(queryError))) {
+        // Localized schtasks diagnostics may not be in the child-process codepage.
+        // An exact name in the CSV confirms that a failed detailed query is not absence.
+        const listing = schtasks(["/Query", "/FO", "CSV", "/NH"]).trim();
+        const rows = listing ? listing.split(/\r?\n/).filter(Boolean) : [];
+        const names = rows.map((row) => /^"([^"\r\n]+)",/.exec(row)?.[1]);
+        if (/permission|access is denied/i.test(errMessage(queryError)) || names.some((task) => !task || task.toLowerCase() === name.toLowerCase())) throw queryError;
+      }
+      return undefined;
+    }
     throw new Error("Could not snapshot Windows task " + name + ": " + errMessage(error));
   }
-  if (!raw) return undefined;
+  if (!raw && !strict) return undefined;
   if (!/<Task(?:\s|>)/.test(raw)) throw new Error("Invalid XML snapshot for Windows task " + name);
   return raw;
 }
@@ -168,11 +240,11 @@ function installWindowsTask(
     { name: names[0]!, args: "sync --quiet", cron: config.schedule.syncCron, fallback: ["/SC", "HOURLY", "/MO", "6"] },
     { name: names[1]!, args: "evolve --mode daily", cron: config.schedule.dailyEvolveCron, fallback: ["/SC", "DAILY", "/ST", "03:00"] },
     { name: names[2]!, args: "evolve --mode weekly", cron: config.schedule.weeklyEvolveCron, fallback: ["/SC", "WEEKLY", "/D", "SUN", "/ST", "04:00"] },
-  ];
+  ].map((spec, i) => ({ ...spec, kind: SCHEDULER_TASK_KINDS[i]! }));
 
   const before = new Map<string, string>();
   for (const { name } of specs) {
-    const xml = snapshotWindowsTask(schtasks, name);
+    const xml = snapshotWindowsTask(schtasks, name, Boolean(config.syncModel));
     if (xml) before.set(name, xml);
   }
   const legacy = legacyWindowsTasks(paths, schtasks);
@@ -181,12 +253,12 @@ function installWindowsTask(
   const selected = refresh ? specs.flatMap((spec, i) => {
     const legacyName = "\\AgentEvolver\\" + WINDOWS_TASK_LABELS[i];
     return [
-      ...(before.has(spec.name) ? [spec] : []),
-      ...(legacy.has(legacyName) ? [{ ...spec, name: legacyName }] : []),
+      ...(selectedTask(config, spec.kind, before.has(spec.name), opts) && (before.has(spec.name) || !legacy.has(legacyName)) ? [spec] : []),
+      ...(legacy.has(legacyName) && selectedTask(config, spec.kind, true, opts) ? [{ ...spec, name: legacyName }] : []),
     ];
-  }) : specs;
+  }) : specs.filter((spec) => selectedTask(config, spec.kind, before.has(spec.name), opts));
   if (refresh) for (const [name, xml] of legacy) before.set(name, xml);
-  const originalStates = new Map(refresh ? selected.map((spec) => [spec.name, taskEnabled(before.get(spec.name)!)] as const) : []);
+  const originalStates = new Map(refresh ? selected.map((spec) => [spec.name, before.has(spec.name) ? taskEnabled(before.get(spec.name)!) : undefined] as const) : []);
   const retiredLegacy: string[] = [];
   const customHome = windowsEvolverHome(paths) !== null;
   const homeArg = customHome ? ' --evolver-home "' + paths.evolverHome + '"' : "";
@@ -199,17 +271,20 @@ function installWindowsTask(
       schtasks(["/Delete", "/TN", name, "/F"]);
     }
     for (const spec of selected) {
-      const schedule = windowsScheduleArgs(spec.cron, spec.name, spec.fallback);
+      const model = config.syncModel ? windowsModelSchedule(config, spec.kind, opts) : undefined;
+      const schedule: WindowsSchedule = model ?? windowsScheduleArgs(spec.cron, spec.name, spec.fallback);
       if (refresh && schedule.warning) throw new Error(schedule.warning);
       if (schedule.warning) localWarnings.push(schedule.warning);
-      const tr = '"' + process.execPath + '" "' + cliEntryPath + '" ' + spec.args + " " + SCHEDULER_TRIGGER.join(" ") + homeArg;
+      const args = '"' + cliEntryPath + '" ' + spec.args + " " + SCHEDULER_TRIGGER.join(" ") + homeArg;
+      const tr = '"' + process.execPath + '" ' + args;
+      const enabled = opts?.taskChanges?.[spec.kind] ?? originalStates.get(spec.name) ?? true;
       attempted.push(spec.name);
-      schtasks(["/Create", "/TN", spec.name, ...schedule.args, "/TR", tr, "/F"]);
+      if (model && !enabled) restoreWindowsTask(schtasks, spec.name, rewritePausedTask(before.get(spec.name)!, model.xml, args));
+      else schtasks(["/Create", "/TN", spec.name, ...schedule.args, "/TR", tr, "/F"]);
       registered.push(spec.name);
       if (refresh) {
-        const enabled = originalStates.get(spec.name)!;
-        if (!enabled) schtasks(["/Change", "/TN", spec.name, "/DISABLE"]);
-        const updated = snapshotWindowsTask(schtasks, spec.name);
+        if (!model && !enabled) schtasks(["/Change", "/TN", spec.name, "/DISABLE"]);
+        const updated = snapshotWindowsTask(schtasks, spec.name, Boolean(model));
         if (!updated || taskEnabled(updated) !== enabled) throw new Error("未能恢复 Windows 任务的启停状态");
       }
     }
@@ -240,6 +315,16 @@ function installWindowsTask(
 export const windowsAdapter = {
   backend: "windows-task",
   install: installWindowsTask,
+  expectedSchedule(config, kind, { opts }) { return windowsModelSchedule(config, kind, opts).signature; },
+  inspectTasks({ paths, opts }) {
+    const execute = requireExecutor(opts?.schtasksExec, defaultSchtasks, paths, opts, "schtasks");
+    const legacy = legacyWindowsTasks(paths, execute);
+    return windowsTaskNames(paths).flatMap((name, i) => {
+      const oldName = "\\AgentEvolver\\" + WINDOWS_TASK_LABELS[i];
+      return [[name, snapshotWindowsTask(execute, name, true)], [oldName, legacy.get(oldName)]]
+        .flatMap(([task, xml]) => xml ? [{ kind: SCHEDULER_TASK_KINDS[i]!, name: task!, enabled: taskEnabled(xml), schedule: readWindowsCalendar(xml) }] : []);
+    });
+  },
   probe({ paths, opts }) {
     requireExecutor(opts?.schtasksExec, defaultSchtasks, paths, opts, "schtasks")(["/Query", "/FO", "CSV", "/NH"]);
   },
