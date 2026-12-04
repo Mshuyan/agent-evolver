@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { EvolverPaths } from "../../paths.js";
 import type { EvolverConfig } from "../../types.js";
+import { resolveStandaloneNode } from "../../utils/standalone-node.mjs";
 import { isWindows } from "../../utils/platform.js";
 import { DEFAULT_EXEC_TIMEOUT_MS, DOW_NAMES, SCHEDULER_TRIGGER, errMessage, pad2, requireExecutor, schedulerRollback } from "./shared.js";
 import type { SchedulerAdapter, SchedulerOptions, SchedulerResult } from "./types.js";
@@ -155,10 +156,48 @@ function taskEnabled(xml: string): boolean {
   throw new Error("无法确认 Windows 任务原有的启停状态");
 }
 
+const taskNodeRepair = "Use agent-evolver scheduler refresh-existing --backend windows-task to repair the task.";
+const taskExecPattern = /<Exec(?:\s[^>]*)?>([\s\S]*?)<\/Exec>/gi;
+const taskCommandPattern = /(<Command>)([\s\S]*?)(<\/Command>)/i;
+const taskArgumentsPattern = /(<Arguments>)([\s\S]*?)(<\/Arguments>)/i;
+
+function taskCommand(xml: string): string | undefined {
+  const actions = [...xml.matchAll(taskExecPattern)];
+  const command = actions.length === 1 ? taskCommandPattern.exec(actions[0]![1]!)?.[2] : undefined;
+  return command === undefined ? undefined : decodeTaskXml(command).trim().replace(/^"(.*)"$/, "$1");
+}
+
+function encodeTaskXml(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function refreshTaskAction(xml: string, nodeExecPath: string, cliEntryPath: string): string {
+  if (!taskCommand(xml)) throw new Error("Expected one Windows task Exec action with a Command");
+  return xml.replace(taskExecPattern, (exec) => {
+    const args = taskArgumentsPattern.exec(exec)?.[2];
+    // Migrate old CLI entry paths, but keep the existing argument text intact
+    // when it already targets the managed core. Preserve all trailing arguments.
+    const cliToken = args === undefined ? undefined : /^(\s*)(?:"([^"]+)"|&quot;(.+?)&quot;|([^\s]+))/i.exec(args);
+    const oldCli = cliToken ? decodeTaskXml(cliToken[2] ?? cliToken[3] ?? cliToken[4] ?? "") : "";
+    if (!oldCli || !(path.isAbsolute(oldCli) || path.win32.isAbsolute(oldCli)) ||
+      path.win32.basename(oldCli).toLowerCase() !== "cli.js") {
+      throw new Error("Cannot identify the existing agent-evolver CLI in Windows task Arguments");
+    }
+    const action = exec.replace(taskCommandPattern, (_m, start: string, previous: string, end: string) => {
+      const quoted = decodeTaskXml(previous).trim().startsWith('"');
+      return start + encodeTaskXml(quoted ? '"' + nodeExecPath + '"' : nodeExecPath) + end;
+    });
+    return normalizeWindowsPath(oldCli) === normalizeWindowsPath(cliEntryPath) ? action :
+      action.replace(taskArgumentsPattern, (_m, start: string, _previous: string, end: string) =>
+        start + cliToken![1] + '"' + encodeTaskXml(cliEntryPath) + '"' + args!.slice(cliToken![0].length) + end);
+  });
+}
+
 function installWindowsTask(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
+  nodeExecPath: string,
   opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
@@ -186,7 +225,10 @@ function installWindowsTask(
     ];
   }) : specs;
   if (refresh) for (const [name, xml] of legacy) before.set(name, xml);
-  const originalStates = new Map(refresh ? selected.map((spec) => [spec.name, taskEnabled(before.get(spec.name)!)] as const) : []);
+  const updates = new Map(refresh ? selected.map(({ name }) => {
+    const original = before.get(name)!;
+    return [name, { enabled: taskEnabled(original), xml: refreshTaskAction(original, nodeExecPath, cliEntryPath) }] as const;
+  }) : []);
   const retiredLegacy: string[] = [];
   const customHome = windowsEvolverHome(paths) !== null;
   const homeArg = customHome ? ' --evolver-home "' + paths.evolverHome + '"' : "";
@@ -199,19 +241,25 @@ function installWindowsTask(
       schtasks(["/Delete", "/TN", name, "/F"]);
     }
     for (const spec of selected) {
-      const schedule = windowsScheduleArgs(spec.cron, spec.name, spec.fallback);
-      if (refresh && schedule.warning) throw new Error(schedule.warning);
-      if (schedule.warning) localWarnings.push(schedule.warning);
-      const tr = '"' + process.execPath + '" "' + cliEntryPath + '" ' + spec.args + " " + SCHEDULER_TRIGGER.join(" ") + homeArg;
-      attempted.push(spec.name);
-      schtasks(["/Create", "/TN", spec.name, ...schedule.args, "/TR", tr, "/F"]);
-      registered.push(spec.name);
-      if (refresh) {
-        const enabled = originalStates.get(spec.name)!;
-        if (!enabled) schtasks(["/Change", "/TN", spec.name, "/DISABLE"]);
-        const updated = snapshotWindowsTask(schtasks, spec.name);
-        if (!updated || taskEnabled(updated) !== enabled) throw new Error("未能恢复 Windows 任务的启停状态");
+      const update = updates.get(spec.name);
+      if (update) {
+        if (update.xml !== before.get(spec.name)) {
+          attempted.push(spec.name);
+          restoreWindowsTask(schtasks, spec.name, update.xml);
+          const updated = snapshotWindowsTask(schtasks, spec.name);
+          if (!updated || taskEnabled(updated) !== update.enabled ||
+              normalizeWindowsPath(taskCommand(updated) ?? "") !== normalizeWindowsPath(nodeExecPath)) {
+            throw new Error("Windows task action or enabled state did not match after refresh: " + spec.name);
+          }
+        }
+      } else {
+        const schedule = windowsScheduleArgs(spec.cron, spec.name, spec.fallback);
+        if (schedule.warning) localWarnings.push(schedule.warning);
+        const tr = '"' + nodeExecPath + '" "' + cliEntryPath + '" ' + spec.args + " " + SCHEDULER_TRIGGER.join(" ") + homeArg;
+        attempted.push(spec.name);
+        schtasks(["/Create", "/TN", spec.name, ...schedule.args, "/TR", tr, "/F"]);
       }
+      registered.push(spec.name);
     }
   } catch (err) {
     schedulerRollback("schtasks /Create failed", err, (attempt) => {
@@ -264,14 +312,31 @@ export const windowsAdapter = {
     const schtasks = opts?.schtasksExec ?? (allowHost ? defaultSchtasks : undefined);
     if (!schtasks) return null;
     let found = 0;
+    let valid = 0;
+    let expected: string | undefined;
+    let nodeError: string | undefined;
     const names = windowsTaskNames(paths);
     for (const name of names) {
-      try {
-        schtasks(["/Query", "/TN", name]);
-        found++;
-        details.push(`${name}: registered`);
-      } catch {
-        details.push(`${name}: not registered (or schtasks unavailable)`);
+      let xml: string | undefined;
+      try { xml = snapshotWindowsTask(schtasks, name); }
+      catch (error) { details.push(name + ": " + errMessage(error) + ". " + taskNodeRepair); }
+      if (!xml) {
+        details.push(name + ": not registered or XML unavailable");
+        continue;
+      }
+      found++;
+      if (!expected && !nodeError) {
+        try { expected = resolveStandaloneNode(paths.evolverHome); }
+        catch (error) { nodeError = errMessage(error); }
+      }
+      const actual = taskCommand(xml);
+      if (expected && actual && path.win32.isAbsolute(actual) &&
+          normalizeWindowsPath(actual) === normalizeWindowsPath(expected)) {
+        valid++;
+        details.push(name + ": registered, standalone Node " + actual);
+      } else {
+        details.push(name + ": unhealthy command " + (actual ?? "(unreadable)") +
+          (expected ? "; expected standalone Node " + expected : "; " + nodeError) + ". " + taskNodeRepair);
       }
     }
     const legacy = legacyWindowsTasks(paths, schtasks);
@@ -279,6 +344,6 @@ export const windowsAdapter = {
     for (const name of legacy.keys()) {
       details.push(name + (found > 0 ? ": duplicate legacy task for this evolver home" : ": legacy task requires migration"));
     }
-    return { ok: found === names.length && legacy.size === 0, backend: "windows-task", details };
+    return { ok: valid === names.length && legacy.size === 0, backend: "windows-task", details };
   },
 } satisfies SchedulerAdapter;

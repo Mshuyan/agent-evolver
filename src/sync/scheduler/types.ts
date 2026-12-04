@@ -74,6 +74,7 @@ export interface SchedulerAdapter {
     config: EvolverConfig,
     paths: EvolverPaths,
     cliEntryPath: string,
+    nodeExecPath: string,
     opts: SchedulerOptions | undefined,
     warnings: string[],
   ): SchedulerResult;

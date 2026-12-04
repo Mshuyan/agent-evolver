@@ -137,39 +137,57 @@ test("scheduler health distinguishes an available but empty backend from all bac
 const sync = "\\AgentEvolver\\Sync";
 const daily = "\\AgentEvolver\\EvolveDaily";
 const weekly = "\\AgentEvolver\\EvolveWeekly";
-const xml = (enabled: boolean, command: string) =>
-  `<Task><Settings><Enabled>${enabled}</Enabled></Settings><Actions><Exec><Arguments>${command}</Arguments></Exec></Actions></Task>`;
+const brokenNode = "D:\\software\\paseo\\Paseo.exe";
+const xml = (enabled: boolean, args: string, start: string) =>
+  '<Task><Principals><Principal><UserId>fixture-user</UserId><LogonType>InteractiveToken</LogonType></Principal></Principals>' +
+  "<Triggers><CalendarTrigger><StartBoundary>2026-12-04T" + start + ":00</StartBoundary></CalendarTrigger></Triggers>" +
+  "<Settings><Enabled>" + enabled + "</Enabled></Settings><Actions><Exec><Command>\"" + brokenNode +
+  '"</Command><Arguments>' + args + "</Arguments><WorkingDirectory>C:\\fixture</WorkingDirectory></Exec></Actions></Task>";
+const uploadedXml = (args: string[]) =>
+  fs.readFileSync(args[args.indexOf("/XML") + 1]!, "utf16le").replace(/^[\s\S]*?(?=<Task>)/, "");
 
 test("Windows upgrade refreshes only existing tasks and preserves each Enabled state; uninstall removes both", (t) => {
   const { paths, config, cliEntryPath } = fixture(t);
-  const tasks = new Map([[sync, xml(true, "old sync")], [daily, xml(false, "old daily")]]);
+  const originalSync = xml(true, '"C:\\old core\\cli.js" sync --quiet  --trigger scheduler', "00:00");
+  const originalDaily = xml(false, '"' + cliEntryPath + '" evolve --mode daily --trigger scheduler', "04:17");
+  const tasks = new Map([[sync, originalSync], [daily, originalDaily]]);
+  config.schedule.dailyEvolveCron = "11 8 * * *"; // The registered trigger wins during refresh.
   const calls: string[][] = [];
-  const opts = { refreshExisting: true, platform: "win32" as const, cliEntryPath,
+  const opts = { refreshExisting: true, platform: "win32" as const, paths, cliEntryPath,
     schtasksExec(args: string[]) {
       calls.push(args);
       const name = args[args.indexOf("/TN") + 1]!;
       if (args[0] === "/Query") {
+        if (!args.includes("/TN")) return "scheduler available";
         const task = tasks.get(name);
         if (!task) throw new Error("missing task");
         return task;
       }
       if (args[0] === "/Create") {
         assert.notEqual(name, weekly);
-        tasks.set(name, xml(true, args[args.indexOf("/TR") + 1]!));
-      } else if (args[0] === "/Change") {
-        assert.deepEqual(args, ["/Change", "/TN", daily, "/DISABLE"]);
-        tasks.set(name, tasks.get(name)!.replace("<Enabled>true", "<Enabled>false"));
+        assert.ok(args.includes("/XML"));
+        tasks.set(name, uploadedXml(args));
       } else if (args[0] === "/Delete") {
         if (!tasks.delete(name)) throw new Error("missing task");
+      } else {
+        assert.fail("Refresh must not reconstruct or toggle the task: " + args.join(" "));
       }
       return "";
     } };
+  const unhealthy = checkSchedulerHealth(config, opts);
+  assert.equal(unhealthy.ok, false);
+  assert.equal(unhealthy.backend, "windows-task");
+  assert.match(unhealthy.details.join("\n"), /Paseo\.exe.*refresh-existing --backend windows-task/);
   const result = installScheduler(config, paths, opts);
   assert.deepEqual(result.tasks, [sync, daily]);
   assert.deepEqual(result.warnings, []);
-  assert.ok(tasks.get(sync)!.includes("<Enabled>true</Enabled>") && tasks.get(sync)!.includes(cliEntryPath));
-  assert.ok(tasks.get(daily)!.includes("<Enabled>false</Enabled>") && tasks.get(daily)!.includes(cliEntryPath));
-  assert.ok(calls.some((args) => args[0] === "/Create" && args.includes("04:17")));
+  assert.equal(tasks.get(sync), originalSync.replace(brokenNode, process.execPath).replace("C:\\old core\\cli.js", cliEntryPath));
+  assert.equal(tasks.get(daily), originalDaily.replace(brokenNode, process.execPath));
+  assert.match(tasks.get(daily)!, /T04:17:00<\/StartBoundary>/);
+  assert.doesNotMatch(tasks.get(daily)!, /T08:11/);
+  tasks.set(weekly, xml(true, '"' + cliEntryPath + '" evolve --mode weekly --trigger scheduler', "04:00").replace(brokenNode, process.execPath));
+  assert.equal(checkSchedulerHealth(config, opts).ok, true);
+  tasks.delete(weekly);
   assert.deepEqual(uninstallScheduler(paths, opts).removedTasks, [sync, daily]);
   assert.equal(tasks.size, 0);
   const before = calls.length;
@@ -177,9 +195,10 @@ test("Windows upgrade refreshes only existing tasks and preserves each Enabled s
   assert.ok(calls.slice(before).every((args) => args[0] === "/Query"));
 });
 
-test("Windows restores original XML and warns when restoring a paused task fails", (t) => {
+test("Windows restores original XML and warns when registering the refreshed paused task fails", (t) => {
   const { paths, config, cliEntryPath } = fixture(t);
-  const before = new Map([[sync, xml(true, "original sync")], [daily, xml(false, "original daily")]]);
+  const before = new Map([[sync, xml(true, '"' + cliEntryPath + '" sync --quiet', "00:00")],
+    [daily, xml(false, '"' + cliEntryPath + '" evolve --mode daily', "04:17")]]);
   const tasks = new Map(before);
   const restored: string[] = [];
   const result = installScheduler(config, paths, { refreshExisting: true, platform: "win32", cliEntryPath,
@@ -189,15 +208,11 @@ test("Windows restores original XML and warns when restoring a paused task fails
         if (!tasks.has(name)) throw new Error("not found");
         return tasks.get(name)!;
       }
-      if (args[0] === "/Change") throw new Error("paused restore failed");
-      if (args.includes("/XML")) {
-        const body = fs.readFileSync(args[args.indexOf("/XML") + 1]!, "utf16le");
-        tasks.set(name, body.slice(body.indexOf("<Task>")));
-        restored.push(name);
-      } else {
-        assert.equal(args[0], "/Create");
-        tasks.set(name, xml(true, "changed"));
-      }
+      assert.equal(args[0], "/Create");
+      const body = uploadedXml(args);
+      tasks.set(name, body);
+      if (body.includes(brokenNode)) restored.push(name);
+      else if (name === daily) throw new Error("paused restore failed");
       return "";
     },
   });
@@ -301,4 +316,70 @@ test("launchd refresh preserves the disabled override and unloaded state, and un
   assert.deepEqual(uninstallScheduler(paths, opts).removedPlistFiles, [path.join(dir, dailyLabel + ".plist")]);
   assert.equal(loaded.size, 0);
   assert.ok(calls.some((args) => args[0] === "bootout" && args[1]!.endsWith("/" + syncLabel)));
+});
+
+test("Electron-hosted scheduler install and refresh use only a verified standalone Node", (t) => {
+  const { paths, config, cliEntryPath } = fixture(t);
+  const node = process.execPath;
+  const host = path.join(paths.homeDir, process.platform === "win32" ? "Paseo.exe" : "Paseo");
+  const taskCalls: string[][] = [];
+  const windows = { platform: "win32" as const, backend: "windows-task" as const, cliEntryPath,
+    schtasksExec(args: string[]) {
+      taskCalls.push(args);
+      if (args[0] === "/Query") throw new Error("not found");
+      return "";
+    } };
+  const systemdUserDir = path.join(paths.homeDir, "units");
+  const systemd = { platform: "linux" as const, backend: "systemd" as const, cliEntryPath, systemdUserDir,
+    systemctlExec: (args: string[]) => args[0] === "is-active" ? "active" : args[0] === "is-enabled" ? "enabled" : "",
+    loginctlExec: () => "Linger=yes", loginctlUser: "fixture" };
+  const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+  const envBefore = { path: process.env[pathKey], electron: process.env.ELECTRON_RUN_AS_NODE };
+  const execPathBefore = Object.getOwnPropertyDescriptor(process, "execPath")!;
+  const electronBefore = Object.getOwnPropertyDescriptor(process.versions, "electron");
+  const runtimeRecord = () => JSON.parse(fs.readFileSync(paths.runtimeFile, "utf8"));
+  const setRuntime = (nodeExecPath: string) => {
+    fs.mkdirSync(path.dirname(paths.runtimeFile), { recursive: true });
+    fs.writeFileSync(paths.runtimeFile, JSON.stringify({ schemaVersion: 1, nodeExecPath }));
+  };
+  function restoreEnv(key: string, value: string | undefined) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    Object.defineProperty(process, "execPath", { value: host });
+    Object.defineProperty(process.versions, "electron", { configurable: true, value: "42.0.0" });
+    process.env.ELECTRON_RUN_AS_NODE = "1";
+    process.env[pathKey] = paths.homeDir;
+    setRuntime(host);
+    const fakeNode = path.join(paths.homeDir, path.basename(node));
+    fs.writeFileSync(fakeNode, "not an executable Node", { mode: 0o755 });
+    assert.throws(() => installScheduler(config, paths, windows), /No standalone Node\.js.*Electron mode off/);
+    assert.throws(() => installScheduler(config, paths, { ...windows, refreshExisting: true }), /No standalone Node/);
+    assert.equal(taskCalls.length, 0);
+    assert.equal(runtimeRecord().nodeExecPath, host);
+
+    setRuntime(node); // Recorded Node works even when PATH has no usable one.
+    assert.equal(installScheduler(config, paths, windows).backend, "windows-task");
+    const actions = taskCalls.filter((args) => args[0] === "/Create");
+    assert.equal(actions.length, 3);
+    for (const args of actions) assert.ok(args[args.indexOf("/TR") + 1]!.startsWith('"' + node + '" '));
+
+    assert.equal(installScheduler(config, paths, systemd).backend, "systemd");
+    setRuntime(host);
+    process.env[pathKey] = path.dirname(node); // Legacy Electron record rejected, PATH wins.
+    const refreshed = installScheduler(config, paths, { ...systemd, refreshExisting: true });
+    assert.equal(refreshed.backend, "systemd", refreshed.warnings.join("\n"));
+    for (const name of ["sync", "daily", "weekly"]) {
+      const unit = fs.readFileSync(path.join(systemdUserDir, "agent-evolver-" + name + ".service"), "utf8");
+      assert.ok(unit.includes('ExecStart="' + node + '" "' + cliEntryPath + '"'));
+      assert.doesNotMatch(unit, /Paseo/);
+    }
+  } finally {
+    Object.defineProperty(process, "execPath", execPathBefore);
+    if (electronBefore) Object.defineProperty(process.versions, "electron", electronBefore);
+    else Reflect.deleteProperty(process.versions, "electron");
+    restoreEnv(pathKey, envBefore.path);
+    restoreEnv("ELECTRON_RUN_AS_NODE", envBefore.electron);
+  }
 });

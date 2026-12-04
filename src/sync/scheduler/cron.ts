@@ -83,14 +83,15 @@ function stripCronBlock(raw: string): string {
 function buildCronLines(
   config: EvolverConfig,
   paths: EvolverPaths,
-  cliEntryPath: string
+  cliEntryPath: string,
+  nodeExecPath: string,
 ): string[] {
   const envPrefix = `AGENT_EVOLVER_HOME='${paths.evolverHome}' AGENT_EVOLVER_TEST_HOME='${paths.homeDir}' TZ='${config.schedule.timezone}'`;
   const trigger = SCHEDULER_TRIGGER.join(" ");
   return [
-    `${config.schedule.syncCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' sync --quiet ${trigger}`,
-    `${config.schedule.dailyEvolveCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' evolve --mode daily ${trigger}`,
-    `${config.schedule.weeklyEvolveCron} ${envPrefix} '${process.execPath}' '${cliEntryPath}' evolve --mode weekly ${trigger}`,
+    `${config.schedule.syncCron} ${envPrefix} '${nodeExecPath}' '${cliEntryPath}' sync --quiet ${trigger}`,
+    `${config.schedule.dailyEvolveCron} ${envPrefix} '${nodeExecPath}' '${cliEntryPath}' evolve --mode daily ${trigger}`,
+    `${config.schedule.weeklyEvolveCron} ${envPrefix} '${nodeExecPath}' '${cliEntryPath}' evolve --mode weekly ${trigger}`,
   ];
 }
 
@@ -98,13 +99,14 @@ function installCron(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
+  nodeExecPath: string,
   opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
   const readCron = requireExecutor(opts?.crontabRead, defaultCrontabRead, paths, opts, "crontab");
   const writeCron = requireExecutor(opts?.crontabWrite, defaultCrontabWrite, paths, opts, "crontab");
 
-  const cronLines = buildCronLines(config, paths, cliEntryPath);
+  const cronLines = buildCronLines(config, paths, cliEntryPath, nodeExecPath);
   // Throws on any read failure other than "no crontab for" — never clobber.
   let existing: string;
   try { existing = readCron(); }

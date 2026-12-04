@@ -82,9 +82,9 @@ function buildLaunchdPlist(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
-  scheduleXml: string
+  nodeExecPath: string,  scheduleXml: string
 ): string {
-  const programArgs = [process.execPath, cliEntryPath, ...args, ...SCHEDULER_TRIGGER]
+  const programArgs = [nodeExecPath, cliEntryPath, ...args, ...SCHEDULER_TRIGGER]
     .map((a) => `    <string>${xmlEscape(a)}</string>`)
     .join("\n");
   const envEntries = [
@@ -131,7 +131,7 @@ function installLaunchd(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
-  opts: SchedulerOptions | undefined,
+  nodeExecPath: string,  opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
   const launchctl = requireExecutor(opts?.launchctlExec, defaultLaunchctl, paths, opts, "launchctl");
@@ -182,7 +182,7 @@ function installLaunchd(
       const original = states[i]!;
       changed.push(i);
       if (original.loaded) launchctl(["unload", file]);
-      writeFileAtomic(file, buildLaunchdPlist(spec.label, spec.args, config, paths, cliEntryPath, schedule.xml));
+      writeFileAtomic(file, buildLaunchdPlist(spec.label, spec.args, config, paths, cliEntryPath, nodeExecPath, schedule.xml));
       if (!refresh || original.loaded) {
         attemptedLoad.add(i);
         launchctl(["load", ...(original.disabled ? ["-w"] : []), file]);

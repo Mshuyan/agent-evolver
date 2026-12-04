@@ -145,6 +145,7 @@ for (const platform of platforms) {
       const paths = resolvePaths({ homeDir });
       const config = createDefaultConfig(paths, { detectRunner: false });
       const active = new Set<string>();
+      const windowsActions = new Map<string, string>();
       const calls: string[] = [];
       let cron = "";
       const opts: SchedulerOptions = {
@@ -176,10 +177,17 @@ for (const platform of platforms) {
         schtasksExec: ([op, ...args]) => {
           calls.push("windows:" + op);
           const name = args[args.indexOf("/TN") + 1];
-          if (op === "/Create") active.add(name!);
-          if (op === "/Delete") active.delete(name!);
-          if (op === "/Query" && args.includes("/TN") && !active.has(name!)) {
-            throw new Error("The system cannot find the file specified");
+          if (op === "/Create") {
+            const action = args[args.indexOf("/TR") + 1]!;
+            const command = /^"([^"]+)"/.exec(action)?.[1];
+            assert.ok(command);
+            windowsActions.set(name!, command.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;"));
+          }
+          if (op === "/Delete") windowsActions.delete(name!);
+          if (op === "/Query" && args.includes("/TN")) {
+            const command = windowsActions.get(name!);
+            if (!command) throw new Error("The system cannot find the file specified");
+            if (args.includes("/XML")) return "<Task><Actions><Exec><Command>" + command + "</Command></Exec></Actions></Task>";
           }
           return "";
         },

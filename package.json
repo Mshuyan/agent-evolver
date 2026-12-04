@@ -1,6 +1,6 @@
 {
   "name": "agent-evolver",
-  "version": "0.10.4",
+  "version": "0.10.5",
   "description": "Cross-agent self-evolution CLI, multi-source collector, evaluator, and methodology compiler.",
   "type": "module",
   "private": false,
@@ -12,6 +12,7 @@
     "dist",
     "assets",
     "scripts",
+    "src/utils/standalone-node.mjs",
     "README.md"
   ],
   "engines": {

@@ -7,6 +7,7 @@ import { writeRuntimeMetadata, type EvolverPaths } from "../paths.js";
 import type { EvolverConfig, RunLogCommand, RunLogEntry, RunLogStatus, RunTrigger, RuntimeMetadata } from "../types.js";
 import { writeFileAtomic } from "./fs.js";
 import { withFileLockSync } from "./lock.js";
+import { resolveStandaloneNode } from "./standalone-node.mjs";
 
 const TRIGGERS = ["cli", "scheduler", "paseo", "hook"] as const satisfies readonly RunTrigger[];
 const STATUSES = ["ok", "warn", "error", "skipped"] as const satisfies readonly RunLogStatus[];
@@ -26,7 +27,7 @@ export function recordRuntimeMetadata(
   const metadata: RuntimeMetadata = {
     schemaVersion: 1,
     cliEntryPath: path.resolve(opts.cliEntryPath),
-    nodeExecPath: process.execPath,
+    nodeExecPath: resolveStandaloneNode(paths.evolverHome),
     platform: process.platform,
     packageVersion: opts.packageVersion,
     updatedAt: new Date().toISOString(),

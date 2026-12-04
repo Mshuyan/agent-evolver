@@ -1,5 +1,6 @@
 import path from "node:path";
 import { resolvePaths, type EvolverPaths } from "../paths.js";
+import { resolveStandaloneNode } from "../utils/standalone-node.mjs";
 import type { EvolverConfig, SchedulerBackend } from "../types.js";
 import { cronAdapter } from "./scheduler/cron.js";
 import { launchdAdapter } from "./scheduler/launchd.js";
@@ -54,6 +55,8 @@ export function installScheduler(
     return { backend: "none", filesWritten: [], cronLines: [], warnings };
   }
 
+  // Resolve before backend fallback so a missing Node fails without writing any schedule.
+  const nodeExecPath = resolveStandaloneNode(paths.evolverHome);
   const native = platformChain(platform);
   const chain: SchedulerBackend[] =
     requested === "auto" ? native : [requested, ...native.filter((b) => b !== requested)];
@@ -66,7 +69,7 @@ export function installScheduler(
     for (const backend of requested === "auto" ? native : [requested]) {
       if (!hostAllowed && !injected[backend]) continue;
       try {
-        const updated = adapters[backend].install(config, paths, cliEntryPath, opts, warnings);
+        const updated = adapters[backend].install(config, paths, cliEntryPath, nodeExecPath, opts, warnings);
         if (updated.filesWritten.length || updated.cronLines.length || updated.tasks?.length) {
           if (result.backend === "none") result.backend = backend;
           result.filesWritten.push(...updated.filesWritten);
@@ -84,7 +87,7 @@ export function installScheduler(
     try {
       if (backend === "none") return { backend: "none", filesWritten: [], cronLines: [], warnings };
       const adapter = getAdapter(backend);
-      if (adapter) return adapter.install(config, paths, cliEntryPath, opts, warnings);
+      if (adapter) return adapter.install(config, paths, cliEntryPath, nodeExecPath, opts, warnings);
     } catch (err) {
       warnings.push(`${backend} scheduler install failed: ${errMessage(err)}`);
       // fall through to the next backend in the chain

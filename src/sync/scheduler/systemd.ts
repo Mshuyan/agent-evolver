@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { resolveStandaloneNode } from "../../utils/standalone-node.mjs";
 import type { EvolverPaths } from "../../paths.js";
 import type { EvolverConfig } from "../../types.js";
 import { ensureDir, writeFileAtomic } from "../../utils/fs.js";
@@ -219,7 +220,8 @@ export function buildSchedulerUnits(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
-  warnings?: string[]
+  warnings?: string[],
+  nodeExecPath = resolveStandaloneNode(paths.evolverHome),
 ): Array<{ name: string; service: string; timer: string }> {
   const tz = config.schedule.timezone;
   const tzValid = isValidIanaTimeZone(tz);
@@ -231,7 +233,7 @@ export function buildSchedulerUnits(
   const tzSuffix = tzValid ? ` ${tz}` : "";
 
   const envPath = [...new Set([
-    path.posix.dirname(toPosixSlashes(process.execPath)),
+    path.posix.dirname(toPosixSlashes(nodeExecPath)),
     path.posix.join(toPosixSlashes(paths.homeDir), ".local/bin"),
     "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin",
   ])].join(":");
@@ -259,7 +261,7 @@ Description=${description}
 [Service]
 Type=oneshot
 ${envLines}
-ExecStart="${process.execPath}" "${cliEntryPath}" ${args} ${SCHEDULER_TRIGGER.join(" ")}
+ExecStart="${nodeExecPath}" "${cliEntryPath}" ${args} ${SCHEDULER_TRIGGER.join(" ")}
 `,
       timer: `[Unit]
 Description=Timer for ${description}
@@ -319,6 +321,7 @@ function installSystemd(
   config: EvolverConfig,
   paths: EvolverPaths,
   cliEntryPath: string,
+  nodeExecPath: string,
   opts: SchedulerOptions | undefined,
   warnings: string[]
 ): SchedulerResult {
@@ -326,7 +329,7 @@ function installSystemd(
   const dir = systemdUserDir(paths, opts);
   const refresh = opts?.refreshExisting === true;
   const unitWarnings: string[] = [];
-  const units = buildSchedulerUnits(config, paths, cliEntryPath, unitWarnings)
+  const units = buildSchedulerUnits(config, paths, cliEntryPath, unitWarnings, nodeExecPath)
     .filter(({ name }) => !refresh || fs.existsSync(path.join(dir, name + ".timer")));
   if (!units.length) return { backend: "systemd", filesWritten: [], cronLines: [], warnings };
   const applicableWarnings = refresh ? unitWarnings.filter((warning) => units.some(({ name }) => warning.includes(name))) : [];
