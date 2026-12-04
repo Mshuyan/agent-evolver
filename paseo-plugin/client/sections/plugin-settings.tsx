@@ -6,9 +6,11 @@ import { evolverSettings, type EvolverSettingsValues } from "../../shared/settin
 import type { EvolverConfig, EvolverStatusResult, ProviderCatalog, WorkspaceChoice } from "../../shared/contracts.ts";
 import { ActionRow, InputRow, message, MoreOptions, NeedsCore, queryRoot, SaveButton, type Theme } from "./common.tsx";
 import { CoreSection, useCoreLifecycleBusy } from "./core-lifecycle.tsx";
-import { CollectSection, ConfigUnavailable, DeploySection, ModelSection, PublishSection, SourceSection } from "./core-settings.tsx";
+import { CollectSection, ConfigUnavailable, DeploySection, ModelSection, PublishSection } from "./core-settings.tsx";
+import { RuleSettingsSection } from "./rule-settings.tsx";
+import { RuleActions } from "./rule-actions.tsx";
 import { Projects } from "./projects.tsx";
-import { EvolveScheduleSection, RecentRuns, SchedulerSection, UpdateScheduleSection } from "./schedule-logs.tsx";
+import { EvolveScheduleSection, RecentRuns, SchedulerSection } from "./schedule-logs.tsx";
 import { ReportsSection } from "./reports.tsx";
 
 const evolveRunCommands = ["evolve", "collect", "eval", "review", "project", "scheduler"] as const;
@@ -45,13 +47,14 @@ type StageProps = {
   theme: Theme;
   status?: EvolverStatusResult;
   config: EvolverConfig | null;
+  syncModelV2: boolean;
   configError: string | null;
   configLoading: boolean;
   refreshConfig(): void;
   openMaintenance(): void;
 };
 
-export function EvolveStageTab({ host, theme, status, config, providerCatalog, workspaces, configError, configLoading, refreshConfig, openMaintenance,
+export function EvolveStageTab({ host, theme, status, config, syncModelV2, providerCatalog, workspaces, configError, configLoading, refreshConfig, openMaintenance,
   pluginSettings: { settings, save }, openReport }:
   StageProps & { providerCatalog?: ProviderCatalog; workspaces: WorkspaceChoice[]; pluginSettings: PluginSettingsState; openReport(id: string): void }) {
   const cliReady = Boolean(status?.cliPath);
@@ -65,21 +68,20 @@ export function EvolveStageTab({ host, theme, status, config, providerCatalog, w
     <EvolveScheduleSection host={host} cliReady={cliReady} theme={theme} />
     <ReportsSection host={host} theme={theme} coreVersion={status?.coreVersion} policy={settings.status === "ready" ? settings.values.reportNotify : undefined}
       disabled={settings.status !== "ready" || settings.saving} save={(reportNotify) => save({ reportNotify })} open={openReport} />
-    <Projects host={host} theme={theme} cliReady={cliReady} defaultScope={status?.defaultScope} workspaces={workspaces} />
+    <Projects host={host} theme={theme} cliReady={cliReady} defaultScope={status?.defaultScope} workspaces={workspaces} syncModelV2={syncModelV2} />
     <RecentRuns host={host} cliReady={cliReady} commands={evolveRunCommands} theme={theme} />
   </>;
 }
 
-export function ApplyStageTab({ host, theme, status, config, configError, configLoading, refreshConfig, openMaintenance }: StageProps) {
+export function ApplyStageTab({ host, theme, status, config, syncModelV2, configError, configLoading, refreshConfig, openMaintenance }: StageProps) {
   const cliReady = Boolean(status?.cliPath);
   const lifecycleBusy = useCoreLifecycleBusy(host);
   if (!cliReady) return <NeedsCore title="获取与应用" onOpenMaintenance={openMaintenance} theme={theme} />;
   return <>
     {config ? <>
-      <SourceSection config={config} status={status} host={host} disabled={lifecycleBusy} theme={theme} />
+      <RuleActions config={config} status={status} v2={syncModelV2} host={host} disabled={lifecycleBusy} openCore={openMaintenance} theme={theme} />
       <DeploySection config={config} host={host} theme={theme} />
     </> : <ConfigUnavailable title="应用设置" loading={configLoading} error={configError} refresh={refreshConfig} theme={theme} />}
-    <UpdateScheduleSection host={host} cliReady={cliReady} theme={theme} />
     <RecentRuns host={host} cliReady={cliReady} commands={applyRunCommands} theme={theme} />
   </>;
 }
@@ -119,9 +121,8 @@ function SettingsUnavailable({ title, settings, theme }: {
   </SettingsSection>;
 }
 
-export function MaintenanceTab({ host, theme, status, pluginSettings }: {
-  host: string; theme: Theme; status?: EvolverStatusResult; pluginSettings: PluginSettingsState;
-}) {
+export function MaintenanceTab({ host, theme, status, config, syncModelV2, configError, configLoading, refreshConfig, pluginSettings }:
+  StageProps & { pluginSettings: PluginSettingsState }) {
   const lifecycleBusy = useCoreLifecycleBusy(host);
   const { settings, save } = pluginSettings;
   const ready = settings.status === "ready";
@@ -129,6 +130,9 @@ export function MaintenanceTab({ host, theme, status, pluginSettings }: {
 
   return <>
     <CoreSection host={host} status={status} disabled={!ready || saving} theme={theme} />
+    {status?.cliPath && (config ? <RuleSettingsSection config={config} v2={syncModelV2} host={host}
+      disabled={!ready || saving || lifecycleBusy || status.coreAutoUpgrade?.state === "running"} theme={theme} />
+      : <ConfigUnavailable title="规则仓库" loading={configLoading} error={configError} refresh={refreshConfig} theme={theme} />)}
     {status?.cliPath && <SchedulerSection host={host} cliReady theme={theme}
       fallback={{ enabled: ready ? settings.values.fallbackScheduler : undefined, saving, save: (fallbackScheduler) => save({ fallbackScheduler }) }} />}
     {ready ? <>

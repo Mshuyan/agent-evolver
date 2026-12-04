@@ -14,6 +14,8 @@ import {
 import { toolLabels } from "./core-settings.tsx";
 import { MethodologyModal } from "./methodology-modal.tsx";
 import { LatestReport } from "./reports.tsx";
+import type { SyncModel } from "../../shared/sync-model.ts";
+import { syncFeedback } from "../sync-navigation.ts";
 
 const scopes = [
   { value: "global", label: "全局规则" }, { value: "project", label: "仅项目规则" }, { value: "all", label: "全局与项目" },
@@ -27,8 +29,9 @@ const reviewActions = {
 
 const targetName = (target: string) => toolLabels[target as keyof typeof toolLabels] ?? target;
 
-export function Overview({ host, active, status, theme, loading, error, refresh, openTab, openReport }: {
+export function Overview({ host, active, status, theme, loading, error, refresh, openTab, openReport, syncModel }: {
   host: string; active: boolean; status?: EvolverStatusResult; theme: Theme; loading: boolean; error?: string;
+  syncModel?: SyncModel;
   refresh(): void; openTab(tab: TopTab): void; openReport(id: string): void;
 }) {
   const [mode, setMode] = useState<RunMode>("daily");
@@ -44,8 +47,7 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
 
   const sync = useAction(useRpc(evolverSyncRpc), {
     host,
-    success: (data) => data.skipped ? "已是最新" + (data.version ? " " + data.version : "")
-      : "已更新到 " + (data.version ?? "最新版本"),
+    success: (data) => syncFeedback(data).message,
   });
   const evolveRpc = useRpc(evolverEvolveRpc);
   const cache = useQueryClient();
@@ -61,7 +63,7 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
   });
   const approve = useAction(useRpc(evolverReviewApplyRpc), {
     host,
-    success: (result) => result.summary || "已发布",
+    success: (result) => result.summary || "已在本机生效",
     after: (result) => { if (result.ok) selectReview(null); },
   });
   const evolveKey = [...queryRoot(host), "evolution"];
@@ -121,7 +123,7 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
           hint={change.actionText || undefined} />)}
         {!review.contentSha256 && <SettingsRow label="缺少校验信息" hint="请用新版核心重新生成后再审批。" />}
         <ButtonRow fill={false}>
-          <ActionButton variant="primary" label="审批并发布" theme={theme}
+          <ActionButton variant="primary" label="批准在本机生效" theme={theme}
             disabled={disabled || inspect.isFetching || Boolean(inspect.error) || !review.contentSha256}
             onPress={() => { approve.reset(); selectReview(review); }} />
         </ButtonRow>
@@ -131,14 +133,14 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
     {(upgrade?.state === "running" || upgrade?.state === "failed") && <SettingsSection title="核心升级">
       <SettingsCard>
         {upgrade.state === "running" ? <SettingsRow label={"正在把核心升级到 " + upgrade.to} />
-          : <ActionRow label="核心自动升级未完成" error={upgrade.error} actionLabel="重试升级" theme={theme}
+          : <ActionRow label="核心自动升级失败" error={upgrade.error} actionLabel="重试升级" theme={theme}
             disabled={lifecycleBusy} onPress={() => retryUpgrade.mutate({ retryAutoUpgrade: true })} />}
       </SettingsCard>
     </SettingsSection>}
 
     {!status?.installed && <SettingsSection title="还差一步">
       <SettingsCard>
-        <ActionRow label="还没有获取规则" hint="选择规则来源和要部署的工具" actionLabel="去设置" onPress={() => openTab("apply")} theme={theme} />
+        <ActionRow label="还没有获取规则" hint="可以到核心页配置规则仓库" actionLabel="去设置" onPress={() => openTab("maintenance")} theme={theme} />
       </SettingsCard>
     </SettingsSection>}
 
@@ -149,8 +151,13 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
         <SettingsRow label="规则版本" error={error ?? status?.error}
           hint={(status?.packVersion ?? "尚未获取") +
             (status?.principleCount || status?.skillCount ? " · " + status.principleCount + " 条原则 · " + status.skillCount + " 个技能" : "")} />
-        <SettingsRow label="来源" hint={status?.remoteUrl ?? "内置默认规则"} />
-        <SettingsRow label="上次更新" hint={formatTime(status?.lastSyncedAt) +
+        <ActionRow label="来源" hint={status?.remoteUrl ?? "内置默认规则"} actionLabel="前往核心"
+          theme={theme} onPress={() => openTab("maintenance")} />
+        {syncModel && <SettingsRow label="本机同步角色" hint={[["生成", syncModel.evolve.enabled], ["拉取", syncModel.pull.enabled],
+          ["推送", syncModel.push.enabled]].filter(([, enabled]) => enabled).map(([label]) => label).join(" · ") || "全关"} />}
+        <SettingsRow label="上次远端检查" hint={formatTime(status?.lastCheckedAt)} />
+        <SettingsRow label="上次拉取" hint={formatTime(status?.lastPulledAt)} />
+        <SettingsRow label="上次完整部署" hint={formatTime(status?.lastSyncedAt) +
           (status?.deployedTargets.length ? " · " + status.deployedTargets.map(targetName).join("、") : "")} />
         <SettingsRow label="进化范围" hint={scopeLabel + (status?.projectsCount ? " · " + projects.length + "/" + status.projectsCount + " 个项目启用" : "")} />
         <SettingsRow label="最近评分" hint={score ? score.date + " · " + score.totalIncidents + " 个失误 · " +
@@ -161,13 +168,13 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
     <SettingsSection title="常用操作">
       <SettingsCard>
         <ButtonRow>
-          <ActionButton flex variant="primary" label={evolving ? "进化中…" : "运行进化"} disabled={disabled}
+          <ActionButton flex variant="primary" label={evolving ? "进化中…" : "运行进化"} disabled={disabled || syncModel?.evolve.enabled === false}
             onPress={() => { setMode("daily"); setScope(undefined); setProject(""); setDryRun(false); setForce(false); setEvolveOpen(true); }} theme={theme} />
-          <ActionButton flex label={sync.isPending ? "检查中…" : "检查更新"} disabled={disabled}
+          <ActionButton flex label={sync.isPending ? "检查中…" : "检查更新"} disabled={disabled || syncModel?.pull.enabled !== true}
             onPress={() => sync.mutate({})} theme={theme} />
           <ActionButton flex label="查看规则" onPress={openMethodology} theme={theme} />
         </ButtonRow>
-        {run?.runId && <Result label={run.pending ? "正在进化…" : "进化完成"} hint={run.summary} error={run.error} />}
+        {run?.runId && <Result label={run.pending ? "正在进化…" : run.ok ? "进化完成" : "进化未全部完成"} hint={run.summary} error={run.error} />}
         {run?.raw && !run.pending && <ActionRow label="进化详情" actionLabel="查看" onPress={() => setShowRaw(true)} theme={theme} />}
         {evolution.error && <Result label="无法读取进化状态" error={message(evolution.error)} />}
         {sync.data?.error && <Result label="更新失败" error={sync.data.error} />}
@@ -201,9 +208,9 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
       </MoreOptions>
     </Confirm>}
 
-    {selectedReview && <Confirm title="审批并发布"
-      note={"发布 " + selectedReview.version + " 并部署到本机" + "。"}
-      confirmLabel="发布"
+    {selectedReview && <Confirm title="批准在本机生效"
+      note={"应用 " + selectedReview.version + " 并部署到本机。只有推送开启时才会同步到规则仓库。"}
+      confirmLabel="批准并应用"
       theme={theme}
       busy={approve.isPending}
       onClose={() => selectReview(null)}

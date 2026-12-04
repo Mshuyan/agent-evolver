@@ -1,4 +1,5 @@
 import { defineRpc } from "@getpaseo/plugin";
+import { configPreviewSchema, confirmationSchema, credentialModesSchema, rollbackPreviewSchema, syncModelSchema } from "./sync-model.ts";
 import { z } from "zod";
 
 /** Compact overview of the latest daily version scorecard. */
@@ -41,6 +42,10 @@ export const scheduleSchema = z.object({
   dailyEvolveCron: z.string(),
   weeklyEvolveCron: z.string(),
 });
+export const fallbackPlanSchema = z.object({
+  sync: z.array(text).nonempty().optional(), daily: z.array(text).nonempty().optional(), weekly: z.array(text).nonempty().optional(),
+});
+export type FallbackPlan = z.infer<typeof fallbackPlanSchema>;
 export const schedulerHealthSchema = z.object({
   ok: z.boolean(),
   backend: schedulerBackendSchema,
@@ -93,7 +98,10 @@ export const projectEntrySchema = z.looseObject({
 });
 
 export const evolverConfigSchema = z.looseObject({
-  pack: z.looseObject({ remoteUrl: z.string().nullable().default(null), syncTtlHours: z.number().positive().default(4) }).prefault({}),
+  schemaVersion: z.number().optional(),
+  syncModel: syncModelSchema.optional(),
+  pack: z.looseObject({ remoteUrl: z.string().nullable().default(null), branch: text.default("main"),
+    credentials: credentialModesSchema.optional(), syncTtlHours: z.number().positive().default(4) }).prefault({}),
   runner: z.looseObject({
     primary: runnerSchema.default(primaryDefault),
     fallback: runnerSchema.nullable().default(null),
@@ -182,13 +190,18 @@ export const evolverConfigGetRpc = defineRpc({
   name: "evolver.config-get", input: emptyInput,
   output: z.object({
     ok: z.boolean(), config: evolverConfigSchema.nullable(), workspaces: z.array(workspaceSchema),
-    providerCatalog: providerCatalogSchema.default({}), error,
+    providerCatalog: providerCatalogSchema.default({}), capabilities: z.object({ checkPush: z.boolean().optional(),
+      verifyPush: z.boolean().optional(), syncModel: z.literal(1).optional() }).optional(), error,
   }),
 });
+export const configPatchInputSchema = z.strictObject({ patch: record, reloadScheduler: z.boolean().optional(), verifyPush: z.boolean().optional(),
+  rolePreview: z.literal(true).optional(), roleChoice: z.enum(["keep", "overwrite"]).optional(), confirmation: confirmationSchema.optional() });
 export const evolverConfigSaveRpc = defineRpc({
   name: "evolver.config-save",
-  input: z.object({ patch: record, reloadScheduler: z.boolean().optional(), verifyPush: z.boolean().optional() }),
-  output: z.object({ ok: z.boolean(), config: evolverConfigSchema.nullable(), error }),
+  input: z.union([configPatchInputSchema, z.strictObject({ source: z.strictObject({ remoteUrl: text.max(2048).nullable(), branch: text.max(255) }),
+    confirmation: confirmationSchema.optional() })]),
+  output: z.object({ ok: z.boolean(), config: evolverConfigSchema.nullable(), preview: configPreviewSchema.optional(),
+    sourceStatus: z.enum(["connected", "waiting-for-initialization", "pending-conflict"]).optional(), recoveryId: text.optional(), error }),
 });
 export const pushCheckSchema = z.object({
   ok: z.boolean(),
@@ -273,10 +286,6 @@ export const evolverReviewApplyRpc = defineRpc({
 });
 export type EvolverInspectResult = z.infer<typeof evolverInspectRpc.output>;
 export type PendingGlobalReview = z.infer<typeof pendingGlobalReviewSchema>;
-export const evolverSubscribeRpc = defineRpc({
-  name: "evolver.subscribe", input: z.object({ remoteUrl: text, installScheduler: z.boolean().optional() }),
-  output: z.object({ ok: z.boolean(), result: subscribeResultSchema.nullable(), error }),
-});
 export const evolverEvolveInputSchema = z.object({
   mode: z.enum(["daily", "weekly"]), scope: evolutionScopeSchema,
   projectDir: text.optional(), dryRun: z.boolean().optional(), force: z.boolean().optional(),
@@ -293,8 +302,34 @@ export const evolverEvolveRpc = defineRpc({
   }),
 });
 export const evolverRollbackRpc = defineRpc({
-  name: "evolver.rollback", input: z.object({ toTag: text.optional(), reason: text }),
-  output: z.object({ ok: z.boolean(), rolledBackTo: z.string().optional(), summary: z.string(), error }),
+  name: "evolver.rollback", input: z.union([
+    z.strictObject({ operation: z.literal("revert"), revertTag: text, reason: text, projectId: text.optional() }),
+    z.strictObject({ operation: z.literal("preview"), toTag: text, projectId: text.optional() }),
+    z.strictObject({ operation: z.literal("restore"), toTag: text, reason: text,
+      expectedHead: text.optional(), projectId: text.optional(), confirmation: confirmationSchema }),
+  ]),
+  output: z.object({ ok: z.boolean(), rolledBackTo: z.string().optional(), summary: z.string(), warnings: z.array(z.string()).optional(),
+    preview: rollbackPreviewSchema.optional(), error }),
+});
+const fingerprint = z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/);
+const credentialStatus = z.object({ configured: z.boolean(), username: z.string().optional(), publicKey: z.string().optional(),
+  fingerprint: fingerprint.optional() });
+export const evolverCredentialsRpc = defineRpc({
+  name: "evolver.credentials",
+  input: z.union([
+    z.strictObject({ action: z.enum(["ssh-status", "ssh-generate"]) }),
+    z.strictObject({ action: z.enum(["https-status", "https-clear", "ssh-inspect-host", "test"]), source: text.max(2048) }),
+    z.strictObject({ action: z.literal("ssh-select"), publicKeyPath: text.max(2048) }),
+    z.strictObject({ action: z.literal("ssh-trust-host"), source: text.max(2048), fingerprint: fingerprint.optional() }),
+  ]),
+  output: z.object({ ok: z.boolean(), status: credentialStatus.optional(),
+    host: z.object({ host: text, port: z.number().int(), fingerprints: z.array(fingerprint) }).optional(),
+    pushCheck: pushCheckSchema.optional(), testStatus: z.string().optional(), error }),
+});
+export const evolverHttpsCredentialWriteRpc = defineRpc({
+  name: "evolver.https-credential-write",
+  input: z.strictObject({ source: text.max(2048), username: text.max(1024), token: z.string().min(1).max(8192) }),
+  output: z.object({ ok: z.boolean(), error }),
 });
 export const evolverCoreInstallRpc = defineRpc({
   name: "evolver.core-install",
@@ -340,6 +375,7 @@ export const evolverSchedulerRpc = defineRpc({
     schedule: scheduleSchema.nullable(), warnings: z.array(z.string()), error,
     available: z.boolean().optional(), unavailableReason: z.string().optional(), platform: z.string().optional(),
     fallbackScheduler: fallbackSchedulerSchema.optional(),
+    fallbackPlan: fallbackPlanSchema.optional(),
   }),
 });
 export const evolverLogsRpc = defineRpc({
@@ -388,6 +424,11 @@ export const evolverStatusRpc = defineRpc({
     packVersion: z.string().nullable(),
     lastSyncedAt: z.string().nullable(),
     lastCheckedAt: z.string().nullable(),
+    lastPulledAt: z.string().nullable().optional(),
+    syncModel: syncModelSchema.optional(),
+    lastRemoteHead: z.string().nullable().optional(),
+    lastDeploymentAt: z.string().nullable().optional(),
+    publicationState: z.enum(["pending", "tag-pending", "deployment-pending"]).optional(),
     deployedTargets: z.array(z.string()),
     principleCount: z.number(),
     skillCount: z.number(),
@@ -423,6 +464,8 @@ export const evolverSyncRpc = defineRpc({
     syncedTargets: z.array(z.string()),
     warnings: z.array(z.string()),
     error: z.string().nullable(),
+    pulled: z.boolean().optional(),
+    publication: z.enum(["published", "pending", "tag-pending"]).optional(),
   }),
 });
 

@@ -44,6 +44,8 @@ export type EvolutionScope = "global" | "project" | "all";
 export type RunTrigger = "cli" | "scheduler" | "paseo" | "hook";
 export type RunLogStatus = "ok" | "warn" | "error" | "skipped";
 export type RunLogCommand = "sync" | "collect" | "eval" | "evolve" | "rollback" | "subscribe" | "scheduler" | "project" | "review";
+export type ScheduledEntryStage = "arguments" | "module_load" | "configuration";
+export type ScheduledEntryError = "invalid_arguments" | "module_load_failed" | "invalid_configuration";
 
 export interface RuntimeMetadata {
   schemaVersion: 1;
@@ -67,7 +69,7 @@ export interface RunLogEntry {
   startedAt: string;
   finishedAt: string;
   durationMs: number;
-  command: RunLogCommand;
+  command: RunLogCommand | "unknown";
   action?: string;
   scope?: EvolutionScope;
   trigger: RunTrigger;
@@ -78,6 +80,9 @@ export interface RunLogEntry {
   error?: string | null;
   runnerFailure?: RunnerFailure;
   details?: Record<string, unknown>;
+  coreVersion?: string;
+  stage?: ScheduledEntryStage;
+  errorCategory?: ScheduledEntryError;
 }
 
 export type ProjectPublishMode = "auto" | "review";

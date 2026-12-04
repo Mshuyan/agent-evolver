@@ -95,6 +95,8 @@ interface SyncStateExtended extends SyncState {
   remoteSource?: string;
   remoteBranch?: string;
   remoteRetryPending?: boolean;
+  /** Local activation of a confirmed remote change, not a check or deployment. */
+  lastPulledAt?: string;
 }
 
 const EMPTY_STATE: SyncStateExtended = {
@@ -1076,6 +1078,7 @@ function syncNowUnlocked(
   const nextState: SyncStateExtended = {
     lastCheckedAt: preserveCheckTime ? prevState.lastCheckedAt : nowIso,
     lastSyncedAt: syncResult.incompleteTargets.length ? prevState.lastSyncedAt : nowIso,
+    lastPulledAt: pulled && observation ? nowIso : prevState.lastPulledAt,
     currentVersion: manifest.packVersion,
     remoteHash,
     lastRemoteTag,

@@ -215,15 +215,16 @@ export function SelectRow<Value extends string = string>({
 }
 
 export function InputRow({
-  label, hint, error, initialValue, onChangeText, placeholder, disabled, stacked, inputWidth, theme,
+  label, hint, error, initialValue, onChangeText, placeholder, disabled, stacked, inputWidth, secure, theme,
 }: RowLabel & {
   initialValue?: string; onChangeText(text: string): void; placeholder?: string; disabled?: boolean;
-  stacked?: boolean; inputWidth?: number;
+  stacked?: boolean; inputWidth?: number; secure?: boolean;
 }) {
   const colors = theme.colors;
   return <FieldRow label={label} hint={hint} error={error} stacked={stacked} theme={theme}>
     <TextInput defaultValue={initialValue ?? ""} onChangeText={onChangeText} placeholder={placeholder}
       placeholderTextColor={colors.foregroundMuted} editable={!disabled} autoCapitalize="none" autoCorrect={false}
+      secureTextEntry={secure} autoComplete={secure ? "off" : undefined}
       accessibilityLabel={label} style={[{
         borderWidth: 1, borderColor: error ? colors.statusDanger : colors.border,
         backgroundColor: colors.surface2, color: colors.foreground, fontSize: 14, opacity: disabled ? 0.5 : 1,

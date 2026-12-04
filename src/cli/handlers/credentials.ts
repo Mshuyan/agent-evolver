@@ -7,7 +7,7 @@ import {
 } from "../../pack/rule-credentials.js";
 import { withPackReconcileLock } from "../../sync/reconcile.js";
 import { resolveGitRemote } from "../../utils/git.js";
-import { rejectUnsupportedDryRun } from "../args.js";
+import { rejectUnsupportedDryRun, textFlag } from "../args.js";
 import type { CliContext } from "../context.js";
 
 async function readCredential(): Promise<{ username: string; token: string }> {
@@ -39,16 +39,20 @@ export async function credentials(context: CliContext): Promise<void> {
   const testing = kind === "test" && positional.length === 2;
   if ((!testing && (!action || !allowed.includes(action))) || positional.length > 4 ||
       (argument !== undefined && action !== "select" && action !== "trust-host") ||
-      Object.keys(flags).some((flag) => !["evolver-home", "dry-run"].includes(flag))) {
+      Object.keys(flags).some((flag) => !["evolver-home", "dry-run", "expect-source"].includes(flag))) {
     throw new Error("Invalid credentials operation; pass secrets only through stdin");
   }
   const mutating = !testing && action !== "status" && action !== "inspect-host";
+  const expectedSource = textFlag(flags, "expect-source");
   if (mutating) rejectUnsupportedDryRun(flags, "credentials");
   const input = kind === "https" && action === "store" ? await readCredential() : undefined;
   const run = async () => {
     const cfg = loadConfig(paths);
     if (cfg.schemaVersion !== 2) throw new Error("Rule credentials require v2 configuration");
     const configured = cfg.pack.remoteUrl;
+    if (expectedSource !== undefined && expectedSource !== configured) {
+      throw new Error("The configured rule repository changed; reload its settings before using credentials");
+    }
     const source = configured ? resolveGitRemote(configured) : null;
     const requireSource = () => {
       if (!source) throw new Error("Configure the rule repository address first");

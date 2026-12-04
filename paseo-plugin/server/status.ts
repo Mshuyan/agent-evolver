@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { privateRuleUrl, syncModelSchema } from "../shared/sync-model.ts";
 import fs from "node:fs";
 import { parseRetroName } from "./retro-names.ts";
 import path from "node:path";
@@ -155,6 +156,7 @@ export async function getEvolverStatus(opts: EvolverBridgeOptions & { includeSch
     const state = stateResult.ok && isRecord(stateResult.value) ? stateResult.value : {};
 
     let deployedTargets: string[] = [];
+    let lastDeploymentAt: string | null = null;
     const deploymentsRaw = readTextSafe(path.join(privateDir, "deployments.jsonl"));
     if (deploymentsRaw !== null) {
       const lines = deploymentsRaw.split("\n").map((line) => line.trim()).filter(Boolean);
@@ -163,6 +165,7 @@ export async function getEvolverStatus(opts: EvolverBridgeOptions & { includeSch
           const record: unknown = JSON.parse(lines[i]!);
           if (isRecord(record) && Array.isArray(record.targets)) {
             deployedTargets = asStringArray(record.targets);
+            lastDeploymentAt = asString(record.deployedAt);
             break;
           }
         } catch {
@@ -173,6 +176,15 @@ export async function getEvolverStatus(opts: EvolverBridgeOptions & { includeSch
     if (deployedTargets.length === 0) deployedTargets = asStringArray(state.syncedTargets);
 
     const manifest = readManifest(path.join(localRepo, "manifest.json"));
+    const activeSource = asString(config?.pack?.remoteUrl);
+    const remoteUrl = activeSource && !privateRuleUrl(activeSource) ? activeSource : null;
+    const syncModel = config?.schemaVersion === 2 ? syncModelSchema.safeParse(config.syncModel).data : undefined;
+    const storedPublication = syncModel ? readJsonSafe(path.join(privateDir, "pending-rule-publication.json")) : null;
+    const pending = storedPublication?.ok && isRecord(storedPublication.value) ? storedPublication.value : null;
+    const candidate = pending && typeof pending.repo === "string" && path.resolve(pending.repo) === path.resolve(localRepo) &&
+      typeof pending.head === "string" && pending.head ? pending : null;
+    const release = isRecord(candidate?.release) ? candidate.release : null;
+    const tagPending = release?.branchConfirmed === true && release.source === remoteUrl && release.branch === config?.pack?.branch;
     const configuredScope = config?.projects?.defaultScope;
     const defaultScope = configuredScope === "project" || configuredScope === "all" ? configuredScope : "global";
     const projects = readRegisteredProjects(config).map((entry) => readProjectOverview(entry, privateDir));
@@ -201,6 +213,9 @@ export async function getEvolverStatus(opts: EvolverBridgeOptions & { includeSch
       packVersion: asString(manifest?.packVersion) ?? asString(state.currentVersion),
       lastSyncedAt: asString(state.lastSyncedAt),
       lastCheckedAt: asString(state.lastCheckedAt),
+      lastPulledAt: asString(state.lastPulledAt),
+      ...(syncModel ? { syncModel, lastRemoteHead: asString(state.remoteHash), lastDeploymentAt,
+        publicationState: candidate ? (tagPending ? "tag-pending" : candidate.deploymentCandidate ? "deployment-pending" : "pending") : undefined } : {}),
       deployedTargets,
       principleCount: Array.isArray(manifest?.principles) ? manifest.principles.length : 0,
       skillCount: Array.isArray(manifest?.skills) ? manifest.skills.length : 0,
@@ -210,7 +225,7 @@ export async function getEvolverStatus(opts: EvolverBridgeOptions & { includeSch
       defaultScope,
       projectsCount: projects.length,
       projects,
-      remoteUrl: asString(config?.pack?.remoteUrl),
+      remoteUrl,
       scheduler: health?.ok && health.schedule ? { ok: health.schedulerOk, backend: health.backend, details: health.details, schedule: health.schedule,
         available: health.available, unavailableReason: health.unavailableReason, platform: health.platform } : null,
       schedule: scheduleSchema.safeParse(config?.schedule).data ?? null,

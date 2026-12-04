@@ -2,12 +2,12 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import {
-  evolverConfigSaveRpc, evolverEvolveDryRunRpc, evolverPushCheckRpc, evolverRollbackRpc, evolverSubscribeRpc, evolverSyncRpc,
+  evolverConfigSaveRpc, evolverEvolveDryRunRpc,
   runnerAdapterSchema, sourceNames, targetNames,
-  type EvolverConfig, type EvolverStatusResult, type ProviderCatalog,
+  type EvolverConfig, type ProviderCatalog,
 } from "../../shared/contracts.ts";
 import {
-  ActionButton, ActionRow, ButtonRow, choice, Confirm, Divided, formatTime, InputRow, MoreOptions, Result, SaveButton, SelectRow, useAction, type Theme,
+  ActionRow, choice, Divided, InputRow, MoreOptions, Result, SaveButton, SelectRow, useAction, type Theme,
 } from "./common.tsx";
 
 type Runner = EvolverConfig["runner"]["primary"];
@@ -255,139 +255,36 @@ export function ModelSection({ config, host, providerCatalog, theme }: {
 }
 
 function PublishForm({ config, host, theme }: { config: EvolverConfig; host: string; theme: Theme }) {
-  const initial = { mode: config.publish.mode, autoGitCommitTag: config.publish.autoGitCommitTag, autoGitPush: config.publish.autoGitPush };
-  const [publish, setPublish] = useState(initial);
+  const [mode, setMode] = useState(config.publish.mode);
   const save = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存" });
-  const pushCheck = useAction(useRpc(evolverPushCheckRpc));
-  const busy = save.isPending || pushCheck.isPending;
-  const dirty = !same(publish, initial);
-  const enablingPush = publish.autoGitPush && !config.publish.autoGitPush;
-  const pushResult = pushCheck.data?.result;
-
-  return <SettingsSection title="发布"
-    trailing={<SaveButton dirty={dirty} busy={save.isPending} disabled={pushCheck.isPending} theme={theme}
-      onSave={() => save.mutate(enablingPush ? { patch: { publish }, verifyPush: true } : { patch: { publish } })} />}>
+  return <SettingsSection title="进化结果"
+    trailing={<SaveButton dirty={mode !== config.publish.mode} busy={save.isPending} theme={theme}
+      onSave={() => save.mutate({ patch: { publish: { mode } } })} />}>
     <SettingsCard>
-      <Divided theme={theme}>
-        <SelectRow label="新规则生效方式" value={publish.mode} disabled={busy}
-          options={[{ value: "auto", label: "自动生效" }, { value: "review", label: "我审批后生效" }]}
-          onValueChange={(mode) => setPublish((old) => ({ ...old, mode }))} theme={theme} />
-        <SettingsSwitch label="推送到规则仓库"
-          hint="其他设备从仓库获取新规则（支持 GitHub、GitLab、自建 Git；开启前会用 git 校验推送权限）"
-          value={publish.autoGitPush} disabled={busy}
-          onValueChange={(autoGitPush) => setPublish((old) => ({ ...old, autoGitPush, autoGitCommitTag: autoGitPush || old.autoGitCommitTag }))} />
-        <SettingsSwitch label="记录版本" hint="每次发布生成版本号，可回滚；推送需要开启"
-          value={publish.autoGitCommitTag} disabled={busy}
-          onValueChange={(autoGitCommitTag) => setPublish((old) => ({ ...old, autoGitCommitTag, autoGitPush: autoGitCommitTag && old.autoGitPush }))} />
-        {(Boolean(config.pack.remoteUrl) || publish.autoGitPush) && <>
-          <ActionRow label="推送权限校验" hint="只测试 Git 连通与认证，不更新远端仓库"
-            actionLabel={pushCheck.isPending ? "正在测试" : "测试推送"} onPress={() => pushCheck.mutate({})}
-            disabled={busy} theme={theme} />
-          {pushCheck.data && <Result label={pushResult?.ok ? "推送校验通过" : "推送校验未通过"}
-            hint={pushResult?.ok ? pushResult.detail : pushResult?.guidance ?? undefined}
-            error={pushCheck.data.error} />}
-        </>}
-        {save.data?.error && <Result label={enablingPush ? "无法开启自动推送" : "保存失败"} error={save.data.error} />}
-      </Divided>
+      <SelectRow<"auto" | "review"> label="本机生效方式" value={mode} disabled={save.isPending}
+        hint="只决定进化结果何时在本机生效，已生效的规则不再另行审批推送"
+        options={[{ value: "auto", label: "自动生效" }, { value: "review", label: "审核后生效" }]}
+        onValueChange={setMode} theme={theme} />
+      {save.data?.error && <Result label="保存失败" error={save.data.error} />}
     </SettingsCard>
   </SettingsSection>;
 }
 
 export function PublishSection({ config, host, theme }: { config: EvolverConfig; host: string; theme: Theme }) {
-  return <PublishForm key={JSON.stringify(config.publish)} config={config} host={host} theme={theme} />;
-}
-
-/** Where rules come from, which version is live, and the update actions. */
-export function SourceSection({ config, status, host, disabled, theme }: {
-  config: EvolverConfig; status?: EvolverStatusResult; host: string; disabled: boolean; theme: Theme;
-}) {
-  const current = config.pack.remoteUrl;
-  const [changeOpen, setChangeOpen] = useState(false);
-  const [remoteUrl, setUrl] = useState("");
-  const [rollbackOpen, setRollbackOpen] = useState(false);
-  const [tag, setTag] = useState("");
-  const [reason, setReason] = useState("");
-  const sync = useAction(useRpc(evolverSyncRpc), {
-    host,
-    success: (data) => data.skipped ? "已是最新" + (data.version ? " " + data.version : "")
-      : "已更新到 " + (data.version ?? "最新版本") + "，部署到 " + data.syncedTargets.length + " 个工具",
-  });
-  const subscribe = useAction(useRpc(evolverSubscribeRpc), {
-    host, success: "已更换来源并完成更新", after: (data) => { if (data.ok) setChangeOpen(false); },
-  });
-  const rollback = useAction(useRpc(evolverRollbackRpc), {
-    host, success: (data) => data.summary || "已回滚", after: (data) => { if (data.ok) setRollbackOpen(false); },
-  });
-  const busy = disabled || sync.isPending || subscribe.isPending || rollback.isPending;
-  const tags = status?.rollbackTags ?? [];
-  const selectedTag = tags.includes(tag) ? tag : "";
-  const target = tags.length ? selectedTag : tag.trim();
-  const version = status?.packVersion
-    ? status.packVersion + (status.principleCount || status.skillCount ? " · " + status.principleCount + " 条原则 · " + status.skillCount + " 个技能" : "")
-    : "尚未获取";
-
-  return <SettingsSection title="规则来源">
-    <SettingsCard>
-      <ActionRow label="来源" hint={current ?? "内置默认规则"} actionLabel="更换" disabled={busy}
-        onPress={() => { subscribe.reset(); setUrl(current ?? ""); setChangeOpen(true); }} theme={theme} />
-      <SettingsRow label="当前版本" hint={version} />
-      <SettingsRow label="上次更新" hint={formatTime(status?.lastSyncedAt)} />
-      <ButtonRow>
-        <ActionButton flex variant="primary" label={sync.isPending ? "检查中…" : "检查更新"} disabled={busy}
-          onPress={() => sync.mutate({})} theme={theme} />
-        <ActionButton flex label="重新部署" disabled={busy} onPress={() => sync.mutate({ force: true })} theme={theme} />
-        <ActionButton flex variant="danger" label="回滚" disabled={busy}
-          onPress={() => { rollback.reset(); setTag(""); setReason(""); setRollbackOpen(true); }} theme={theme} />
-      </ButtonRow>
-      {sync.data?.error && <Result label="更新失败" error={sync.data.error} />}
-      {sync.data?.warnings.map((warning, i) => <SettingsRow key={i} label="提示" hint={warning} />)}
-    </SettingsCard>
-
-    {changeOpen && <Confirm
-      title="更换规则来源"
-      note="填写 Git 仓库地址或本机目录。保存后立即从新来源更新。"
-      confirmLabel="更换并更新"
-      theme={theme}
-      busy={subscribe.isPending}
-      disabled={!remoteUrl.trim()}
-      onClose={() => setChangeOpen(false)}
-      onConfirm={() => subscribe.mutate({ remoteUrl: remoteUrl.trim(), installScheduler: false })}>
-      <InputRow label="仓库地址或目录" initialValue={current ?? ""} onChangeText={setUrl} disabled={subscribe.isPending} theme={theme} stacked />
-      {subscribe.data?.error && <Result label="更换失败" error={subscribe.data.error} />}
-    </Confirm>}
-
-    {rollbackOpen && <Confirm
-      title="回滚规则版本"
-      note={"恢复到 " + (target || "上一个稳定版本") + "，并部署到本机" + (config.publish.autoGitPush ? "，同时推送到规则仓库。" : "。")}
-      confirmLabel="回滚"
-      danger
-      theme={theme}
-      busy={rollback.isPending}
-      disabled={!reason.trim()}
-      onClose={() => setRollbackOpen(false)}
-      onConfirm={() => rollback.mutate({ toTag: target || undefined, reason: reason.trim() })}>
-      {tags.length
-        ? <SelectRow label="回滚到" value={selectedTag} options={[{ label: "上一个稳定版本", value: "" }, ...choice(tags)]}
-          onValueChange={setTag} disabled={rollback.isPending} theme={theme} />
-        : <InputRow label="回滚到" hint="留空则选上一个稳定版本" initialValue="" onChangeText={setTag} disabled={rollback.isPending} theme={theme} stacked />}
-      <InputRow label="原因" hint="必填，会写入版本记录" initialValue="" onChangeText={setReason} disabled={rollback.isPending} theme={theme} stacked />
-      {(rollback.data?.error || rollback.error) && <Result label="回滚失败" error={rollback.data?.error ?? String(rollback.error)} />}
-    </Confirm>}
-  </SettingsSection>;
+  return <PublishForm key={config.publish.mode} config={config} host={host} theme={theme} />;
 }
 
 function DeployForm({ config, host, theme }: { config: EvolverConfig; host: string; theme: Theme }) {
   const initialTargets = canonicalOrder(config.targets.enabled, targetNames);
   const [targets, setTargets] = useState(initialTargets);
   const [claudeMode, setClaudeMode] = useState(config.targets.claudeMode);
-  const [syncHooks, setSyncHooks] = useState(config.targets.syncHooks);
   const save = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存" });
   const busy = save.isPending;
-  const dirty = !same(targets, initialTargets) || claudeMode !== config.targets.claudeMode || syncHooks !== config.targets.syncHooks;
+  const dirty = !same(targets, initialTargets) || claudeMode !== config.targets.claudeMode;
 
   return <SettingsSection title="部署到"
     trailing={<SaveButton dirty={dirty} busy={busy} theme={theme}
-      onSave={() => save.mutate({ patch: { targets: { enabled: targets, claudeMode, syncHooks } } })} />}>
+      onSave={() => save.mutate({ patch: { targets: { enabled: targets, claudeMode } } })} />}>
     <SettingsCard>
       {targetNames.map((item) => <SettingsSwitch
         key={item}
@@ -400,9 +297,6 @@ function DeployForm({ config, host, theme }: { config: EvolverConfig; host: stri
         value={claudeMode} disabled={busy}
         options={[{ value: "rules", label: "独立规则文件" }, { value: "claude-md", label: "合并进 CLAUDE.md" }]}
         onValueChange={setClaudeMode} theme={theme} />}
-      <SettingsSwitch label="打开软件时检查更新"
-        hint={"Paseo、Claude Code、Antigravity 启动时在后台检查，最多每 " + config.pack.syncTtlHours + " 小时一次"}
-        value={syncHooks} disabled={busy} onValueChange={setSyncHooks} />
       {save.data?.error && <Result label="保存失败" error={save.data.error} />}
     </SettingsCard>
   </SettingsSection>;

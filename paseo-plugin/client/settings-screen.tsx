@@ -61,7 +61,7 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
   const config = useQuery({
     queryKey: [...key, "config"],
     queryFn: () => readConfig({}),
-    enabled: cliReady && (tab === "evolve" || tab === "apply"),
+    enabled: cliReady,
   });
   const gap = layout.compact ? 16 : 24;
   const stage = {
@@ -69,6 +69,7 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
     theme,
     status: status.data,
     config: config.data?.config ?? null,
+    syncModelV2: config.data?.capabilities?.syncModel === 1 && config.data.config?.schemaVersion === 2 && Boolean(config.data.config.syncModel),
     configError: config.data?.error ?? (config.error ? message(config.error) : null),
     configLoading: config.isFetching,
     refreshConfig: () => { void config.refetch(); },
@@ -86,13 +87,14 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>}
       <Overview host={host.id} active={tab === "overview"} theme={theme} status={status.data} loading={status.isFetching}
+        syncModel={stage.syncModelV2 ? stage.config?.syncModel : undefined}
         error={status.error ? message(status.error) : undefined}
         refresh={() => { void status.refetch(); }} openTab={setTab} openReport={openReport} />
     </View>
     {tab === "evolve" && <EvolveStageTab {...stage} providerCatalog={config.data?.providerCatalog} workspaces={config.data?.workspaces ?? []}
       pluginSettings={pluginSettings} openReport={openReport} />}
     {tab === "apply" && <ApplyStageTab {...stage} />}
-    {tab === "maintenance" && <MaintenanceTab host={host.id} theme={theme} status={status.data} pluginSettings={pluginSettings} />}
+    {tab === "maintenance" && <MaintenanceTab {...stage} pluginSettings={pluginSettings} />}
     {report && supportsReports(status.data?.coreVersion) &&
       <ReportModal key={report.id} host={host.id} id={report.id} sourceHost={report.host}
         currentHostname={status.data?.hostname} close={() => setReport(null)} theme={theme} />}

@@ -43,7 +43,9 @@ export function isFile(candidate: string): boolean {
 }
 
 export interface LooseConfig {
-  pack?: { localRepo?: unknown; remoteUrl?: unknown };
+  schemaVersion?: unknown;
+  syncModel?: unknown;
+  pack?: { localRepo?: unknown; remoteUrl?: unknown; branch?: unknown };
   targets?: { enabled?: unknown; syncHooks?: unknown };
   projects?: { defaultScope?: unknown; registered?: unknown };
   schedule?: unknown;

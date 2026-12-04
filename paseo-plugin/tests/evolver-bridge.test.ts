@@ -52,7 +52,7 @@ import {
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
-test("registers all 19 RPCs including core lifecycle, reports and push check on the server entry", () => {
+test("registers the scoped credential RPCs alongside core lifecycle, reports, and push check without legacy subscribe", () => {
   const names: string[] = [];
   let disposed = false;
   const cleanup = contribute({
@@ -61,8 +61,8 @@ test("registers all 19 RPCs including core lifecycle, reports and push check on 
     handle: (contract: { name: string }) => names.push(contract.name),
   } as unknown as Parameters<typeof contribute>[0]);
   assert.deepEqual(names.sort(), [
-    "config-get", "config-save", "core-install", "core-uninstall", "doctor", "evolve", "evolve-dry-run", "inspect", "logs", "project",
-    "push-check", "record-mistake", "reports", "review-apply", "rollback", "scheduler", "status", "subscribe", "sync",
+    "config-get", "config-save", "core-install", "core-uninstall", "credentials", "doctor", "evolve", "evolve-dry-run", "https-credential-write",
+    "inspect", "logs", "project", "push-check", "record-mistake", "reports", "review-apply", "rollback", "scheduler", "status", "sync",
   ].map((name) => "evolver." + name));
   cleanup();
   assert.equal(disposed, true);
@@ -78,7 +78,7 @@ test("discovers runtime, hook and Windows PATH in priority order without bundle 
   for (const file of [entry, legacy, shim]) await writeFile(file, "");
   await writeFile(path.join(home, "private", "runtime.json"), JSON.stringify({ schemaVersion: 1, cliEntryPath: entry }));
   await writeFile(path.join(home, "hooks", "agent-evolver-session-sync.mjs"), 'const CLI_ENTRY = ' + JSON.stringify(legacy) + ';\n');
-  const opts = { evolverHome: home, moduleDirs: [], pathEnv: path.dirname(shim), platform: "win32" as const };
+  const opts = { evolverHome: home, pathEnv: path.dirname(shim), platform: "win32" as const };
   assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry, kind: "js" });
   await rm(entry);
   assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: legacy, kind: "js" });
@@ -105,7 +105,7 @@ test("prefers the managed core after runtime and hook, and probes the Windows ma
   await writeFile(hook, "const CLI_ENTRY = " + JSON.stringify(legacy) + ";\n");
   await writeFile(path.join(home, "core", "package.json"), JSON.stringify({ version: "0.9.0" }));
   patchEnvironment(t, { APPDATA: root, LOCALAPPDATA: localData });
-  const opts = { evolverHome: home, moduleDirs: [], pathEnv: "", platform: "win32" as const };
+  const opts = { evolverHome: home, pathEnv: "", platform: "win32" as const };
   assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: legacy, kind: "js" });
   await rm(hook);
   assert.deepEqual(resolveCliEntry(undefined, opts), { ok: true, entry: core, kind: "js", nodeExecPath: process.execPath });
@@ -141,6 +141,7 @@ async function lifecycleFixture(t: TestContext) {
   });
   const home = path.join(root, "isolated home");
   const opts = { evolverHome: path.join(home, ".agent-evolver"), binDir: path.join(root, "test bin") };
+  const sourceOpts = { ...opts, sourceModuleDirs: [path.resolve(import.meta.dirname, "..", "server")] };
   const claude = path.join(home, ".claude");
   const config = path.join(opts.evolverHome, "config.json");
   const privateDir = path.join(opts.evolverHome, "private");
@@ -152,7 +153,7 @@ async function lifecycleFixture(t: TestContext) {
     ...Object.fromEntries(Object.keys(process.env).filter((key) => /^GIT_/i.test(key)).map((key) => [key, undefined])),
     AGENT_EVOLVER_TEST_HOME: home, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1", GIT_TEMPLATE_DIR: "",
   });
-  return { root, claude, opts, config, privateDir, pack };
+  return { root, claude, opts, sourceOpts, config, privateDir, pack };
 }
 
 async function fakeInstaller(source: string, program: string) {
@@ -191,7 +192,7 @@ test("installs and upgrades an isolated core and returns the actual starter pack
   const { version: coreVersion } = JSON.parse(await readFile(path.join(repository, "package.json"), "utf8"));
   assert.equal(pluginVersion, coreVersion);
   const f = await lifecycleFixture(t);
-  const result = await installOrUpdateCore({ installScheduler: false }, f.opts);
+  const result = await installOrUpdateCore({ installScheduler: false }, f.sourceOpts);
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.deepEqual(evolverCoreInstallRpc.output.parse(result), result);
   assert.equal(result.installedVersion, pluginVersion);
@@ -225,7 +226,7 @@ test("installs and upgrades an isolated core and returns the actual starter pack
 
 test("guided uninstall keeps config and data by default, then purges only requested default paths", { timeout: 180_000 }, async (t) => {
   const f = await lifecycleFixture(t);
-  const installed = await installOrUpdateCore({ installScheduler: false }, f.opts);
+  const installed = await installOrUpdateCore({ installScheduler: false }, f.sourceOpts);
   assert.equal(installed.ok, true, JSON.stringify(installed));
   assert.ok(installed.shimPath);
   assert.ok(installed.cliPath);
@@ -245,7 +246,7 @@ test("guided uninstall keeps config and data by default, then purges only reques
   assert.deepEqual(await readFile(f.config), configBefore);
   assert.equal(await readFile(authored, "utf8"), "User content");
 
-  const reinstall = await installOrUpdateCore({ installScheduler: false }, f.opts);
+  const reinstall = await installOrUpdateCore({ installScheduler: false }, f.sourceOpts);
   assert.equal(reinstall.ok, true, JSON.stringify(reinstall));
   const externalPack = path.join(f.root, "external pack");
   await cp(f.pack, externalPack, { recursive: true });
@@ -269,7 +270,7 @@ test("guided uninstall keeps config and data by default, then purges only reques
 test("serializes an install and a following uninstall in the same plugin process", { timeout: 180_000 }, async (t) => {
   const f = await lifecycleFixture(t);
   const [installed, removed] = await Promise.all([
-    installOrUpdateCore({ installScheduler: false }, f.opts),
+    installOrUpdateCore({ installScheduler: false }, f.sourceOpts),
     uninstallCoreFromPlugin({}, f.opts),
   ]);
   assert.equal(installed.ok, true, JSON.stringify(installed));
@@ -463,7 +464,7 @@ test("SemVer orders numeric versions and prereleases without treating invalid ve
 
 test("sibling, explicit local and remote clone installs refuse downgrade before invoking the installer", { timeout: 180_000 }, async (t) => {
   const f = await lifecycleFixture(t);
-  const first = await installOrUpdateCore({ installScheduler: false }, f.opts);
+  const first = await installOrUpdateCore({ installScheduler: false }, f.sourceOpts);
   assert.equal(first.ok, true, JSON.stringify(first));
   const pkgPath = path.join(f.opts.evolverHome, "core", "package.json");
   const metaPath = path.join(f.opts.evolverHome, "core", "install-meta.json");
@@ -480,14 +481,14 @@ test("sibling, explicit local and remote clone installs refuse downgrade before 
   await writeFile(path.join(candidate, "package.json"), JSON.stringify({ version: pluginVersion }) + "\n");
   writeGitFixtureHead(candidate, "package.json", "scripts/install.mjs");
   for (const input of [{ force: true }, { source: candidate }, { source: pathToFileURL(candidate).href }]) {
-    const blocked = await installOrUpdateCore({ ...input, installScheduler: false }, f.opts);
+    const blocked = await installOrUpdateCore({ ...input, installScheduler: false }, f.sourceOpts);
     assert.equal(blocked.ok, false);
     assert.match(blocked.error ?? "", new RegExp("0\\.11\\.0.*" + pluginVersion.replaceAll(".", "\\.") + ".*拒绝降级.*allowDowngrade: true"));
     assert.equal(await readFile(pkgPath, "utf8"), newer);
     assert.deepEqual(await readFile(f.config), original);
     assert.equal(fs.existsSync(ran), false);
   }
-  const allowed = await installOrUpdateCore({ allowDowngrade: true, installScheduler: false }, f.opts);
+  const allowed = await installOrUpdateCore({ allowDowngrade: true, installScheduler: false }, f.sourceOpts);
   assert.equal(allowed.ok, true, JSON.stringify(allowed));
   assert.equal(allowed.installedVersion, pluginVersion);
   assert.equal(JSON.parse(await readFile(pkgPath, "utf8")).version, pluginVersion);
@@ -498,13 +499,29 @@ async function standaloneLifecycle(root: string) {
   const plugin = path.resolve(import.meta.dirname, "..");
   const copy = path.join(root, "plugin only");
   for (const dir of ["server", "shared"]) await mkdir(path.join(copy, dir), { recursive: true });
-  for (const file of ["server/core-lifecycle.ts", "server/cli-process.ts", "server/bridge-fs.ts", "shared/contracts.ts", "shared/version.ts", "package.json"]) {
+  for (const file of ["server/core-lifecycle.ts", "server/cli-process.ts", "server/bridge-fs.ts", "shared/contracts.ts", "shared/sync-model.ts", "shared/version.ts", "package.json"]) {
     await copyFile(path.join(plugin, file), path.join(copy, file));
   }
   await symlink(path.join(plugin, "node_modules"), path.join(copy, "node_modules"), process.platform === "win32" ? "junction" : "dir");
   const standalone: typeof import("../server/core-lifecycle.ts") = await import(pathToFileURL(path.join(copy, "server", "core-lifecycle.ts")).href);
   return standalone;
 }
+
+test("production CLI lookup ignores plugin-adjacent dist but allows an explicit development source", async (t) => {
+  const f = await lifecycleFixture(t);
+  await standaloneLifecycle(f.root);
+  const server = path.join(f.root, "plugin only", "server");
+  const { resolveCliEntry: discover }: typeof import("../server/cli-process.ts") =
+    await import(pathToFileURL(path.join(server, "cli-process.ts")).href);
+  const adjacent = path.join(f.root, "dist", "cli.js");
+  await mkdir(path.dirname(adjacent));
+  await writeFile(adjacent, "throw new Error('not an installed CLI');");
+  patchEnvironment(t, { APPDATA: f.root, LOCALAPPDATA: f.root });
+  const opts = { ...f.opts, pathEnv: "", platform: "win32" as const };
+  assert.equal(discover(undefined, opts).ok, false);
+  assert.deepEqual(discover(undefined, { ...opts, sourceModuleDirs: [server] }),
+    { ok: true, entry: adjacent, kind: "js" });
+});
 
 test("plugin-only uninstall never executes a core without valid install ownership metadata", async (t) => {
   const f = await lifecycleFixture(t);
@@ -513,6 +530,10 @@ test("plugin-only uninstall never executes a core without valid install ownershi
   const cli = path.join(core, "dist", "cli.js");
   const meta = path.join(core, "install-meta.json");
   const ran = path.join(f.root, "unowned core executed");
+  // Even a file-backed plugin must not use an adjacent script to bypass ownership.
+  await mkdir(path.join(f.root, "scripts"));
+  await writeFile(path.join(f.root, "scripts", "uninstall.mjs"),
+    "import fs from 'node:fs'; fs.writeFileSync(" + JSON.stringify(ran) + ", 'sibling ran');");
   const program = "require('node:fs').writeFileSync(" + JSON.stringify(ran) + ", 'ran');\n";
   await mkdir(path.dirname(cli), { recursive: true });
   await writeFile(cli, program);
@@ -651,7 +672,7 @@ test("sibling uninstall surfaces the refused linked-home receipt and preserves t
   await writeFile(path.join(external, "config.json"), '{"preserve":true}\n');
   await writeFile(path.join(external, "core", "marker"), "keep");
   await symlink(external, f.opts.evolverHome, process.platform === "win32" ? "junction" : "dir");
-  const result = await uninstallCoreFromPlugin({ deleteConfig: true, deleteData: true }, f.opts);
+  const result = await uninstallCoreFromPlugin({ deleteConfig: true, deleteData: true }, f.sourceOpts);
   assert.equal(result.ok, false);
   assert.match(result.error ?? "", /linked or non-directory evolver home/);
   assert.deepEqual(result.preservedPaths, [f.opts.evolverHome]);
@@ -682,7 +703,7 @@ test("configured pack remote is redacted in install doctor details and uninstall
     ok: false, error: detail, warnings: [detail], preservedPaths: [f.opts.evolverHome, remoteUrl],
   })) + "); process.exitCode=1;");
   const standalone = await standaloneLifecycle(f.root);
-  const uninstall = await standalone.uninstallCoreFromPlugin({}, f.opts);
+  const uninstall = await standalone.uninstallCoreFromPlugin({}, { ...f.opts, sourceModuleDirs: [f.root] });
   assert.equal(uninstall.ok, false);
   assert.equal(uninstall.error, expected);
   assert.deepEqual(uninstall.warnings, [expected]);
@@ -713,7 +734,7 @@ test("lifecycle diagnostics redact query quotes without swallowing surrounding q
 test("plugin-only uninstall preserves unmanaged and similarly-prefixed foreign shims", { timeout: 180_000 }, async (t) => {
   const f = await lifecycleFixture(t);
   const exactPath = path.join(f.root, "owned launchers");
-  const installed = await installOrUpdateCore({ installScheduler: false }, { ...f.opts, binDir: exactPath });
+  const installed = await installOrUpdateCore({ installScheduler: false }, { ...f.sourceOpts, binDir: exactPath });
   assert.equal(installed.ok, true, JSON.stringify(installed));
   assert.ok(installed.shimPath);
   assert.ok(installed.cliPath);
@@ -907,6 +928,7 @@ test("verified push enable blocks old cores before patch and preserves other sav
   const { opts, configFile, original, calls } = await pushConfigCli(t, false);
   const enable = { publish: { autoGitPush: true } };
   const verify = evolverConfigSaveRpc.input.parse({ patch: enable, verifyPush: true });
+  assert.ok("patch" in verify);
   assert.equal(verify.verifyPush, true);
   assert.deepEqual(await saveEvolverConfig(verify, opts), {
     ok: false, config: null, error: "当前核心版本不支持开启自动推送前的 Git 推送校验，请先升级核心",
@@ -1101,13 +1123,17 @@ test("round-trips both redaction lists and the scope-only update through config 
   ].join("\n"));
   const redaction = { denylistPatterns: ["^fixture-private$"], globalDenylistPatterns: ["^fixture-term{1,2}$"] };
   const redactionPatch = { redaction };
-  const saved = evolverConfigSaveRpc.output.parse(await saveEvolverConfig(evolverConfigSaveRpc.input.parse({ patch: redactionPatch }), opts));
+  const redactionInput = evolverConfigSaveRpc.input.parse({ patch: redactionPatch });
+  assert.ok("patch" in redactionInput);
+  const saved = evolverConfigSaveRpc.output.parse(await saveEvolverConfig(redactionInput, opts));
   assert.equal(saved.ok, true, saved.error ?? undefined);
   assert.deepEqual(saved.config?.patch, redactionPatch);
   assert.deepEqual(saved.config?.redaction, redaction);
 
   const scopePatch = { projects: { defaultScope: "all" } };
-  const scope = await saveEvolverConfig(evolverConfigSaveRpc.input.parse({ patch: scopePatch }), opts);
+  const scopeInput = evolverConfigSaveRpc.input.parse({ patch: scopePatch });
+  assert.ok("patch" in scopeInput);
+  const scope = await saveEvolverConfig(scopeInput, opts);
   assert.equal(scope.ok, true, scope.error ?? undefined);
   assert.deepEqual(scope.config?.patch, scopePatch);
   assert.equal(scope.config?.projects.defaultScope, "all");
@@ -1491,20 +1517,20 @@ test("resolveCliEntry: explicit override, bundled dist/cli.js, PATH probe, and c
     await mkdir(moduleDir, { recursive: true });
     await mkdir(path.dirname(bundleEntry), { recursive: true });
     await writeFile(bundleEntry, MOCK_CLI_SOURCE, "utf8");
-    const bundled = resolveCliEntry(undefined, { evolverHome: root, moduleDirs: [moduleDir], pathEnv: "" });
+    const bundled = resolveCliEntry(undefined, { evolverHome: root, sourceModuleDirs: [moduleDir], pathEnv: "" });
     assert.equal(bundled.ok, true);
     if (bundled.ok) {
       assert.equal(bundled.entry, bundleEntry);
       assert.equal(bundled.kind, "js");
     }
 
-    // 3. PATH probe when no bundled candidate exists (empty module dirs).
+    // 3. PATH probe without a development checkout.
     const binDir = path.join(root, "bin");
     await mkdir(binDir, { recursive: true });
     const binEntry = path.join(binDir, "agent-evolver");
     await writeFile(binEntry, "#!/bin/sh\necho '{}'\n", "utf8");
     await chmod(binEntry, 0o755);
-    const fromPath = resolveCliEntry(undefined, { evolverHome: root, moduleDirs: [], pathEnv: binDir });
+    const fromPath = resolveCliEntry(undefined, { evolverHome: root, pathEnv: binDir });
     assert.equal(fromPath.ok, true);
     if (fromPath.ok) {
       assert.equal(fromPath.entry, binEntry);
@@ -1516,12 +1542,12 @@ test("resolveCliEntry: explicit override, bundled dist/cli.js, PATH probe, and c
     await mkdir(emptyBin, { recursive: true });
     process.env.APPDATA = root;
     process.env.LOCALAPPDATA = root;
-    const missing = resolveCliEntry(undefined, { evolverHome: root, moduleDirs: [], pathEnv: emptyBin, platform: "win32" });
+    const missing = resolveCliEntry(undefined, { evolverHome: root, pathEnv: emptyBin, platform: "win32" });
     assert.equal(missing.ok, false);
     if (!missing.ok) assert.match(missing.error, /未找到 agent-evolver CLI/);
 
     // An invalid explicit override is authoritative even with a bundle present.
-    const invalid = resolveCliEntry(path.join(root, "does-not-exist.mjs"), { evolverHome: root, moduleDirs: [moduleDir], pathEnv: "" });
+    const invalid = resolveCliEntry(path.join(root, "does-not-exist.mjs"), { evolverHome: root, sourceModuleDirs: [moduleDir], pathEnv: "" });
     assert.equal(invalid.ok, false);
     if (!invalid.ok) assert.match(invalid.error, /Configured cliPath/);
   } finally {
@@ -2077,7 +2103,7 @@ test("explicit missing cliPath is an error even when a runtime CLI is available"
   await mkdir(path.join(opts.evolverHome, "private"), { recursive: true });
   await writeFile(path.join(opts.evolverHome, "private", "runtime.json"),
     JSON.stringify({ schemaVersion: 1, cliEntryPath: opts.cliPath }));
-  const options = { evolverHome: opts.evolverHome, moduleDirs: [], pathEnv: "" };
+  const options = { evolverHome: opts.evolverHome, pathEnv: "" };
   assert.equal(resolveCliEntry(undefined, options).ok, true);
   const cliPath = path.join(opts.evolverHome, "missing.mjs");
   const resolution = resolveCliEntry(cliPath, options);
@@ -2111,9 +2137,9 @@ test("mutating RPCs refuse both unreadable and invalid settings before spawning 
   t.after(dispose);
   const targets: Array<[string, unknown]> = [
     ["core-install", {}], ["core-uninstall", {}], ["sync", {}], ["record-mistake", { summary: "Fixture" }], ["config-save", { patch: {} }],
-    ["subscribe", { remoteUrl: "fixture", installScheduler: false }],
+    ["credentials", { action: "https-clear", source: "https://example.invalid/rules" }],
     ["evolve", { action: "start", mode: "daily", scope: "global" }],
-    ["rollback", { reason: "Fixture" }], ["scheduler", { action: "uninstall" }],
+    ["rollback", { operation: "revert", revertTag: "v1.0.0", reason: "Fixture" }], ["scheduler", { action: "uninstall" }],
     ...(["enable", "disable", "apply", "rollback", "uninstall"].map((action): [string, unknown] =>
       ["project", { action, dirOrId: "fixture" }])),
     ["review-apply", {}],
@@ -2125,6 +2151,10 @@ test("mutating RPCs refuse both unreadable and invalid settings before spawning 
       assert.ok(handler, name);
       await assert.rejects(handler(input, { paseo: makeFakePaseo() }), /插件设置.*操作已停止/);
     }
+    const credentialWrite = handlers.get("evolver.https-credential-write");
+    assert.ok(credentialWrite);
+    assert.deepEqual(await credentialWrite({ source: "https://example.invalid/rules", username: "fixture", token: "must-not-echo" },
+      { paseo: makeFakePaseo() }), { ok: false, error: "核心当前不可写，未保存 HTTPS 凭据。" });
   }
   await assert.rejects(readFile(path.join(path.dirname(opts.cliPath), "invoked")), { code: "ENOENT" });
 });
@@ -2365,7 +2395,7 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
   const clientDir = path.join(pluginRoot, "client");
   // Keep source-shape assertions identical on Git's LF and CRLF checkouts.
   const readClient = async (file: string) => (await readFile(path.join(clientDir, file), "utf8")).replace(/\r\n/g, "\n");
-  const [common, screen, overview, projects, settings, controls, core] = await Promise.all([
+  const [common, screen, overview, projects, settings, controls, core, ruleSettings, ruleActions, ruleCredentials] = await Promise.all([
     readClient(path.join("sections", "common.tsx")),
     readClient("settings-screen.tsx"),
     readClient(path.join("sections", "overview.tsx")),
@@ -2373,6 +2403,9 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
     readClient(path.join("sections", "plugin-settings.tsx")),
     readClient(path.join("sections", "core-lifecycle.tsx")),
     readClient(path.join("sections", "core-settings.tsx")),
+    readClient(path.join("sections", "rule-settings.tsx")),
+    readClient(path.join("sections", "rule-actions.tsx")),
+    readClient(path.join("sections", "rule-credentials.tsx")),
   ]);
   for (const label of ["概览", "扫描与进化", "获取与应用", "核心与维护"]) {
     assert.match(screen, new RegExp(`title:\\s*"${label}"`));
@@ -2383,7 +2416,7 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
   assert.doesNotMatch(settings, /<TabBar\b/);
 
   const schedule = await readClient(path.join("sections", "schedule-logs.tsx"));
-  const clientSources = [common, screen, overview, projects, settings, controls, core, schedule];
+  const clientSources = [common, screen, overview, projects, settings, controls, core, schedule, ruleSettings, ruleActions, ruleCredentials];
   for (const source of clientSources) {
     // Other devices pull from the rules repository on their own schedule; the plugin never broadcasts.
     assert.doesNotMatch(source, /pushOnlineHosts|pushHosts|hostReport|通知其他/);
@@ -2433,26 +2466,33 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
   assert.match(overview, /upgrade\?\.state === "running" \|\| upgrade\?\.state === "failed"/);
   assert.match(overview, /actionLabel="重试升级"[\s\S]*retryAutoUpgrade: true/);
   assert.match(overview, /<Confirm[\s\S]*title="运行进化"/);
-  assert.match(core, /<Confirm[\s\S]*title="回滚规则版本"/);
-  assert.match(core, /<Confirm[\s\S]*title="更换规则来源"/);
+  assert.match(ruleActions, /<Confirm\s+title=\{advanced \? "整体恢复到指定版本" : "撤销一次发布"\}/);
+  assert.match(ruleActions, /value=\{accepted\}/);
+  assert.match(ruleSettings, /<Confirm[^>]*title="确认更换规则来源"/);
+  assert.match(ruleSettings, /<Confirm[^>]*title="转为仅拉取"/);
+  assert.match(ruleCredentials, /经 Paseo 中继或 VPN 连接时传输是加密的；未加密的直连局域网请勿在此录入令牌，可改在本机终端配置或使用 SSH/);
+  assert.match(ruleCredentials, /<InputRow label="访问令牌" secure /);
+  assert.doesNotMatch([controls, core, overview, ruleActions].join("\n"), /<InputRow label="仓库地址"/);
   assert.match(settings, /让对话中的 AI 使用进化工具/);
 
   // Scheduled tasks: each stage owns its times; the shared switch and timezone live in maintenance.
   const stageBody = (name: string) => new RegExp(`export function ${name}\\([\\s\\S]*?\\n}\\n`).exec(settings)?.[0] ?? "";
   assert.match(stageBody("EvolveStageTab"), /<EvolveScheduleSection\b/);
-  assert.match(stageBody("ApplyStageTab"), /<UpdateScheduleSection\b/);
+  assert.match(stageBody("ApplyStageTab"), /<RuleActions\b/);
+  assert.doesNotMatch(stageBody("ApplyStageTab"), /<RuleSettingsSection\b|<UpdateScheduleSection\b/);
+  assert.match(stageBody("MaintenanceTab"), /<RuleSettingsSection\b/);
   assert.match(stageBody("MaintenanceTab"), /<SchedulerSection\b/);
   assert.match(schedule, /scheduleSection\("自动进化", evolveFields\)/);
-  assert.match(schedule, /scheduleSection\("定时检查更新", updateFields\)/);
-  assert.match(/const updateFields[\s\S]*?\];/.exec(schedule)?.[0] ?? "", /key: "syncCron"/);
+  assert.match(ruleSettings, /label="定时拉取频率"/);
+  assert.match(ruleSettings, /syncCron: cron\.trim\(\)/);
   assert.match(/const timezoneFields[\s\S]*?\];/.exec(schedule)?.[0] ?? "", /key: "timezone"/);
   const schedulerForm = /function SchedulerForm\([\s\S]*?\n}\n/.exec(schedule)?.[0] ?? "";
   assert.match(schedulerForm, /action: "uninstall"/);
   assert.equal(schedule.match(/action: "uninstall"/g)?.length, 1, "only the maintenance switch pauses scheduled tasks");
-  // Editing a time while paused stores it without silently re-installing the OS tasks.
-  assert.match(schedule, /save: \(\) => installed\s*\?\s*mutation\.mutate\(\{ action: "install"[\s\S]*?: saveConfig\.mutate\(\{ patch: \{ schedule: trimmed \} \}\)/);
-  assert.match(core, /label="打开软件时检查更新"/);
-  assert.match(core, /config\.pack\.syncTtlHours/);
+  // Saving cannot wake stopped tasks or create missing ones.
+  assert.match(schedule, /save: \(\) => saveConfig\.mutate\(\{ patch: \{ schedule: trimmed \} \}\)/);
+  assert.match(ruleSettings, /label="打开软件时检查"/);
+  assert.match(ruleSettings, /config\.pack\.syncTtlHours/);
 });
 
 test("getEvolverLogs merges multiple stage commands without sync drowning evolve entries", async (t) => {
@@ -2550,7 +2590,7 @@ test("all exported RPC schemas inspect empty input and output without lazy parse
       assert.doesNotThrow(() => rpc.output.safeParse({}), rpc.name + " output schema");
     }
   }
-  assert.equal(count, 19);
+  assert.equal(count, 20);
 });
 
 test("Task B polls without historical alerts, filters and groups outcomes, and preserves the cursor on rate limit", async () => {
@@ -2722,24 +2762,39 @@ async function taggedInstaller(source: string, core: string, cli: string, automa
       "assert.equal(args[args.indexOf('--upgrade-version') + 1], " + JSON.stringify(pluginVersion) + ");",
       "assert.equal(args[args.indexOf('--upgrade-install-id') + 1], 'owned-fixture');",
       "assert.ok(!args.includes('--no-scheduler'));",
+      "const fs = await import('node:fs');",
+      "fs.writeFileSync(" + JSON.stringify(path.join(core, "package.json")) + ", " +
+        JSON.stringify(JSON.stringify({ version: pluginVersion })) + ");",
     ] : []),
     "console.log(" + JSON.stringify(JSON.stringify({
       ok: true, packageVersion: pluginVersion, cliEntryPath: cli, coreDir: core, doctor: { ok: true, checks: [] },
     })) + ");",
   ].join("\n"));
   await writeFile(path.join(source, "package.json"), JSON.stringify({ version: pluginVersion }));
+}
+
+async function fakeTaggedCheckout(source: string, core: string, cli: string) {
+  await taggedInstaller(source, core, cli, true);
   await mkdir(path.join(source, ".git"), { recursive: true });
   await writeFile(path.join(source, ".git", "HEAD"), "a".repeat(40) + "\n");
 }
 
-test("automatic upgrade pins the clone with an empty bundled module directory list", async (t) => {
-  const { autoUpgradeManagedCore } = await import("../server/core-lifecycle.ts");
+test("automatic upgrade pins the official tag without sourceModuleDirs even beside a matching checkout", async (t) => {
   const f = await taggedCoreFixture(t);
+  const { autoUpgradeManagedCore } = await standaloneLifecycle(f.root);
+  const adjacentRan = path.join(f.root, "adjacent installer ran");
+  await fakeInstaller(f.root,
+    "import fs from 'node:fs'; fs.writeFileSync(" + JSON.stringify(adjacentRan) + ", 'ran');");
+  await mkdir(path.join(f.root, "src"));
+  await writeFile(path.join(f.root, "src", "cli.ts"), "");
+  await mkdir(path.join(f.root, "assets", "starter-pack"), { recursive: true });
+  await writeFile(path.join(f.root, "assets", "starter-pack", "CORE.md"), "");
+  await writeFile(path.join(f.root, "package.json"), JSON.stringify({ version: pluginVersion }));
   const all: string[][] = [];
   const states: string[] = [];
   const result = await autoUpgradeManagedCore({
-    ...f.opts, sourceModuleDirs: [],
-    runSourceGit: async (args) => { all.push(args); await taggedInstaller(args.at(-1)!, f.core, f.cli, true); },
+    ...f.opts,
+    runSourceGit: async (args) => { all.push(args); await fakeTaggedCheckout(args.at(-1)!, f.core, f.cli); },
   }, (state) => { states.push(state.state); });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.installedVersion, pluginVersion);
@@ -2747,31 +2802,85 @@ test("automatic upgrade pins the clone with an empty bundled module directory li
   assert.equal(all.length, 1);
   assert.deepEqual(all[0]!.slice(0, -1), ["clone", "--depth", "1", "--branch", "v" + pluginVersion, "--",
     "https://github.com/mshuyan-paseo/agent-evolver.git"]);
+  assert.equal(fs.existsSync(adjacentRan), false);
   assert.equal(fs.existsSync(path.dirname(all[0]!.at(-1)!)), false);
 });
 
-test("a tagged auto upgrade clone failure is retryable and cleans the partial checkout", async (t) => {
-  const { autoUpgradeManagedCore } = await import("../server/core-lifecycle.ts");
+test("a tagged auto upgrade reports sanitized TLS errors, cleans both checkouts and retries only once", async (t) => {
   const f = await taggedCoreFixture(t);
-  const states: string[] = [];
+  const { autoUpgradeManagedCore } = await standaloneLifecycle(f.root);
   const all: string[][] = [];
-  const result = await autoUpgradeManagedCore({
-    ...f.opts, sourceModuleDirs: [],
-    runSourceGit: async (args) => {
+  const states: { state: string; reason?: string; error?: string }[] = [];
+  const opts = {
+    ...f.opts,
+    runSourceGit: async (args: string[]) => {
       all.push(args);
-      await mkdir(args.at(-1)!, { recursive: true });
-      await writeFile(path.join(args.at(-1)!, "partial"), "retained only on failure");
-      throw new Error("https://hidden-user:hidden-secret@example.test/private?token=hidden-query");
+      const destination = args.at(-1)!;
+      if (all.length === 1) {
+        await mkdir(destination, { recursive: true });
+        await writeFile(path.join(destination, "partial"), "partial clone");
+        throw new Error("fatal: unable to access 'https://hidden-user:hidden-secret@example.test/private?token=hidden-query': " +
+          "SSL certificate problem: unable to get local issuer certificate (" + destination + ")");
+      }
+      await fakeTaggedCheckout(destination, f.core, f.cli);
     },
-  }, (state) => { states.push(state.state); });
-  assert.equal(result.ok, false);
-  assert.deepEqual(states, ["running", "failed"]);
-  assert.match(result.error ?? "", /无法获取核心 v[\d.]+ 源码.*标签不存在.*网络不可用/);
-  assert.doesNotMatch(result.error ?? "", /hidden|example\.test/);
+  };
+  const failed = await autoUpgradeManagedCore(opts, (state) => { states.push(state); });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error ?? "", /无法获取核心 v[\d.]+ 源码.*SSL certificate problem: unable to get local issuer certificate/s);
+  assert.doesNotMatch(failed.error ?? "", /hidden|evolver-plugin-source-/);
+  assert.equal(states[1]?.error, failed.error);
   assert.equal(all.length, 1, "automatic upgrade must not fall back to the default branch");
-  assert.equal(all[0]?.[4], "v" + pluginVersion);
   assert.equal(fs.existsSync(path.dirname(all[0]!.at(-1)!)), false);
   assert.equal(JSON.parse(await readFile(path.join(f.core, "package.json"), "utf8")).version, "0.10.0");
+
+  const retried = await autoUpgradeManagedCore(opts, (state) => { states.push(state); });
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.equal(retried.installedVersion, pluginVersion);
+  assert.equal(fs.existsSync(path.dirname(all[1]!.at(-1)!)), false);
+  assert.equal(JSON.parse(await readFile(path.join(f.core, "package.json"), "utf8")).version, pluginVersion);
+
+  await autoUpgradeManagedCore(opts, (state) => { states.push(state); });
+  assert.equal(states.at(-1)?.reason, "current");
+  assert.deepEqual(states.map((state) => state.state), ["running", "failed", "running", "succeeded", "skipped"]);
+  assert.deepEqual(all.map((args) => args[4]), ["v" + pluginVersion, "v" + pluginVersion]);
+});
+
+test("automatic upgrade reports missing tags and accepts the exact tag, never a same-name branch, from a local bare origin", async (t) => {
+  const f = await taggedCoreFixture(t);
+  const { autoUpgradeManagedCore } = await standaloneLifecycle(f.root);
+  const fixture = path.join(f.root, "fixture checkout");
+  const origin = path.join(f.root, "fixture origin.git");
+  await taggedInstaller(fixture, f.core, f.cli, true);
+  writeGitFixtureHead(fixture, "scripts/install.mjs", "package.json");
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", args, { cwd: fixture, encoding: "utf8", windowsHide: true, timeout: 10_000 });
+    assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  };
+  git("clone", "--bare", ".", origin);
+  patchEnvironment(t, {
+    GIT_CONFIG_COUNT: "1",
+    GIT_ALLOW_PROTOCOL: "file",
+    GIT_CONFIG_KEY_0: "url." + pathToFileURL(origin).href + ".insteadOf",
+    GIT_CONFIG_VALUE_0: "https://github.com/mshuyan-paseo/agent-evolver.git",
+  });
+  const failed = await autoUpgradeManagedCore(f.opts, () => {});
+  assert.equal(failed.ok, false);
+  assert.match(failed.error ?? "", /Remote branch v[\d.]+ not found in upstream origin/i);
+  assert.doesNotMatch(failed.error ?? "", /evolver-plugin-source-|fixture origin/);
+
+  const branch = "refs/heads/v" + pluginVersion;
+  git("--git-dir", origin, "update-ref", branch, "HEAD");
+  const notTag = await autoUpgradeManagedCore(f.opts, () => {});
+  assert.equal(notTag.ok, false);
+  assert.match(notTag.error ?? "", /未检出为发布标签/);
+  assert.equal(JSON.parse(await readFile(path.join(f.core, "package.json"), "utf8")).version, "0.10.0");
+
+  git("--git-dir", origin, "update-ref", "-d", branch);
+  git("--git-dir", origin, "update-ref", "refs/tags/v" + pluginVersion, "HEAD");
+  const result = await autoUpgradeManagedCore(f.opts, () => {});
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.installedVersion, pluginVersion);
 });
 
 test("manual installation only falls back after Git confirms the release tag is absent", async (t) => {
@@ -2800,7 +2909,7 @@ test("manual installation only falls back after Git confirms the release tag is 
 test("automatically upgrades an isolated managed core without reinitializing schedule or pack", { timeout: 180_000 }, async (t) => {
   const { autoUpgradeManagedCore } = await import("../server/core-lifecycle.ts");
   const f = await lifecycleFixture(t);
-  const first = await installOrUpdateCore({ installScheduler: false }, f.opts);
+  const first = await installOrUpdateCore({ installScheduler: false }, f.sourceOpts);
   assert.equal(first.ok, true, JSON.stringify(first));
   const pkgFile = path.join(first.coreDir!, "package.json");
   const metaFile = path.join(first.coreDir!, "install-meta.json");
@@ -2816,7 +2925,7 @@ test("automatically upgrades an isolated managed core without reinitializing sch
   await writeFile(keep, "keep existing pack");
   const configBefore = await readFile(f.config);
   const states: string[] = [];
-  const opts = { ...f.opts, signal: new AbortController().signal };
+  const opts = { ...f.sourceOpts, signal: new AbortController().signal };
   const skipped = await autoUpgradeManagedCore({ ...opts, cliPath: path.resolve(pluginRoot, "..", "package.json") },
     (state) => { states.push(state.reason ?? state.state); });
   assert.equal(skipped.ok, false);

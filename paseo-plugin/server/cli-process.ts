@@ -2,7 +2,6 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { asString, readManifest } from "./bridge-fs.ts";
 import type { EvolverBridgeOptions } from "./types.ts";
 
@@ -69,24 +68,10 @@ function env(key: string, windows: boolean): string | undefined {
   return name ? process.env[name] : undefined;
 }
 
-export function moduleDirs(): string[] {
-  const dirs = new Set<string>();
-  try {
-    if (import.meta.url) dirs.add(path.dirname(fileURLToPath(import.meta.url)));
-  } catch {
-    // Bundled daemon entries can omit or rewrite import.meta.
-  }
-  if (typeof __dirname === "string") dirs.add(__dirname);
-  if (typeof __filename === "string") dirs.add(path.dirname(__filename));
-  for (const dir of [...dirs]) {
-    try { dirs.add(fs.realpathSync(dir)); } catch { /* keep the literal directory */ }
-  }
-  return [...dirs];
-}
-
 export interface CliDiscoveryOptions {
   evolverHome?: string;
-  moduleDirs?: string[];
+  /** Explicit source checkout directories for development and tests only. */
+  sourceModuleDirs?: readonly string[];
   pathEnv?: string;
   platform?: NodeJS.Platform;
   extraCandidates?: string[];
@@ -132,7 +117,7 @@ export function resolveCliEntry(overrideCliPath?: string, opts: CliDiscoveryOpti
   const managed = hit(path.join(home, "core", "dist", "cli.js"));
   if (managed?.ok) return runtime?.nodeExecPath ? { ...managed, nodeExecPath: runtime.nodeExecPath } : managed;
 
-  for (const dir of opts.moduleDirs ?? moduleDirs()) {
+  for (const dir of opts.sourceModuleDirs ?? []) {
     for (const depth of [1, 2, 3]) {
       const found = hit(path.resolve(dir, ...Array<string>(depth).fill(".."), "dist", "cli.js"));
       if (found) return found;
@@ -170,7 +155,7 @@ export function resolveCliEntry(overrideCliPath?: string, opts: CliDiscoveryOpti
   }
   return {
     ok: false,
-    error: "未找到 agent-evolver CLI（已探测：显式路径、运行时元数据、旧版钩子、托管核心、模块目录、PATH 与用户安装目录）。请初始化独立核心或在插件设置中指定存在的 CLI 路径。",
+    error: "未找到 agent-evolver CLI（已探测：显式路径、运行时元数据、旧版钩子、托管核心、PATH 与用户安装目录）。请初始化独立核心或在插件设置中指定存在的 CLI 路径。",
   };
 }
 
@@ -248,7 +233,7 @@ async function runCli<T>(args: string[], opts: EvolverBridgeOptions, decode: (st
   const childEnv: NodeJS.ProcessEnv = { ...process.env, AGENT_EVOLVER_TRIGGER: opts.trigger ?? "paseo" };
   if (opts.evolverHome?.trim() || process.env.AGENT_EVOLVER_HOME) childEnv.AGENT_EVOLVER_HOME = resolveDataHome(opts.evolverHome);
   return new Promise<T>((resolve, reject) => {
-    execFile(command, argv, {
+    const child = execFile(command, argv, {
       timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       env: childEnv,
       signal: opts.signal,
@@ -257,7 +242,7 @@ async function runCli<T>(args: string[], opts: EvolverBridgeOptions, decode: (st
       windowsHide: true,
       windowsVerbatimArguments,
     }, (error, stdout, stderr) => {
-      const mayParse = !error || (opts.allowNonZeroJson && typeof error.code === "number" && !error.killed && !error.signal);
+      const mayParse = !error || (opts.sensitiveStdin === undefined && opts.allowNonZeroJson && typeof error.code === "number" && !error.killed && !error.signal);
       if (mayParse) {
         try {
           resolve(decode(stdout));
@@ -270,8 +255,11 @@ async function runCli<T>(args: string[], opts: EvolverBridgeOptions, decode: (st
         }
       }
       // Node's default message includes the complete argv (configuration can be private).
-      const detail = opts.signal?.aborted ? "执行已取消" : stderr.trim() || (error?.killed ? "执行超时" : "退出码 " + String(error?.code ?? "未知"));
+      const detail = opts.signal?.aborted ? "执行已取消" : (opts.sensitiveStdin === undefined ? stderr.trim() : "") ||
+        (error?.killed ? "执行超时" : "退出码 " + String(error?.code ?? "未知"));
       reject(new Error("agent-evolver " + (args[0] ?? "") + " 执行失败：" + detail));
     });
+    child.stdin?.on("error", () => { /* execFile owns the operation result, including an early child exit. */ });
+    child.stdin?.end(opts.sensitiveStdin);
   });
 }

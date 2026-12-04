@@ -62,7 +62,8 @@ export function writeRuntimeMetadata(paths: EvolverPaths, metadata: RuntimeMetad
   writeJsonAtomic(paths.runtimeFile, metadata);
 }
 
-export function resolvePaths(opts?: ResolvePathsOptions): EvolverPaths {
+export function resolveStatePaths(opts?: ResolvePathsOptions): Pick<EvolverPaths,
+  "homeDir" | "evolverHome" | "privateDir" | "logsDir" | "runsLogFile"> {
   const homeDir = path.resolve(
     opts?.homeDir ?? process.env.AGENT_EVOLVER_TEST_HOME ?? os.homedir()
   );
@@ -73,6 +74,12 @@ export function resolvePaths(opts?: ResolvePathsOptions): EvolverPaths {
   );
   const privateDir = path.join(evolverHome, "private");
   const logsDir = path.join(privateDir, "logs");
+  return { homeDir, evolverHome, privateDir, logsDir, runsLogFile: path.join(logsDir, "runs.jsonl") };
+}
+
+export function resolvePaths(opts?: ResolvePathsOptions): EvolverPaths {
+  const state = resolveStatePaths(opts);
+  const { homeDir, evolverHome, privateDir } = state;
   const claudeDir = path.join(homeDir, ".claude");
   const antigravityDir = path.join(homeDir, ".gemini", "config");
   const dshDir = path.join(homeDir, ".dsh");
@@ -89,14 +96,10 @@ export function resolvePaths(opts?: ResolvePathsOptions): EvolverPaths {
   const paseoDir = path.join(homeDir, ".paseo");
 
   return {
-    homeDir,
-    evolverHome,
+    ...state,
     configFile: path.join(evolverHome, "config.json"),
     defaultPackRepo: path.join(evolverHome, "pack"),
-    privateDir,
     runtimeFile: path.join(privateDir, "runtime.json"),
-    logsDir,
-    runsLogFile: path.join(logsDir, "runs.jsonl"),
     projectsPrivateDir: path.join(privateDir, "projects"),
     deploymentsFile: path.join(privateDir, "deployments.jsonl"),
     watermarksFile: path.join(privateDir, "watermarks.json"),

@@ -32,7 +32,7 @@ export interface CliContext extends ParsedFlags {
   logRun: <T>(command: RunLogCommand, options: LogRunOptions, execute: (outcome: RunOutcome) => T | Promise<T>) => Promise<T>;
 }
 
-export function createCliContext(cmd: string, parsed: ParsedFlags, cliEntryPath: string): CliContext {
+export function createCliContext(cmd: string, parsed: ParsedFlags, cliEntryPath: string, beginLogRun?: () => void): CliContext {
   const { flags } = parsed;
   const trigger = resolveRunTrigger(flags.trigger);
   const paths = resolvePaths({ evolverHome: textFlag(flags, "evolver-home") });
@@ -54,7 +54,7 @@ export function createCliContext(cmd: string, parsed: ParsedFlags, cliEntryPath:
     warn: (messages) => {
       for (const message of messages) process.stderr.write("Warning: " + message + "\n");
     },
-    logRun: (command, options, execute) => logRun(context, command, options, execute),
+    logRun: (command, options, execute) => logRun(context, command, options, execute, beginLogRun),
   };
   return context;
 }
@@ -64,6 +64,7 @@ export async function logRun<T>(
   command: RunLogCommand,
   options: LogRunOptions,
   execute: (outcome: RunOutcome) => T | Promise<T>,
+  beginLogRun?: () => void,
 ): Promise<T> {
   const { paths, trigger, runtime, warn } = context;
   const label = options.action ? command + " " + options.action : command;
@@ -71,6 +72,7 @@ export async function logRun<T>(
   if (options.disabled) return execute(outcome);
   const startedAt = new Date();
   const versionBefore = options.version?.();
+  beginLogRun?.();
   const persist = () => {
     const finishedAt = new Date();
     appendRunLog(paths, context.config, {
@@ -82,6 +84,14 @@ export async function logRun<T>(
     });
   };
   let result: T;
+  const warnLogFailure = (error: unknown) => {
+    if (trigger === "scheduler") {
+      process.exitCode = 1;
+      warn(["Failed to record scheduled run"]);
+    } else {
+      warn(["Failed to record run: " + messageOf(error)]);
+    }
+  };
   try {
     if (options.runtime) runtime();
     result = await withRunnerFailureSink((failure) => { outcome.runnerFailure = failure; }, () => execute(outcome));
@@ -92,14 +102,14 @@ export async function logRun<T>(
     try {
       persist();
     } catch (logError) {
-      warn(["Failed to record run: " + messageOf(logError)]);
+      warnLogFailure(logError);
     }
     throw error;
   }
   try {
     persist();
   } catch (logError) {
-    warn(["Failed to record run: " + messageOf(logError)]);
+    warnLogFailure(logError);
   }
   return result;
 }

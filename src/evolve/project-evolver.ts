@@ -70,7 +70,7 @@ import {
   parseEvolutionProposal,
   summarizeReviewerEvidence,
 } from "./prompts.js";
-import { runLintRepair, runReviewerGate, runWithOptionalFallback } from "./runners.js";
+import { isInvalidRunnerOutput, runLintRepair, runReviewerGate, runWithOptionalFallback } from "./runners.js";
 import type { RedactOptions } from "../collect/redactor.js";
 import { optionalManifest, persistProjectFindings, readProjectWork, stageProjectProposal } from "./project/helpers.js";
 import { persistHardenSuggestions, promotedMistakeClasses } from "./shared.js";
@@ -284,6 +284,14 @@ export interface ProjectEvolveOptions {
   skipCollect?: boolean;
   preCollectedSummary?: CollectSummary;
   mockHandler?: (prompt: string) => string;
+  propagateInvocationFailure?: boolean;
+  deferAutomaticPublication?: boolean;
+}
+
+export class ProjectEvolutionFailure extends Error {
+  constructor(readonly category: "project_unavailable" | "project_base_changed", message: string) {
+    super(message);
+  }
 }
 
 type ProjectEvolveAction = "rolled_back" | "published" | "review_pending" | "lint_rejected" |
@@ -318,7 +326,7 @@ export async function runProjectEvolve(
 ): Promise<ProjectEvolveResult> {
   if (!project.enabled) throw new Error("Project evolution is disabled for " + project.name);
   if (!fs.existsSync(project.rootPath) || !fs.statSync(project.rootPath).isDirectory()) {
-    throw new Error("Project directory does not exist: " + project.rootPath);
+    throw new ProjectEvolutionFailure("project_unavailable", "Project directory does not exist: " + project.rootPath);
   }
   const privatePaths = resolveProjectPrivatePaths(paths, project.id);
   const run = () => runProjectEvolveInner(config, paths, project, privatePaths, opts);
@@ -375,14 +383,14 @@ async function runProjectEvolveInner(
   const base = fingerprintProjectPack(project);
   const assertCurrentBase = () => {
     if (fingerprintProjectPack(project).fingerprint !== base.fingerprint) {
-      throw new Error("Project pack changed during evolution. Run evolution again against the current pack.");
+      throw new ProjectEvolutionFailure("project_base_changed", "Project pack changed during evolution. Run evolution again against the current pack.");
     }
   };
   const manifest = optionalManifest(project);
   const rollback = scorecard.rollbackDecision;
   const lintOptions = { extraDenylist: config.redaction.denylistPatterns, layout: "staged" as const };
   const automatic = rollback.shouldRollback && !evidenceNote && project.publishMode === "auto" ? rollback.revertVersion : undefined;
-  if (!opts.dryRun && (automatic || readPendingProjectRollback(privatePaths))) {
+  if (!opts.dryRun && !evidenceNote && !opts.deferAutomaticPublication && (automatic || readPendingProjectRollback(privatePaths))) {
     const restored = await withFileLock(privatePaths.lockFile, async () => {
       assertEvolutionEnabled(config, paths);
       assertCurrentBase();
@@ -475,7 +483,8 @@ async function runProjectEvolveInner(
         proposal = repaired;
         details = { proposal, ...gateDetails, runnerUsed: repair.runnerUsed, usedFallback: run.usedFallback || repair.usedFallback };
         lintRepairNote = "Lint repair " + (staged.lint.ok ? "passed" : "failed") + " after: " + firstIssues;
-      } catch {
+      } catch (error) {
+        if (opts.propagateInvocationFailure && !isInvalidRunnerOutput(error)) throw error;
         lintRepairNote = "Lint repair could not produce a valid staged proposal after: " + firstIssues;
       }
     }
@@ -486,7 +495,8 @@ async function runProjectEvolveInner(
       proposal, currentCore: core, stagedCore: fs.readFileSync(path.join(stagingPack, "CORE.md"), "utf8"),
       stagedManifest, scorecard, incidents, candidates: gated.candidates,
       redactOpts: { homeDir: paths.homeDir, denylistPatterns: config.redaction.denylistPatterns },
-    }), { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths) });
+    }), { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths),
+      propagateInvocationFailure: opts.propagateInvocationFailure });
     if (reviewerOutcome && !reviewerOutcome.approved) {
       return finish("reviewer_rejected", { ...details, lint, reviewerOutcome }, "Independent reviewer blocked publishing");
     }
@@ -495,7 +505,7 @@ async function runProjectEvolveInner(
     return withFileLockSync(privatePaths.lockFile, () => {
       assertEvolutionEnabled(config, paths);
       assertCurrentBase();
-      if (evidenceNote || project.publishMode === "review") {
+      if (evidenceNote || opts.deferAutomaticPublication || project.publishMode === "review") {
         const reviewArtifact = saveProjectReviewArtifact({
           project, privatePaths, stagedDir: stagingPack, newVersion: nextVersion, dateStr: date,
           summary, proposal, scorecard, ...(evidenceNote ? { failedSources } : {}),

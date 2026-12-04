@@ -12,11 +12,12 @@ import {
 } from "../shared/contracts.ts";
 import { compareSemver, pluginVersion } from "../shared/version.ts";
 import { asString, asStringArray, capText, errorMessage, expandHome, isFile, isRecord, readLooseConfig, readManifest } from "./bridge-fs.ts";
-import { coreVersion, moduleDirs, resolveCliEntry, resolveCliInvocation, resolveDataHome, unwrapWindowsCmdShim } from "./cli-process.ts";
+import { coreVersion, resolveCliEntry, resolveCliInvocation, resolveDataHome, unwrapWindowsCmdShim } from "./cli-process.ts";
 import type { EvolverBridgeOptions } from "./types.ts";
 
 export interface EvolverCoreLifecycleOptions extends EvolverBridgeOptions {
   binDir?: string;
+  /** Explicit source checkout directories for development and tests only. */
   sourceModuleDirs?: readonly string[];
   runSourceGit?: (args: string[]) => Promise<void>;
 }
@@ -25,6 +26,7 @@ const REPOSITORY = "https://github.com/mshuyan-paseo/agent-evolver.git";
 const TIMEOUT_MS = 180_000;
 const LOCK_WAIT_MS = 15_000;
 const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
+const MAX_GIT_STDERR_BYTES = 16 * 1024;
 const SHIM_MARKER = "agent-evolver-managed-shim";
 const IS_WINDOWS = process.platform === "win32";
 const REMOTE_URL = /^(?:https?|ssh|git|file):\/\//i;
@@ -41,8 +43,8 @@ function withLifecycleLock<T>(work: () => Promise<T>): Promise<T> {
   return operation;
 }
 
-function siblingScript(action: "install" | "uninstall", directories: readonly string[] = moduleDirs()): string | undefined {
-  for (const dir of directories) {
+function siblingScript(action: "install" | "uninstall", directories: readonly string[] | undefined): string | undefined {
+  for (const dir of directories ?? []) {
     for (let depth = 0; depth <= 4; depth++) {
       const root = path.resolve(dir, ...Array<string>(depth).fill(".."));
       const script = path.join(root, "scripts", action + ".mjs");
@@ -243,13 +245,21 @@ function childOutput(
 ): Promise<unknown> {
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) return reject(new Error(label + "已取消，请刷新状态确认实际结果"));
-    const env = { ...process.env, AGENT_EVOLVER_TRIGGER: "paseo", GIT_TERMINAL_PROMPT: "0" };
+    const env: NodeJS.ProcessEnv = { ...process.env, AGENT_EVOLVER_TRIGGER: "paseo", GIT_TERMINAL_PROMPT: "0" };
+    if (!readJson) {
+      // Git and credential-manager tracing can print request headers and command lines.
+      for (const key of Object.keys(env)) {
+        if (/^(?:GIT_TRACE|GIT_CURL_VERBOSE$|GCM_TRACE)/i.test(key)) delete env[key];
+      }
+      env.LC_ALL = "C";
+    }
     const child = spawn(command, args, {
       env: opts.evolverHome ? { ...env, AGENT_EVOLVER_HOME: resolveDataHome(opts.evolverHome) } : env,
       shell: false, windowsHide: true, detached: !IS_WINDOWS, windowsVerbatimArguments,
       stdio: ["ignore", "pipe", "pipe"],
     });
     const chunks: Buffer[] = [];
+    let stderr = Buffer.alloc(0);
     let bytes = 0;
     let stopped: "abort" | "timeout" | "overflow" | undefined;
     let stopping: Promise<void> | undefined;
@@ -309,7 +319,10 @@ function childOutput(
       if (bytes > MAX_STDOUT_BYTES) stop("overflow");
       else chunks.push(chunk);
     });
-    child.stderr.resume();
+    if (readJson) child.stderr.resume();
+    else child.stderr.on("data", (chunk: Buffer) => {
+      stderr = Buffer.concat([stderr, chunk.subarray(-MAX_GIT_STDERR_BYTES)]).subarray(-MAX_GIT_STDERR_BYTES);
+    });
     child.once("error", (error: NodeJS.ErrnoException) => { spawnError = error; });
     child.once("exit", () => {
       exited = true;
@@ -333,7 +346,11 @@ function childOutput(
           throw new Error(label + "未返回有效的 JSON 结果");
         }
         if (code === 0 && !spawnError) return;
-        throw Object.assign(new Error(label + "未完成（退出状态 " + String(spawnError?.code ?? code ?? "未知") + "）"),
+        const detail = readJson ? "" : spawnError?.code === "ENOENT" ? "找不到 Git 可执行文件" :
+          stderr.toString("utf8").split(/\r?\n/).filter((line) => /^(?:fatal|error|ssh):\s/i.test(line))
+            .slice(-4).join("\n").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+        throw Object.assign(new Error(label + "未完成（退出状态 " + String(spawnError?.code ?? code ?? signal ?? "未知") + "）" +
+          (detail ? "：" + detail : "")),
           { exitCode: spawnError ? undefined : code });
       })().finally(cleanup).then(resolve, reject);
     });
@@ -386,23 +403,26 @@ function runSourceGit(args: string[], opts: EvolverCoreLifecycleOptions): Promis
 async function cloneReleaseSource(temp: string, opts: EvolverCoreLifecycleOptions, allowDefaultFallback: boolean) {
   const tag = "v" + pluginVersion;
   const tagged = path.join(temp, "release");
-  const unavailable = () => new Error("无法获取核心 " + tag + " 源码：标签不存在、网络不可用或未安装 Git。");
+  const unavailable = (cause: unknown) => new Error("无法获取核心 " + tag + " 源码：" + errorMessage(cause));
   try {
     await runSourceGit(["clone", "--depth", "1", "--branch", tag, "--", REPOSITORY, tagged], opts);
     // --branch also accepts branch names. A tag checkout must be detached.
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(fs.readFileSync(path.join(tagged, ".git", "HEAD"), "utf8").trim())) {
       throw new Error("核心源码未检出为发布标签");
     }
-  } catch {
-    if (!allowDefaultFallback || opts.signal?.aborted) throw unavailable();
+  } catch (error) {
+    if (error instanceof LifecycleStopError) throw error;
+    if (!allowDefaultFallback || opts.signal?.aborted) throw unavailable(error);
     // Git uses exit 2 for no matching refs. Network/auth/spawn failures do not prove the tag is missing.
     let missing = false;
     try {
       await runSourceGit(["ls-remote", "--exit-code", "--refs", "--", REPOSITORY, "refs/tags/" + tag], opts);
-    } catch (error) {
-      missing = isRecord(error) && error.exitCode === 2;
+    } catch (probeError) {
+      if (probeError instanceof LifecycleStopError) throw probeError;
+      missing = isRecord(probeError) && probeError.exitCode === 2;
+      if (!missing) throw unavailable(probeError);
     }
-    if (!missing || opts.signal?.aborted) throw unavailable();
+    if (!missing || opts.signal?.aborted) throw unavailable(error);
     const fallback = path.join(temp, "default");
     await runSourceGit(["clone", "--depth", "1", "--", REPOSITORY, fallback], opts);
     return fallback;
@@ -676,7 +696,7 @@ export function uninstallCoreFromPlugin(input: EvolverCoreUninstallInput, opts: 
     let result = uninstallFailure("核心未确认卸载成功");
     try {
       if (opts.signal?.aborted) throw new Error("操作已取消");
-      const script = siblingScript("uninstall");
+      const script = siblingScript("uninstall", opts.sourceModuleDirs);
       const unsafeHome = () => {
         const stat = existingEntry(evolverHome);
         return stat && (!stat.isDirectory() || stat.isSymbolicLink());

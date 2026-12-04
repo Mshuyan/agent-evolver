@@ -13,6 +13,8 @@ export interface EvolverBridgeOptions {
   allowNonZeroJson?: boolean;
   signal?: AbortSignal;
   trigger?: "scheduler";
+  /** Private child stdin. No child output or raw execution errors are reported on failure. */
+  sensitiveStdin?: string;
 }
 
 export interface SyncMethodologyOptions extends EvolverBridgeOptions {

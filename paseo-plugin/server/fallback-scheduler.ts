@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import type { FallbackSchedulerStatus, FallbackTask, scheduleSchema } from "../shared/contracts.ts";
+import type { FallbackPlan, FallbackSchedulerStatus, FallbackTask, scheduleSchema } from "../shared/contracts.ts";
 import { createCronSchedule } from "./cron-next.ts";
 
 type Schedule = z.infer<typeof scheduleSchema>;
@@ -9,6 +9,8 @@ export type FallbackConfig = {
   available?: boolean;
   installed?: boolean;
   schedule?: Schedule;
+  tasks?: readonly FallbackTask[];
+  plans?: FallbackPlan;
   reason?: string;
   identity?: string;
   run?(task: FallbackTask, signal: AbortSignal): Promise<Omit<LastRun, "at">>;
@@ -28,7 +30,8 @@ const tasks = ["sync", "daily", "weekly"] as const;
 const labels = { sync: "检查更新", daily: "每日进化", weekly: "每周进化" };
 const scheduleKey = { sync: "syncCron", daily: "dailyEvolveCron", weekly: "weeklyEvolveCron" } as const;
 const sourceKey = (config: FallbackConfig) => JSON.stringify([config.identity, config.schedule?.timezone,
-  ...tasks.map((task) => config.schedule?.[scheduleKey[task]])]);
+  ...tasks.map((task) => !config.tasks || config.tasks.includes(task)
+    ? config.plans ? config.plans[task] ?? null : config.schedule?.[scheduleKey[task]] : null)]);
 
 export function createFallbackScheduler(read: (signal: AbortSignal) => Promise<FallbackConfig>, clock: Clock = realClock) {
   const abort = new AbortController();
@@ -69,8 +72,15 @@ export function createFallbackScheduler(read: (signal: AbortSignal) => Promise<F
     const schedule = config.schedule;
     const errors: string[] = [];
     for (const task of tasks) {
+      if (config.tasks && !config.tasks.includes(task)) continue;
       try {
-        const job = createCronSchedule(schedule[scheduleKey[task]], schedule.timezone);
+        const expressions = config.plans ? config.plans[task] : [schedule[scheduleKey[task]]];
+        if (!expressions?.length) throw new Error("核心没有确认该任务的有效计划");
+        const planners = expressions.map((expression) => createCronSchedule(expression, schedule.timezone));
+        const job = (after: number) => {
+          const times = planners.map((planner) => planner(after)).filter((time): time is number => time !== null);
+          return times.length ? Math.min(...times) : null;
+        };
         const time = job(notBefore);
         if (time === null) throw new Error("找不到下次运行时间");
         jobs.set(task, job);
@@ -80,7 +90,7 @@ export function createFallbackScheduler(read: (signal: AbortSignal) => Promise<F
       }
     }
     state.active = next.size > 0;
-    state.reason = errors.length ? errors.join("；") : null;
+    state.reason = errors.length ? errors.join("；") : config.tasks?.length === 0 ? "当前同步角色没有启用定时任务" : null;
     arm(config, token);
   }
   async function refresh() {

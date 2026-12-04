@@ -142,16 +142,31 @@ async function executeEvolve({ flags, config, globalVersion, logRun, paths }: Cl
       }
       return res;
     }
+    const units: NonNullable<ReportRun["units"]> = [];
+    report.units = units;
+    const recordedUnits: Array<Record<string, unknown>> = [];
+    log.details = { units: recordedUnits };
     const res = await runScopedEvolve(config, paths, { ...options, scope: effectiveScope, projectDir,
       onProjectResult: (project) => report.projects.push(project),
+      onUnitResult: (unit) => {
+        units.push(unit);
+        // Human labels are shown in the report, not copied into structured diagnostics.
+        if (unit.unit === "project") {
+          const { projectName: _name, ...safe } = unit;
+          recordedUnits.push(safe);
+        } else recordedUnits.push(unit);
+      },
     });
     report.global = res.global;
-    log.summary = "Evolution processed " + res.projects.length + " project(s)" +
-      (res.global ? " and the global pack (" + res.global.action + ")" : "");
+    report.scopedStatus = res.status;
+    report.push = res.push;
+    log.details.scopedStatus = res.status;
+    log.summary = "Scoped evolution " + res.status + " (" + res.units.filter((unit) => unit.status === "completed").length +
+      " completed, " + res.units.filter((unit) => unit.status === "failed").length + " failed)";
     if (!res.ok) {
       log.status = "error";
       process.exitCode = 1;
-    } else if (res.global?.warnings?.length || res.global?.push?.warnings.length) {
+    } else if (res.warnings?.length || res.global?.warnings?.length || res.global?.push?.warnings.length) {
       log.status = "warn";
     }
     return res;

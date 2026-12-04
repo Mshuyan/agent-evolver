@@ -1,4 +1,4 @@
-import type { EvolveResult } from "./evolver.js";
+import type { EvolveResult, ScopedEvolveResult, ScopedEvolveUnit } from "./evolver.js";
 import type { ProjectEvolveResult } from "./project-evolver.js";
 import type { ReportContent, ReportMetadata, ReportOutcome } from "./reports.js";
 import { fallbackAttemptedOnFailure } from "./runners.js";
@@ -14,6 +14,9 @@ export interface ReportRun {
   version: string | null;
   global?: EvolveResult;
   projects: Array<{ projectName: string; result: ProjectEvolveResult }>;
+  units?: ScopedEvolveUnit[];
+  scopedStatus?: ScopedEvolveResult["status"];
+  push?: EvolveResult["push"];
   failure?: { reason: string; autoHandling: string; optionalHint?: string };
 }
 
@@ -33,6 +36,14 @@ const rejectionHandling = "本次改动未发布，现有规则照常生效；�
 const unavailableHandling = "现有规则与配置未改动；下次运行会自动重试。";
 const runnerHandling = "现有规则照常生效；下次定时进化会自动重试。";
 const manualIntervention = /重试$|修正后|请.*重试|在 Paseo 重试|手动重试|人工介入|manual intervention required/i;
+const unitFailures: Record<Extract<ScopedEvolveUnit, { status: "failed" }>["failure"], string> = {
+  project_unavailable: "项目目录不可用",
+  project_base_changed: "项目规则在运行期间发生变化",
+  invalid_runner_output: "执行器未返回有效进化结果",
+  lint_rejected: "规则检查未通过",
+  reviewer_rejected: "独立复核未通过",
+  publication_failed: "本机规则应用未完成",
+};
 
 function line(value: string, limit = 160): string {
   return value.replace(/[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim().slice(0, limit);
@@ -116,17 +127,21 @@ export function renderEvolutionReport(run: ReportRun): ReportContent {
   const results = [...(run.global ? [run.global] : []), ...run.projects.map(({ result }) => result)];
   const outcomes = results.map(resultOutcome);
   const failed = results.find((result) => resultOutcome(result) === "failed");
-  const failure = run.failure ?? (failed ? failureFromResult(failed) : undefined);
+  const failedUnit = run.units?.find((unit) => unit.status === "failed");
+  const failure = run.failure ?? (failed ? failureFromResult(failed) : failedUnit?.status === "failed"
+    ? { reason: unitFailures[failedUnit.failure], autoHandling: "已记录各单元结果；独立单元继续执行。" }
+    : run.scopedStatus && run.scopedStatus !== "ok"
+      ? { reason: "发布未通过", autoHandling: "未确认远端发布成功。" } : undefined);
   const outcome = failure ? "failed" : (["rolled_back", "review_pending", "published"] as const)
     .find((candidate) => outcomes.includes(candidate)) ?? "no_change";
   const pending = outcomes.filter((candidate) => candidate === "review_pending").length;
   const matching = results.filter((result) => resultOutcome(result) === outcome);
   const version = matching.length === 1 ? matching[0]?.newVersion ?? run.version
     : results.length <= 1 ? run.version : null;
-  const headline = failure ? labels.failed.title + "：" + line(failure.reason)
+  const headline = failure ? (run.scopedStatus === "partial_failure" ? "进化部分失败" : labels.failed.title) + "：" + line(failure.reason)
     : labels[outcome].title + ((outcome === "published" || outcome === "rolled_back") && version ? " " + line(version) : "");
   const needsAction = pending ? "有 " + pending + " 个版本等你审批。" : null;
-  const push = run.global?.push;
+  const push = run.global?.push ?? run.push;
   const pushFailed = push && !push.pushed && push.reason !== "no-remote" &&
     (push.warnings.length > 0 || push.status === "failed" || push.status === "diverged-unrelated");
   const handling: string[] = [];
@@ -189,6 +204,8 @@ export function renderEvolutionReport(run: ReportRun): ReportContent {
   section("项目", run.projects.map(({ projectName, result }) => text(projectName) + "：" +
     (resultOutcome(result) === "failed" ? failureFromResult(result).reason : labels[resultOutcome(result)].title) +
     (result.newVersion ? " " + text(result.newVersion) : "")));
+  section("未完成单元", (run.units ?? []).flatMap((unit) => unit.status === "failed" ?
+    [(unit.unit === "project" ? text(unit.projectName) : "全局") + "：" + unitFailures[unit.failure]] : []));
   const details = named.flatMap(({ projectName, result }) => technical(result).map((item) =>
     (named.length > 1 ? text(projectName) + " · " : "") + item));
   if (details.length) lines.push("", "<details><summary>技术细节</summary>", "", ...details.map((item) => "- " + item), "", "</details>");

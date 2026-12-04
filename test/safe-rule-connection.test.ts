@@ -183,6 +183,12 @@ test("v2 active source change binds confirmation to the local tree and incoming 
   assert.equal(fs.readFileSync(path.join(f.local, "local-work.md"), "utf8"), "Keep this pending change\n");
   assert.equal(fs.readFileSync(path.join(f.local, "local-publication.md"), "utf8"), "Current branch rule\n");
   assert.equal(f.git(f.local, "branch", "--show-current"), "next");
+  const status = path.join(f.data, "private", "sync-state.json");
+  const lastPulledAt = JSON.parse(fs.readFileSync(status, "utf8")).lastPulledAt;
+  assert.ok(Number.isFinite(Date.parse(lastPulledAt)));
+  const deployment = f.cli("sync", "--no-pull", "--force");
+  assert.equal(deployment.status, 0, deployment.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(status, "utf8")).lastPulledAt, lastPulledAt);
 });
 
 test("v2 non-Git subscribe and init cannot replace an active Git source", (t) => {
@@ -319,6 +325,23 @@ test("credential CLI rejects malformed private input and never echoes the fixtur
   assert.equal(argv.status, 1);
   for (const result of [malformed, argv]) assert.ok(!(result.stdout + result.stderr).includes(fixtureToken));
   assert.equal(fs.readFileSync(f.file, "utf8"), original);
+  assert.ok(!fs.existsSync(path.join(f.data, "private", "git-credentials")));
+});
+
+test("a credential submitted for an old source is rejected before the helper and never echoed", (t) => {
+  const f = fixture(t);
+  f.configure("https://new-source.invalid/rules.git");
+  const cfg = JSON.parse(fs.readFileSync(f.file, "utf8"));
+  cfg.pack.credentials.https.mode = "managed";
+  fs.writeFileSync(f.file, JSON.stringify(cfg));
+  const before = fs.readFileSync(f.file);
+  const token = "fixture-secret-not-a-real-credential";
+  const result = f.cliInput(JSON.stringify({ username: "fixture", token }), "credentials", "https", "store",
+    "--expect-source", "https://old-source.invalid/rules.git");
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /configured rule repository changed/);
+  assert.doesNotMatch(result.stderr + result.stdout, /fixture-secret|old-source|new-source/);
+  assert.deepEqual(fs.readFileSync(f.file), before);
   assert.ok(!fs.existsSync(path.join(f.data, "private", "git-credentials")));
 });
 

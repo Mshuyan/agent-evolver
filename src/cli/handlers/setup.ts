@@ -15,6 +15,8 @@ import {
   VALID_TARGET_NAMES,
 } from "../../config.js";
 import { applySchedulerConfig, checkSchedulerHealth, isSandboxedHome, uninstallScheduler } from "../../sync/scheduler.js";
+import { expectedTaskEnabled, nativeScheduleExpressions } from "../../sync/scheduler/plan.js";
+import { SCHEDULER_TASK_KINDS } from "../../sync/scheduler/types.js";
 import { applyPullOnlyOverwriteLocked, connectRuleSource, connectRuleSourceLocked, isRuleGitSource,
   previewPullOnlyRole, subscribePack, syncNow, syncWithReconciliation, withPackWriteLock } from "../../sync/syncer.js";
 import { withPackReconcileLock } from "../../sync/reconcile.js";
@@ -100,6 +102,15 @@ function configMutation(context: CliContext): boolean {
 }
 
 export async function config(context: CliContext): Promise<void> {
+  if (context.flags["sync-model"] === true) {
+    const { flags, positional, paths } = context;
+    if (configMutation(context) || flags.capabilities || flags["check-push"] || flags.preview ||
+        flags["verify-push"] !== undefined || (positional[1] !== undefined && positional[1] !== "show")) {
+      throw new Error("--sync-model is a read-only v2 view and cannot be combined with config changes or checks");
+    }
+    process.stdout.write(JSON.stringify(loadSyncModelConfig(paths), null, 2) + "\n");
+    return;
+  }
   if (configMutation(context) && context.flags.preview !== true && context.flags.capabilities !== true && context.flags["check-push"] !== true) {
     // Reject dry-run before the file lock can create its parent directory.
     rejectUnsupportedDryRun(context.flags, "config");
@@ -360,7 +371,17 @@ export async function scheduler({ positional, flags, config, paths, logRun, inst
   const healthFor = (selected: SchedulerBackend | "auto" | undefined = backend) =>
     checkSchedulerHealth(config, { paths, backend: selected });
   if (sub === "status") {
-    process.stdout.write(JSON.stringify({ ...healthFor(), schedule: config.schedule }, null, 2) + "\n");
+    const health = healthFor();
+    let fallbackPlan;
+    if (config.syncModel) {
+      try {
+        fallbackPlan = Object.fromEntries(SCHEDULER_TASK_KINDS.filter((kind) => expectedTaskEnabled(config, kind))
+          .map((kind) => [kind, nativeScheduleExpressions(config, kind)]));
+      } catch (error) {
+        health.details.push("No usable fallback scheduler plan: " + messageOf(error));
+      }
+    }
+    process.stdout.write(JSON.stringify({ ...health, schedule: config.schedule, fallbackPlan }, null, 2) + "\n");
   } else if (sub === "install") {
     const result = await logRun("scheduler", { action: sub, runtime: true }, (log) => {
       const res = install(backend);

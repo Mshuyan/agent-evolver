@@ -4,19 +4,20 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Text } from "react-native";
 import { evolverConfigSaveRpc, evolverProjectRpc, projectDetailsSchema, projectListEntrySchema, type WorkspaceChoice } from "../../shared/contracts.ts";
-import { ActionButton, ActionRow, ButtonRow, choice, Confirm, Divided, FieldRow, InputRow, JsonText, message, MoreOptions, Pill, queryRoot, SelectRow, useAction, type Theme } from "./common.tsx";
+import { ActionButton, ActionRow, ButtonRow, Confirm, Divided, FieldRow, InputRow, JsonText, message, MoreOptions, Pill, queryRoot, SelectRow, useAction, type Theme } from "./common.tsx";
+import { RollbackDialog } from "./rule-actions.tsx";
 import type { z } from "zod";
 
 type Entry = z.infer<
   typeof projectListEntrySchema
 >;
 type ReviewSelection = { path: string; digest: string };
-type Dialog = { kind: "detail" | "rollback" | "uninstall"; project: Entry };
+type Dialog = { kind: "detail" | "rollback" | "restore" | "uninstall"; project: Entry };
 const modes = [{ value: "review", label: "我审批后生效" }, { value: "auto", label: "自动生效" }] as const;
 type PublishMode = typeof modes[number]["value"];
 
-export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
-  host: string; theme: Theme; cliReady: boolean; defaultScope?: string; workspaces: WorkspaceChoice[];
+export function Projects({ host, theme, cliReady, defaultScope, workspaces, syncModelV2 }: {
+  host: string; theme: Theme; cliReady: boolean; defaultScope?: string; workspaces: WorkspaceChoice[]; syncModelV2: boolean;
 }) {
   const rpc = useRpc(evolverProjectRpc);
   const saveScope = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已切换为全局与项目" });
@@ -31,8 +32,6 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [review, setReview] = useState<ReviewSelection | null>(null);
   const [confirmReview, setConfirmReview] = useState(false);
-  const [snapshot, setSnapshot] = useState("");
-  const [reason, setReason] = useState("");
   const [keepConfig, setKeep] = useState(false);
   const [removePrivate, setRemove] = useState(false);
   const key = queryRoot(host);
@@ -55,7 +54,6 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
       setConfirmReview(false);
     }
   }, [review, selectedReview]);
-  const currentSnapshot = snapshots.includes(snapshot) ? snapshot : "";
   const action = useAction(rpc, {
     host,
     success: (data) => data.message,
@@ -87,8 +85,6 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
   const open = (kind: Dialog["kind"], project: Entry) => {
     setReview(null);
     setConfirmReview(false);
-    setSnapshot("");
-    setReason("");
     setKeep(false);
     setRemove(false);
     setDialog({ kind, project });
@@ -126,7 +122,7 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
             onPress={() => action.mutate(project.enabled ? { action: "disable", dirOrId: project.id } : { action: "enable", dir: project.rootPath })}
             disabled={disabled} theme={theme} />
           <ActionButton flex size="sm" label="回滚" onPress={() => open("rollback", project)}
-            disabled={disabled || !project.snapshotCount} theme={theme} />
+            disabled={disabled || !syncModelV2 || !project.snapshotCount} theme={theme} />
           <ActionButton flex size="sm" variant="danger" label="卸载" onPress={() => open("uninstall", project)}
             disabled={disabled} theme={theme} />
         </ButtonRow>
@@ -192,6 +188,8 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
           <SettingsSection title="历史">
             <SettingsCard>
               <SettingsRow label="快照" hint={snapshots.join("、") || "无"} />
+              {syncModelV2 && snapshots.length > 0 && <ActionRow label="整体恢复项目版本" hint="进阶操作，执行前预览所有受影响的发布"
+                actionLabel="选择版本" theme={theme} onPress={() => open("restore", dialog.project)} />}
               <SettingsRow label="评分卡" hint={detail.latestScorecard ? undefined : "暂无"} />
               {detail.latestScorecard && <JsonText value={detail.latestScorecard} theme={theme} />}
             </SettingsCard>
@@ -207,18 +205,9 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces }: {
       busy={action.isPending} disabled={details.isFetching || Boolean(details.error)}
       onClose={() => setConfirmReview(false)}
       onConfirm={() => action.mutate({ action: "apply", dirOrId: dialog.project.id, reviewPath: review.path, expectedDigest: review.digest })} />}
-    {dialog?.kind === "rollback" && <Confirm title="回滚项目规则" note={"把「" + dialog.project.name + "」恢复到历史快照。"}
-      confirmLabel="回滚"
-      danger
-      theme={theme}
-      busy={action.isPending} disabled={details.isFetching || !snapshots.length} onClose={() => setDialog(null)}
-      onConfirm={() => action.mutate({ action: "rollback", dirOrId: dialog.project.id, toVersion: currentSnapshot || undefined, reason: reason.trim() || undefined })}>
-      <SelectRow label="回滚到" value={currentSnapshot} options={[{ label: "上一个版本", value: "" }, ...choice([...snapshots].reverse())]}
-        onValueChange={setSnapshot} disabled={action.isPending} theme={theme} />
-      {details.isFetching && <SettingsRow label="读取快照中…" />}
-      {(details.data?.error || details.error) && <SettingsRow label="读取快照失败" error={details.data?.error ?? message(details.error)} />}
-      <InputRow label="原因" hint="可选" initialValue="" onChangeText={setReason} disabled={action.isPending} theme={theme} stacked />
-    </Confirm>}
+    {syncModelV2 && (dialog?.kind === "rollback" || dialog?.kind === "restore") &&
+      <RollbackDialog key={dialog.project.id + ":" + dialog.kind} advanced={dialog.kind === "restore"}
+        projectId={dialog.project.id} tags={[...snapshots].reverse()} host={host} theme={theme} remotePush={false} onClose={() => setDialog(null)} />}
     {dialog?.kind === "uninstall" && <Confirm title="卸载项目" note={"移除「" + dialog.project.name + "」里由本工具生成的规则和技能。"}
       confirmLabel="卸载"
       danger

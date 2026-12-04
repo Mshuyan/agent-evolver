@@ -42,13 +42,10 @@ type ScheduleKey = keyof Schedule;
 type ScheduleField = { key: ScheduleKey; label: string; hint(value: string): string };
 type ScheduleDraft = Partial<Record<ScheduleKey, string>>;
 
-/** The OS scheduler is one unit: these fields all ride on the same install, timezone and pause switch. */
+/** Evolution and pull retain separate task groups; all times use the configured timezone. */
 const evolveFields: readonly ScheduleField[] = [
   { key: "dailyEvolveCron", label: "每日进化", hint: describeCron },
   { key: "weeklyEvolveCron", label: "每周进化", hint: describeCron },
-];
-const updateFields: readonly ScheduleField[] = [
-  { key: "syncCron", label: "检查频率", hint: (value) => describeCron(value) + " · 订阅了规则仓库时拉取新版本并部署" },
 ];
 const timezoneFields: readonly ScheduleField[] = [
   { key: "timezone", label: "时区", hint: () => "例如 Asia/Shanghai，自动进化和定时检查更新共用" },
@@ -69,8 +66,8 @@ function useScheduler(host: string, cliReady: boolean) {
 }
 
 /**
- * Draft state for a group of schedule fields. Saving reloads the OS tasks only while they are installed;
- * when paused it just stores the times, so editing a time never silently re-enables automation.
+ * Saving a definition never installs, re-enables or removes tasks.
+ * Core refreshes existing v2 definitions while honoring each task's enabled state.
  */
 function useScheduleDraft(initial: Schedule, fields: readonly ScheduleField[], host: string, cliReady: boolean) {
   const { status, mutation } = useScheduler(host, cliReady);
@@ -86,9 +83,7 @@ function useScheduleDraft(initial: Schedule, fields: readonly ScheduleField[], h
     valid: Object.values(trimmed).every(Boolean),
     error: mutation.data?.error ?? saveConfig.data?.error ?? null,
     edit: (key: ScheduleKey, value: string) => setDraft((old) => ({ ...old, [key]: value })),
-    save: () => installed
-      ? mutation.mutate({ action: "install", schedule: trimmed })
-      : saveConfig.mutate({ patch: { schedule: trimmed } }),
+    save: () => saveConfig.mutate({ patch: { schedule: trimmed } }),
   };
 }
 
@@ -138,8 +133,6 @@ function scheduleSection(title: string, fields: readonly ScheduleField[]) {
 
 /** 扫描与进化：when evolution runs. */
 export const EvolveScheduleSection = scheduleSection("自动进化", evolveFields);
-/** 获取与应用：how often to pull the subscribed rules repo. */
-export const UpdateScheduleSection = scheduleSection("定时检查更新", updateFields);
 
 const fallbackLabels = { sync: "检查更新", daily: "每日进化", weekly: "每周进化" };
 type FallbackControls = { enabled?: boolean; saving: boolean; save(enabled: boolean): void };
@@ -173,9 +166,9 @@ function SchedulerForm({ initial, host, cliReady, theme, fallback }: {
       {unavailable ? <SettingsRow label="开启方式" hint={backendGuide(health?.platform)} error={health?.unavailableReason} /> : form.installed
         ? <ActionRow label="暂停全部定时任务" hint="移除系统定时任务，时间设置保留" actionLabel="暂停"
             disabled={busy} onPress={() => setConfirmPause(true)} theme={theme} />
-        : <ActionRow label="启用定时任务" hint="按「扫描与进化」「获取与应用」里设定的时间运行"
-            actionLabel={busy ? "启用中…" : "启用"} disabled={busy || !form.valid || !health?.ok}
-            onPress={() => mutation.mutate({ action: "install", schedule: form.trimmed })} theme={theme} />}
+        : <ActionRow label="启用定时任务" hint="按已保存的角色和时间运行"
+            actionLabel={busy ? "启用中…" : "启用"} disabled={busy || form.dirty || !health?.ok}
+            onPress={() => mutation.mutate({ action: "install" })} theme={theme} />}
       {(unavailable || fallback.enabled) && <SettingsSwitch label="Paseo 兜底调度"
         hint="仅在没有可用系统后端时运行。Paseo 离线期间错过的任务不会补跑。"
         value={fallback.enabled ?? false} disabled={fallback.enabled === undefined || fallback.saving}

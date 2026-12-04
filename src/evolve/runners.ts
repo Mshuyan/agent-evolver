@@ -225,6 +225,12 @@ export interface FallbackRunResult<T> {
  * behavior is unchanged: raw output plus fallback bookkeeping.
  */
 const failedFallbackAttempts = new WeakMap<Error, boolean>();
+const invalidRunnerOutput = new WeakSet<Error>();
+
+/** Every attempted invocation completed, but none returned a valid result for this unit. */
+export function isInvalidRunnerOutput(error: unknown): boolean {
+  return error instanceof Error && invalidRunnerOutput.has(error);
+}
 
 export function fallbackAttemptedOnFailure(error: unknown): boolean | undefined {
   return error instanceof Error ? failedFallbackAttempts.get(error) : undefined;
@@ -235,6 +241,7 @@ export async function runWithOptionalFallback<T = unknown>(
   prompt: string,
   opts?: FallbackRunOptions<T>
 ): Promise<FallbackRunResult<T>> {
+  const parseFailures = new Set<unknown>();
   const attempt = async (
     spec: RunnerSpec,
     usedFallback: boolean
@@ -247,7 +254,8 @@ export async function runWithOptionalFallback<T = unknown>(
       usedRunner: spec,
     };
     if (opts?.parseAndValidate) {
-      result.parsed = opts.parseAndValidate(output);
+      try { result.parsed = opts.parseAndValidate(output); }
+      catch (error) { parseFailures.add(error); throw error; }
     }
     return result;
   };
@@ -256,13 +264,19 @@ export async function runWithOptionalFallback<T = unknown>(
     return await attempt(runnerConfig.primary, false);
   } catch (primaryErr) {
     if (!runnerConfig.fallback) {
-      if (primaryErr instanceof Error) failedFallbackAttempts.set(primaryErr, false);
+      if (primaryErr instanceof Error) {
+        failedFallbackAttempts.set(primaryErr, false);
+        if (parseFailures.has(primaryErr)) invalidRunnerOutput.add(primaryErr);
+      }
       throw primaryErr;
     }
     try {
       return await attempt(runnerConfig.fallback, true);
     } catch (fallbackErr) {
-      if (fallbackErr instanceof Error) failedFallbackAttempts.set(fallbackErr, true);
+      if (fallbackErr instanceof Error) {
+        failedFallbackAttempts.set(fallbackErr, true);
+        if (parseFailures.has(primaryErr) && parseFailures.has(fallbackErr)) invalidRunnerOutput.add(fallbackErr);
+      }
       throw fallbackErr;
     }
   }
@@ -288,7 +302,7 @@ export async function invokeReviewer(
 export async function runReviewerGate(
   config: EvolverConfig,
   buildPrompt: () => string,
-  opts?: RunnerExecutionOptions
+  opts?: RunnerExecutionOptions & { propagateInvocationFailure?: boolean }
 ): Promise<ReviewerFeedback | null> {
   if (!config.runner.reviewer) return null;
   let phase = "invocation";
@@ -304,6 +318,11 @@ export async function runReviewerGate(
       blockingIssues: feedback.blockingIssues.length ? feedback.blockingIssues : ["Reviewer did not explicitly approve publication"],
     };
   } catch {
+    if (phase === "invocation" && opts?.propagateInvocationFailure) {
+      // The ordinary gate deliberately drops raw provider text. Preserve that
+      // boundary when scoped callers need a shared-failure signal instead.
+      throw new Error("Configured reviewer runner invocation failed");
+    }
     // Runner errors can contain prompt arguments or raw model output.
     return { approved: false, blockingIssues: [`Reviewer ${phase} failed`], warnings: [], notes: "Failed closed" };
   }

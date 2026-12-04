@@ -1,71 +1,60 @@
 #!/usr/bin/env node
 import { fileURLToPath } from "node:url";
-import { parseArgs, printHelp, readPackageVersion } from "./cli/args.js";
-import { createCliContext, type CliContext } from "./cli/context.js";
-import * as setup from "./cli/handlers/setup.js";
-import * as evolution from "./cli/handlers/evolve.js";
-import * as tools from "./cli/handlers/tools.js";
-import { recovery } from "./cli/handlers/recovery.js";
-import { credentials } from "./cli/handlers/credentials.js";
-import { recordEvolutionPreflightFailure, report } from "./cli/handlers/report.js";
+import { inspectInvocation, readPackageVersion } from "./cli/invocation.js";
+import { resolveStatePaths } from "./paths.js";
+import type { ScheduledEntryStage } from "./types.js";
+import { appendStoredRunLog, RUN_LOG_COMMANDS, RUN_TRIGGERS } from "./utils/run-log-storage.js";
 
 const cliEntryPath = fileURLToPath(import.meta.url);
-const handlers: Record<string, (context: CliContext) => void | Promise<void>> = {
-  init: setup.init,
-  config: setup.config,
-  subscribe: setup.subscribe,
-  sync: setup.sync,
-  recovery,
-  credentials,
-  scheduler: setup.scheduler,
-  uninstall: setup.uninstall,
-  collect: evolution.collect,
-  eval: evolution.evaluate,
-  evolve: evolution.evolve,
-  review: evolution.review,
-  inspect: evolution.inspect,
-  rollback: evolution.rollback,
-  lint: evolution.lint,
-  logs: evolution.logs,
-  audit: tools.audit,
-  doctor: tools.doctor,
-  project: tools.project,
-  "record-mistake": tools.recordMistakeCommand,
-};
+const startedAt = new Date();
+const parsed = inspectInvocation(process.argv.slice(2));
+const { positional, flags, argumentError } = parsed;
+const explicitTrigger = RUN_TRIGGERS.find((trigger) => trigger === flags.trigger);
+const scheduled = (explicitTrigger ?? process.env.AGENT_EVOLVER_TRIGGER) === "scheduler";
+let stage: ScheduledEntryStage = "arguments";
+let logRunStarted = false;
+
+const EARLY_ERRORS = {
+  arguments: "invalid_arguments",
+  module_load: "module_load_failed",
+  configuration: "invalid_configuration",
+} as const;
 
 async function main(): Promise<void> {
-  const parsed = parseArgs(process.argv.slice(2));
-  const { positional, flags } = parsed;
-  const cmd = positional[0];
-
-  // --version / -v takes priority over help and any subcommand.
-  if (flags.version) {
-    process.stdout.write(`${readPackageVersion(cliEntryPath)}\n`);
-    return;
-  }
-  if (!cmd || flags.help) {
-    printHelp();
-    return;
-  }
-
-  if (cmd === "report") {
-    report(parsed);
-    return;
-  }
-
-  let context: CliContext;
-  try {
-    context = createCliContext(cmd, parsed, cliEntryPath);
-  } catch (error) {
-    if (cmd === "evolve") recordEvolutionPreflightFailure(parsed, error);
-    throw error;
-  }
-  const handler = Object.hasOwn(handlers, cmd) ? handlers[cmd] : undefined;
-  if (!handler) throw new Error(`Unknown command: ${cmd}. Run 'agent-evolver --help' for usage.`);
-  await handler(context);
+  if (argumentError) throw argumentError;
+  stage = "module_load";
+  const { dispatchCli } = await import("./cli/dispatch.js");
+  stage = "arguments";
+  await dispatchCli(parsed, cliEntryPath, {
+    stage: (next) => { stage = next; }, beginLogRun: () => { logRunStarted = true; },
+  });
 }
 
-main().catch((err) => {
-  process.stderr.write(`Error: ${(err as Error).message}\n`);
+main().catch((error: unknown) => {
   process.exitCode = 1;
+  if (!scheduled || logRunStarted) {
+    process.stderr.write(`Error: ${(error as Error).message}\n`);
+    return;
+  }
+
+  // The dispatch/configuration graph may not load. Only fixed metadata leaves this boundary.
+  const errorCategory = EARLY_ERRORS[stage];
+  const summary = "Scheduled invocation failed before run logging: " + errorCategory;
+  if (!flags["dry-run"]) {
+    try {
+      const command = RUN_LOG_COMMANDS.find((candidate) => candidate === positional[0]) ?? "unknown";
+      const home = typeof flags["evolver-home"] === "string" && flags["evolver-home"].trim() ? flags["evolver-home"] : undefined;
+      const version = readPackageVersion(cliEntryPath);
+      const finishedAt = new Date();
+      appendStoredRunLog(resolveStatePaths({ evolverHome: home }), {
+        command, coreVersion: /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/.test(version) && version.length <= 80 ? version : "unknown",
+        stage, errorCategory, trigger: "scheduler", status: "error", summary,
+        startedAt: startedAt.toISOString(), finishedAt: finishedAt.toISOString(),
+        durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()),
+      });
+    } catch {
+      // With no writable state, the scheduler's nonzero exit is the remaining evidence.
+    }
+  }
+  process.stderr.write(`Error: ${summary}\n`);
 });

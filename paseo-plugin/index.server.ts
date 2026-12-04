@@ -13,11 +13,8 @@ import {
   scheduleStartupUpdateCheck,
   syncMethodology,
   getEvolverConfig,
-  saveEvolverConfig,
   checkEvolverPush,
-  subscribeEvolverPack,
   createEvolutionSession,
-  runEvolverRollback,
   runEvolverDoctor,
   manageEvolverScheduler,
   getEvolverLogs,
@@ -34,7 +31,8 @@ import {
   evolverSyncRpc,
   evolverConfigGetRpc,
   evolverConfigSaveRpc,
-  evolverSubscribeRpc,
+  evolverCredentialsRpc,
+  evolverHttpsCredentialWriteRpc,
   evolverEvolveRpc,
   evolverRollbackRpc,
   evolverDoctorRpc,
@@ -48,6 +46,9 @@ import {
   evolverCoreUninstallRpc,
   type CoreAutoUpgrade,
 } from "./shared/contracts.ts";
+import { manageEvolverCredentials, runEvolverReleaseRollback, saveEvolverPluginConfig, writeEvolverHttpsCredential } from "./server/rule-settings.ts";
+import { requireCompatibleCore } from "./server/control-plane.ts";
+import { syncModelSchema } from "./shared/sync-model.ts";
 import { DEFAULT_EVOLVER_SETTINGS, evolverSettings, type EvolverSettingsValues } from "./shared/settings.ts";
 import { evolverReportsRpc } from "./shared/reports.ts";
 import { pluginVersion, supportsReports } from "./shared/version.ts";
@@ -85,6 +86,12 @@ export default function contribute(server: PluginServerContext) {
     } catch {
       return DEFAULT_EVOLVER_SETTINGS;
     }
+  }
+
+  async function requireCoreWrites(): Promise<EvolverSettingsValues> {
+    const values = await requireValues();
+    await requireCompatibleCore(values);
+    return values;
   }
 
   const reports = typeof server.notifications?.send === "function" ? startReportWatching(async (signal) => {
@@ -137,17 +144,30 @@ export default function contribute(server: PluginServerContext) {
     const opts = { cliPath: values.cliPath, evolverHome: values.evolverHome, signal, trigger: "scheduler" as const };
     const home = resolveDataHome(values.evolverHome);
     watchSchedule(home);
+    let config: Awaited<ReturnType<typeof requireCompatibleCore>>;
+    try { config = await requireCompatibleCore(opts); }
+    catch (error) { return { enabled: true, reason: cleanDetail(error instanceof Error ? error.message : String(error)) }; }
+    const syncModel = config?.schemaVersion === 2 ? syncModelSchema.safeParse(config.syncModel).data : undefined;
+    if (config?.schemaVersion === 2 && !syncModel) return { enabled: true, reason: "本机同步角色不可读，兜底未启用" };
+    const allowed = syncModel ? [...(syncModel.pull.enabled ? ["sync" as const] : []),
+      ...(syncModel.evolve.enabled ? ["daily", "weekly"] as const : [])] : undefined;
     const scheduler = await manageEvolverScheduler({ action: "status" }, opts);
     return {
       enabled: true,
       available: scheduler.ok ? scheduler.available : undefined,
       installed: scheduler.backend !== "none",
-      schedule: scheduler.schedule ?? undefined,
+      schedule: syncModel && !scheduler.fallbackPlan ? undefined : scheduler.schedule ?? undefined,
+      plans: scheduler.fallbackPlan,
       identity: home + "\0" + values.cliPath,
-      reason: scheduler.error ?? undefined,
+      tasks: allowed,
+      reason: scheduler.error ?? (syncModel && !scheduler.fallbackPlan ? "核心没有提供可用的错峰计划，Paseo 兜底未启动。" : undefined),
       async run(task, runSignal) {
         if (runSignal.aborted || disposed) return { ok: false, message: "任务已取消" };
         if (task === "sync") {
+          if (syncModel) {
+            const { ok, error } = await syncMethodology({ ...opts, signal: runSignal });
+            return { ok, message: error ?? "定时同步已完成" };
+          }
           try {
             await runCliQuiet(["sync", "--quiet", "--trigger", "scheduler"], { ...opts, timeoutMs: 900_000, signal: runSignal });
             return { ok: true, message: "定时同步已完成" };
@@ -206,7 +226,7 @@ export default function contribute(server: PluginServerContext) {
       appendSystemPrompt: [...(request.appendSystemPrompt ?? []), EVOLVER_TOOLS_HINT],
       tools: [
         ...request.tools,
-        ...createEvolverTools({ readSettings: requireValues }),
+        ...createEvolverTools({ readSettings: requireCoreWrites }),
       ],
     };
   });
@@ -224,29 +244,38 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(evolverRecordMistakeRpc, async (input) => {
-    const values = await requireValues();
+    const values = await requireCoreWrites();
     return recordMistake(input, { cliPath: values.cliPath, evolverHome: values.evolverHome });
   });
 
   server.handle(evolverEvolveDryRunRpc, async () => {
-    const values = await readValues();
+    const values = await requireCoreWrites();
     return previewCollectDryRun({ cliPath: values.cliPath, evolverHome: values.evolverHome });
   });
 
   server.handle(evolverConfigGetRpc, async (_input, { paseo }) => getEvolverConfig(await readValues(), paseo));
   server.handle(evolverConfigSaveRpc, async (input) => {
     const values = await requireValues();
-    const result = await saveEvolverConfig(input, values);
-    if (result.ok && input.patch.schedule && values.fallbackScheduler) await fallback.refresh();
+    const result = await saveEvolverPluginConfig(input, values);
+    if (result.ok && !result.preview && values.fallbackScheduler) await fallback.refresh();
     return result;
   });
-  server.handle(evolverSubscribeRpc, async (input) => subscribeEvolverPack(input, await requireValues()));
-  server.handle(evolverEvolveRpc, async (input) => evolution.invoke(input, await requireValues()));
-  server.handle(evolverRollbackRpc, async (input) => runEvolverRollback(input, await requireValues()));
+  server.handle(evolverCredentialsRpc, async (input) => manageEvolverCredentials(input,
+    await (input.action.endsWith("-status") || input.action === "test" || input.action === "ssh-inspect-host" ? readValues() : requireValues())));
+  server.handle(evolverHttpsCredentialWriteRpc, async (input) => {
+    try { return await writeEvolverHttpsCredential(input, await requireValues()); }
+    catch { return { ok: false, error: "核心当前不可写，未保存 HTTPS 凭据。" }; }
+  });
+  server.handle(evolverEvolveRpc, async (input) => evolution.invoke(input,
+    await ("operation" in input ? requireValues() : requireCoreWrites())));
+  server.handle(evolverRollbackRpc, async (input) => runEvolverReleaseRollback(input,
+    await (input.operation === "preview" ? readValues() : requireValues())));
   server.handle(evolverDoctorRpc, async () => runEvolverDoctor(await readValues()));
   server.handle(evolverPushCheckRpc, async () => checkEvolverPush(await readValues()));
   server.handle(evolverSchedulerRpc, async (input) => {
-    const values = await (input.action === "status" ? readValues() : requireValues());
+    const values = await (input.action === "status" ? readValues() : requireCoreWrites());
+    if (input.schedule) return { ok: false, schedulerOk: false, backend: "none" as const, details: [], schedule: null, warnings: [],
+      error: "请先在设置页保存定时时间，再启用已配置的定时任务。" };
     const result = await manageEvolverScheduler(input, values);
     if (input.action !== "status" && values.fallbackScheduler) await fallback.refresh();
     return { ...result, fallbackScheduler: fallback.status() };
@@ -257,10 +286,13 @@ export default function contribute(server: PluginServerContext) {
     if (input.action === "list") reports?.check();
     return result;
   });
-  server.handle(evolverProjectRpc, async (input) => manageEvolverProject(input,
-    await (input.action === "list" || input.action === "status" ? readValues() : requireValues())));
+  server.handle(evolverProjectRpc, async (input) => {
+    const values = await (input.action === "list" || input.action === "status" ? readValues() : requireCoreWrites());
+    if (input.action === "rollback") return { ok: false, data: null, message: "未执行项目回滚", error: "请使用新版撤销入口，整体恢复需要先确认预览。" };
+    return manageEvolverProject(input, values);
+  });
   server.handle(evolverInspectRpc, async () => inspectEvolverMethodology(await readValues()));
-  server.handle(evolverReviewApplyRpc, async (input) => applyEvolverGlobalReview(input, await requireValues()));
+  server.handle(evolverReviewApplyRpc, async (input) => applyEvolverGlobalReview(input, await requireCoreWrites()));
 
   server.handle(evolverCoreInstallRpc, async (input) => {
     const values = await requireValues();

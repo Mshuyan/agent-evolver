@@ -1,23 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { z } from "zod";
+import { z } from "zod";
 import {
-  doctorCheckSchema, evolverConfigSchema, evolverConfigGetRpc, evolverConfigSaveRpc,
+  configPatchInputSchema, doctorCheckSchema, evolverConfigSchema, evolverConfigGetRpc, evolverConfigSaveRpc,
   evolverDoctorRpc, evolverEvolveInputSchema, evolverEvolveRpc, evolverInspectRpc, evolverLogsRpc, evolverProjectRpc,
   evolverPushCheckRpc, pushCheckSchema,
   evolverReviewApplyRpc, evolverRollbackRpc, inspectCliResultSchema, reviewApplyCliResultSchema, runnerAdapterSchema,
-  evolverSchedulerRpc, evolverSubscribeRpc, projectDetailsSchema, scheduleSchema, schedulerHealthSchema,
+  evolverSchedulerRpc, projectDetailsSchema, scheduleSchema, schedulerHealthSchema,
   runLogEntrySchema, subscribeResultSchema, workspaceSchema, type EvolverInspectResult, type ProviderCatalog,
 } from "../shared/contracts.ts";
 import { cliFlag, resolveDataHome, runCliJson } from "./cli-process.ts";
 import { cleanDetail } from "./core-lifecycle.ts";
 import type { EvolverBridgeOptions, PaseoApi } from "./types.ts";
 import { parseRetroName } from "./retro-names.ts";
+import { privateRuleUrl } from "../shared/sync-model.ts";
+import { readLooseConfig } from "./bridge-fs.ts";
 
 type ConfigGet = z.infer<typeof evolverConfigGetRpc.output>;
 type ConfigSave = z.infer<typeof evolverConfigSaveRpc.output>;
 type PushCheck = z.infer<typeof evolverPushCheckRpc.output>;
-type Subscribe = z.infer<typeof evolverSubscribeRpc.output>;
 type Evolve = z.infer<typeof evolverEvolveRpc.output>;
 type Rollback = z.infer<typeof evolverRollbackRpc.output>;
 type Doctor = z.infer<typeof evolverDoctorRpc.output>;
@@ -151,27 +152,60 @@ async function discoverProviderCatalog(paseo: ConfigSdk | null | undefined, time
   }
 }
 
+export async function getCoreCapabilities(opts: EvolverBridgeOptions): Promise<ConfigGet["capabilities"]> {
+  try {
+    const result = await cliRecord(["config", "--capabilities"], { ...opts, allowNonZeroJson: false,
+      timeoutMs: Math.min(opts.timeoutMs ?? 5_000, 5_000) });
+    if (result.ok !== true) return;
+    const parsed = z.object({ checkPush: z.boolean().optional(), verifyPush: z.boolean().optional(), syncModel: z.unknown() })
+      .safeParse(result.capabilities);
+    if (!parsed.success) return;
+    const { syncModel, ...legacy } = parsed.data;
+    return syncModel === 1 ? { ...legacy, syncModel } : legacy;
+  } catch { return; }
+}
+
+/** A legacy Core must not run new writes against a v2 (or unknown) local configuration. */
+export async function requireCompatibleCore(opts: EvolverBridgeOptions) {
+  const stored = readLooseConfig(resolveDataHome(opts.evolverHome));
+  if (stored.corrupt) throw new Error("本机设置不可读，已停止操作。");
+  const schema = stored.config?.schemaVersion;
+  if (schema === undefined || schema === 1) return stored.config;
+  if (schema !== 2 || (await getCoreCapabilities(opts))?.syncModel !== 1) {
+    throw new Error("当前核心不能安全操作此版本的本机设置，请先升级核心。");
+  }
+  return stored.config;
+}
+
+export function parsePluginConfig(value: unknown) {
+  const config = evolverConfigSchema.parse(value);
+  if (config.pack.remoteUrl && privateRuleUrl(config.pack.remoteUrl)) config.pack.remoteUrl = null;
+  return config;
+}
+
 export async function getEvolverConfig(
   opts: EvolverBridgeOptions & { providerTimeoutMs?: number } = {}, paseo?: ConfigSdk | null,
 ): Promise<ConfigGet> {
+  const capabilityCheck = getCoreCapabilities(opts);
   const [config, workspaces, providerCatalog] = await Promise.allSettled([
-    runCliJson(["config"], opts), listWorkspaces(paseo),
+    capabilityCheck.then(capabilities => runCliJson(["config", ...(capabilities?.syncModel === 1 ? ["--sync-model"] : [])], opts)), listWorkspaces(paseo),
     discoverProviderCatalog(paseo, Math.min(opts.providerTimeoutMs ?? providerDiscoveryTimeoutMs, providerDiscoveryTimeoutMs)),
   ]);
   const extras = {
+    capabilities: await capabilityCheck,
     workspaces: workspaces.status === "fulfilled" ? workspaces.value : [],
     providerCatalog: providerCatalog.status === "fulfilled" ? providerCatalog.value : {},
   };
   try {
     if (config.status === "rejected") throw config.reason;
     if (!record(config.value)) throw new Error("核心未返回配置对象");
-    return { ok: true, config: evolverConfigSchema.parse(config.value), ...extras, error: null };
+    return { ok: true, config: parsePluginConfig(config.value), ...extras, error: null };
   } catch (error) {
-    return { ok: false, config: null, ...extras, error: msg(error) };
+    return { ok: false, config: null, ...extras, error: cleanDetail(msg(error)) };
   }
 }
 
-export async function saveEvolverConfig(input: z.infer<typeof evolverConfigSaveRpc.input>, opts: EvolverBridgeOptions = {}): Promise<ConfigSave> {
+export async function saveEvolverConfig(input: z.infer<typeof configPatchInputSchema>, opts: EvolverBridgeOptions = {}): Promise<ConfigSave> {
   try {
     const args = ["config", "--patch", JSON.stringify(input.patch)];
     if (input.reloadScheduler) args.push("--reload-scheduler");
@@ -186,7 +220,7 @@ export async function saveEvolverConfig(input: z.infer<typeof evolverConfigSaveR
     } else if (input.verifyPush === false) {
       args.push("--no-verify-push");
     }
-    const config = evolverConfigSchema.parse(await cliRecord(args, opts));
+    const config = parsePluginConfig(await cliRecord(args, opts));
     return { ok: true, config, error: null };
   } catch (error) {
     return { ok: false, config: null, error: cleanDetail(msg(error)) };
@@ -218,7 +252,7 @@ export async function inspectEvolverMethodology(opts: EvolverBridgeOptions = {})
       ...retro,
       markdown: retroMarkdown(retrosDir, retro),
     }));
-    return { ...result, recentRetros, error: null };
+    return { ...result, remoteUrl: result.remoteUrl && privateRuleUrl(result.remoteUrl) ? null : result.remoteUrl, recentRetros, error: null };
   } catch (error) {
     return {
       ok: false, version: null, remoteUrl: null, branch: null, packDir: null,
@@ -260,7 +294,8 @@ export async function applyEvolverGlobalReview(
   }
 }
 
-export async function subscribeEvolverPack(input: z.infer<typeof evolverSubscribeRpc.input>, opts: EvolverBridgeOptions = {}): Promise<Subscribe> {
+/** Legacy CLI bridge retained for compatibility tests; no Paseo route calls it. */
+export async function subscribeEvolverPack(input: { remoteUrl: string; installScheduler?: boolean }, opts: EvolverBridgeOptions = {}) {
   try {
     if (input.remoteUrl.startsWith("-")) throw new Error("订阅地址不能以连字符开头。本机相对目录可用 ./ 前缀。");
     const args = ["subscribe"];
@@ -302,7 +337,7 @@ export async function runEvolverEvolve(input: Omit<EvolutionCommand, "scope"> & 
   }
 }
 
-export async function runEvolverRollback(input: z.infer<typeof evolverRollbackRpc.input>, opts: EvolverBridgeOptions = {}): Promise<Rollback> {
+export async function runEvolverRollback(input: { toTag?: string; reason: string }, opts: EvolverBridgeOptions = {}): Promise<Rollback> {
   try {
     const args = ["rollback"];
     optionalFlag(args, "--to", input.toTag);
@@ -356,6 +391,7 @@ export async function manageEvolverScheduler(input: z.infer<typeof evolverSchedu
     return {
       ok, schedulerOk: health.ok, backend, details: health.details,
       available: health.available, unavailableReason: health.unavailableReason, platform: health.platform,
+      fallbackPlan: evolverSchedulerRpc.output.shape.fallbackPlan.safeParse(raw.fallbackPlan).data,
       schedule: health.schedule, warnings: Array.isArray(raw.warnings) ? raw.warnings.filter((v): v is string => typeof v === "string") : [],
       error: ok ? null : (savedSchedule ? "配置已保存，但定时任务未安装" : "定时任务操作未完成"),
     };
