@@ -65,7 +65,8 @@ export function classifyUserTurnOrigin(rawText: string, existingOrigin?: TurnOri
       /^(?:\[dsh-orchestrator\]|Background subagent\b[\s\S]{0,120}\bfinished\b|Agent\s+[0-9a-f-]{8,}\s*\([^\n)]*\)\s+finished\.)/i.test(text)) {
     return "subagent";
   }
-  if (/^(?:\[plan review\]|\[model changed:|\[Image:\s*source:|<(?:local-command-caveat|command-name|command-message|SYSTEM_MESSAGE)\b)/i.test(text) ||
+  // Context-compaction summaries are generated text, even when a transcript lacks the flag.
+  if (/^(?:\[plan review\]|\[model changed:|\[Image:\s*source:|This session is being continued from a previous conversation\b|<(?:local-command-caveat|command-name|command-message|SYSTEM_MESSAGE)\b)/i.test(text) ||
       !stripPromptWrappers(rawText)) return "system";
   return "human";
 }

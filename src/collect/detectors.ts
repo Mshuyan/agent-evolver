@@ -577,6 +577,10 @@ const SIGNAL_DEFAULT_CLASS: Record<FrictionSignalType, string> = {
  * The result uses the canonical class vocabulary of the methodology pack;
  * keyword evidence refines the signal-type default.
  */
+export const REMOTE_UNAVAILABLE_CLASS = "remote-host-unavailable";
+const REMOTE_UNAVAILABLE_RE =
+  /\b(?:host_offline|Cannot reach host|Host \S+ (?:is offline|disconnected)|Connection timed out|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH)\b/i;
+
 export function inferMistakeClass(
   signalType: FrictionSignalType,
   evidenceText?: string
@@ -595,6 +599,9 @@ export function inferMistakeClass(
       if (/(permission|denied|unauthorized|授权|权限|拒绝)/i.test(evidence)) {
         return "scope-creep-secret-leak-or-unsafe-side-effect";
       }
+      // An unreachable remote host is mostly environment: keep the incident for analysis,
+      // but don't let an outage inflate the blind-retry class and its hardening verdicts.
+      if (REMOTE_UNAVAILABLE_RE.test(evidence)) return REMOTE_UNAVAILABLE_CLASS;
       return SIGNAL_DEFAULT_CLASS[signalType];
     }
     const hit = CLASS_CATEGORIES.find((c) => c.test.test(evidence));

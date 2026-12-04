@@ -6,7 +6,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { extractCommandFromArgs, extractFilePathsFromArgs, extractText, unquoteJsonString } from "../dist/collect/adapters/shared.js";
 import { collectSessionsAndIncidents } from "../dist/collect/collector.js";
-import { detectFrictionSignals, extractSkillReads, isVerificationCommand } from "../dist/collect/detectors.js";
+import { detectFrictionSignals, extractSkillReads, inferMistakeClass, isVerificationCommand } from "../dist/collect/detectors.js";
 import {
   canonicalizeSession, classifyToolCall, classifyUserTurnOrigin, INTERNAL_EVOLVER_MARKER,
   isHumanUserTurn, isInternalEvolverSession, stripPromptWrappers,
@@ -107,6 +107,12 @@ test("canonical payloads, nested wrappers, origins and authoritative tool kinds"
   }
   assert.equal(classifyUserTurnOrigin("Base directory for this skill: fixture"), "skill");
   assert.equal(classifyUserTurnOrigin("<USER_REQUEST><environment_context>Wrong</environment_context></USER_REQUEST>"), "system");
+  assert.equal(classifyUserTurnOrigin("This session is being continued from a previous conversation that ran out of context. 不对"), "system");
+  assert.equal(classifyUserTurnOrigin("不对，This session is being continued from a previous conversation"), "human");
+  assert.equal(inferMistakeClass("REPEAT_COMMAND_FAILURE", "Error: host_offline (srv_fixture)"), "remote-host-unavailable");
+  assert.equal(inferMistakeClass("TOOL_OR_PERMISSION_LOOP", "connect ETIMEDOUT 10.0.0.2:443"), "remote-host-unavailable");
+  assert.equal(inferMistakeClass("REPEAT_COMMAND_FAILURE", "npm test exited with code 1"), "blind-retry-loops-without-convergence");
+  assert.equal(inferMistakeClass("TOOL_OR_PERMISSION_LOOP", "permission denied; ECONNREFUSED"), "scope-creep-secret-leak-or-unsafe-side-effect");
   assert.equal(isHumanUserTurn(turn(1, "user", "<paseo-system/> Actual goal")), true);
 
   const canonical = canonicalizeSession(session([

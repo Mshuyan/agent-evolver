@@ -353,9 +353,12 @@ export async function sync({ flags, logRun, globalVersion, config, paths, cliEnt
       force: Boolean(flags.force),
       cliEntryPath,
     }, { push: true, reason: "sync" });
-    log.status = synced.skipped ? "skipped" : synced.warnings?.length ? "warn" : "ok";
+    const warnings = synced.warnings ?? [];
+    log.status = synced.skipped ? "skipped" : warnings.length ? "warn" : "ok";
     log.summary = synced.skipped ? "Sync skipped: " + (synced.reason ?? "not needed") :
-      "Synced " + synced.syncedTargets.length + " target(s)";
+      "Synced " + synced.syncedTargets.length + " target(s)" + (warnings.length ? ", " + warnings.length + " warning(s)" : "");
+    // A warn status must say what it warns about; stdout is gone after a scheduled run.
+    if (warnings.length) log.details = { ...log.details, warnings };
     log.versionAfter = synced.version;
     return synced;
   });

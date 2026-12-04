@@ -14,7 +14,7 @@ import {
   extractCommandFromArgs, extractFilePathsFromArgs, normalizeFilePath, unquoteJsonString,
 } from "../dist/collect/adapters/shared.js";
 import { collectSessionsAndIncidents } from "../dist/collect/collector.js";
-import { isVerificationCommand } from "../dist/collect/detectors.js";
+import { detectFrictionSignals, isVerificationCommand } from "../dist/collect/detectors.js";
 import { redactText } from "../dist/collect/redactor.js";
 import { runPipelineAudit } from "../dist/commands/audit.js";
 import { enableProject } from "../dist/commands/project.js";
@@ -246,6 +246,19 @@ function writeClaudeSession(file: string, cwd: string, sessionId: string, offset
   ];
   writeFileAtomic(file, turns.map((turn, i) => JSON.stringify({ ...turn, cwd, sessionId, timestamp: timestamp(i) })).join("\n"));
 }
+
+test("Claude compaction summaries are system turns, so their quoted corrections are not user corrections", (t) => {
+  const root = tempDir(t);
+  const file = path.join(root, "compact.jsonl");
+  writeClaudeSession(file, root, "c3a1f2d4-0000-4000-8000-00000000c0de");
+  const rows = fs.readFileSync(file, "utf8").split("\n").map((line) => JSON.parse(line));
+  rows[2] = { ...rows[2], isCompactSummary: true };
+  writeFileAtomic(file, rows.map((row) => JSON.stringify(row)).join("\n"));
+  const [session] = collectClaudeSessions(root, emptyWatermarks());
+  assert.equal(session?.turns[2]?.origin, "system");
+  assert.equal(session?.turns[0]?.origin, undefined);
+  assert.ok(!detectFrictionSignals(session!).some(({ type }) => type === "USER_CORRECTION"));
+});
 
 test("Claude tolerates JSON primitives and isolates file identities while linking each subagent to its parent", (t) => {
   const root = tempDir(t);

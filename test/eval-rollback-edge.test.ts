@@ -1028,3 +1028,60 @@ test("runEvolve auto-rollback integration: rolled_back without runner, principle
     assert.ok(retro.includes("P-VERF-03"));
   });
 });
+
+// ---------------------------------------------------------------------------
+// 5. Observation window follows recording time, not the calendar date
+// ---------------------------------------------------------------------------
+
+test("nightly scorecards count incidents recorded since the previous card, even when dated yesterday", async () => {
+  await withSandbox(async ({ tmp, paths }) => {
+    const packDir = seedStandardPack(tmp);
+    const config = makeConfig(paths);
+    config.pack.localRepo = packDir;
+    writeDeployments(paths, [{ version: "1.1.0", deployedAt: "2026-11-20T12:00:00Z" }]);
+    // 03:00 Asia/Shanghai on 12-02 and 12-03. A nightly run analyzes the day that just
+    // ended, so what it records carries yesterday's local date.
+    const firstRun = "2026-12-01T19:00:00Z";
+    const secondRun = "2026-12-02T19:00:00Z";
+    const recorded = (id: string, date: string, occurredAt: string, createdAt: string) =>
+      mkIncident(id, date, [id], "REPEAT_COMMAND_FAILURE", occurredAt, { createdAt });
+    const firstBatch = [
+      recorded("before-first", "2026-11-30", "2026-11-30T09:00:00Z", "2026-11-30T18:59:30Z"),
+      recorded("first-a", "2026-12-01", "2026-12-01T08:00:00Z", "2026-12-01T18:59:00Z"),
+      recorded("first-b", "2026-12-01", "2026-12-01T10:00:00Z", "2026-12-01T18:59:10Z"),
+    ];
+    seedIncidents(paths, firstBatch);
+
+    // No earlier card: the window falls back to the last 24 hours.
+    const first = evaluateVersionEfficacy({ config, paths, packDir, now: firstRun });
+    assert.equal(first.date, "2026-12-02");
+    assert.equal(first.totalIncidents, 2, "yesterday-dated incidents recorded in the window count");
+    assert.equal(first.observedFrom, "2026-11-30T19:00:00.000Z");
+    assert.equal(first.observedTo, "2026-12-01T19:00:00.000Z");
+
+    // A late incident from a session that spanned the first run is recorded by the second one.
+    // seedIncidents rewrites whole date files, so keep the first batch on disk.
+    seedIncidents(paths, [
+      ...firstBatch,
+      recorded("spanning", "2026-12-02", "2026-12-01T18:30:00Z", "2026-12-02T18:59:00Z"),
+      recorded("second", "2026-12-02", "2026-12-02T09:00:00Z", "2026-12-02T18:59:30Z"),
+    ]);
+    const second = evaluateVersionEfficacy({ config, paths, packDir, now: secondRun });
+    assert.equal(second.observedFrom, first.observedTo, "consecutive cards tile time");
+    assert.equal(second.totalIncidents, 2, "nothing from the first window is counted again; nothing is dropped");
+    assert.equal(first.totalIncidents + second.totalIncidents, 4);
+
+    // A card without a window (written by an older core) falls back to 24 hours.
+    const legacy = path.join(paths.evalsDir, "2026-12-02.json");
+    const { observedFrom: _from, observedTo: _to, ...older } = first;
+    fs.writeFileSync(legacy, JSON.stringify(older));
+    const fallback = evalDryRun(config, paths, packDir, secondRun);
+    assert.equal(fallback.observedFrom, "2026-12-01T19:00:00.000Z");
+    assert.equal(fallback.totalIncidents, 2);
+
+    // Re-evaluating a past date counts what happened on that date, though it was recorded later.
+    const historical = evaluateVersionEfficacy({ config, paths, packDir, now: secondRun, date: "2026-12-01", dryRun: true });
+    assert.equal(historical.totalIncidents, 2);
+    assert.equal(historical.observedFrom, undefined);
+  });
+});

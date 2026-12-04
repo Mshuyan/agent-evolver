@@ -47,6 +47,24 @@ export interface EvalOptions {
   dryRun?: boolean;
 }
 
+/**
+ * Start of this scorecard's observation window: the end of the latest earlier card.
+ * Consecutive cards then tile time, so summing their day-scoped counts never
+ * double-counts or drops an incident. Cards without a window, a missing card or
+ * a gap over a week fall back to the last 24 hours.
+ */
+export function observationStartMs(evalsDir: string, date: string, refNowMs: number): number {
+  const fallback = refNowMs - MS_PER_DAY;
+  if (!fs.existsSync(evalsDir)) return fallback;
+  const earlier = fs.readdirSync(evalsDir)
+    .filter((name) => /^\d{4}-\d{2}-\d{2}\.json$/.test(name) && name.slice(0, 10) < date)
+    .sort().at(-1);
+  if (!earlier) return fallback;
+  const card = readJson<Partial<VersionScorecard> | null>(path.join(evalsDir, earlier), null);
+  const end = Date.parse(card?.observedTo ?? "");
+  return Number.isFinite(end) && end < refNowMs && end >= refNowMs - 7 * MS_PER_DAY ? end : fallback;
+}
+
 /** Last millisecond of a local day, including daylight-saving transitions. */
 export function endOfDateInTimezoneMs(date: string, timezone: string): number {
   const tomorrow = addDaysToDateString(date, 1);
@@ -213,6 +231,7 @@ export function evaluateVersionEfficacy(opts: EvalOptions): VersionScorecard {
     scannedSessions: (opts.collectedArcs ?? []).flatMap((arc) => arc.sessions),
     totalSessionsOverride: opts.totalSessionsOverride, totalArcsScanned: opts.collectedArcs?.length,
     listRollbackVersions: () => isGitRepo(opts.packDir) ? gitListSemverTags(opts.packDir) : [],
+    windowStartMs: date === today ? observationStartMs(opts.paths.evalsDir, date, refNowMs) : undefined,
   });
   if (!opts.dryRun) writeJsonAtomic(path.join(opts.paths.evalsDir, date + ".json"), scorecard);
   return scorecard;
@@ -233,6 +252,8 @@ interface VersionScorecardCoreOptions {
   totalSessionsOverride?: number;
   totalArcsScanned?: number;
   listRollbackVersions: () => string[];
+  /** Live runs only: exclusive start of the recorded-time window. Omit to count the calendar date. */
+  windowStartMs?: number;
 }
 
 /** Score scoped input with the same efficacy and rollback policy for every pack. */
@@ -248,7 +269,18 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
       occurrenceMs: Date.parse(inc.occurredAt || inc.createdAt || (inc.date + "T12:00:00.000Z")),
       mistakeClass: inc.inferredMistakeClass || inferMistakeClass(inc.signalType, inc.contextExcerpt || inc.summary),
     }));
-  const dayIncidents = evidence.filter(({ inc }) => inc.date === dateStr);
+  // A live card counts incidents recorded since the previous card: the nightly run analyzes
+  // the day that just ended, whose incidents carry yesterday's date, so matching today's
+  // date would count almost nothing. A historical card (--date in the past) keeps counting
+  // what happened on that date, because those incidents were recorded after it ended.
+  const windowStartMs = opts.windowStartMs;
+  const recordedMs = (inc: RedactedIncident) => Date.parse(inc.createdAt || inc.occurredAt || (inc.date + "T12:00:00.000Z"));
+  const dayIncidents = windowStartMs === undefined
+    ? evidence.filter(({ inc }) => inc.date === dateStr)
+    : evidence.filter(({ inc }) => {
+      const ms = recordedMs(inc);
+      return ms > windowStartMs && ms <= refNowMs;
+    });
   const sessionVersions = new Map(opts.sessionVersions);
   for (const { inc } of dayIncidents) {
     for (const sid of inc.sessionIds) {
@@ -519,6 +551,10 @@ export function computeVersionScorecardCore(opts: VersionScorecardCoreOptions): 
 
   return {
     date: dateStr,
+    ...(windowStartMs === undefined ? {} : {
+      observedFrom: new Date(windowStartMs).toISOString(),
+      observedTo: new Date(refNowMs).toISOString(),
+    }),
     activeVersion,
     totalSessionsScanned: opts.totalSessionsOverride ?? sessionVersions.size,
     totalArcsScanned: opts.totalArcsScanned ?? new Set(dayIncidents.map(({ inc }) => inc.arcId)).size,

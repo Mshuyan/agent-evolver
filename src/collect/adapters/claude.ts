@@ -199,7 +199,8 @@ function parseClaudeJsonlFile(
       turns.push({
         index: turns.length,
         role,
-        origin: role === "user" && (obj.isMeta === true || typeof obj.sourceToolUseID === "string")
+        // Compaction summaries are written by Claude Code, not typed by the user.
+        origin: role === "user" && (obj.isMeta === true || obj.isCompactSummary === true || typeof obj.sourceToolUseID === "string")
           ? (/^Base directory for this skill:/i.test(text) ? "skill" : "system")
           : undefined,
         timestamp: ts || startedAt || new Date(0).toISOString(),

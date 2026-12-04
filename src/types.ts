@@ -477,6 +477,9 @@ export interface RollbackDecision {
 
 export interface VersionScorecard {
   date: string;
+  /** Exclusive start and inclusive end of the day-scoped counts (incident recording time). */
+  observedFrom?: string;
+  observedTo?: string;
   activeVersion: string | null;
   totalSessionsScanned: number;
   totalArcsScanned: number;

@@ -57,6 +57,7 @@ import {
 } from "./candidates.js";
 import {
   computeVersionScorecardCore,
+  observationStartMs,
   endOfDateInTimezoneMs,
   loadRecentIncidents,
   uniqueIncidents,
@@ -138,6 +139,7 @@ export function evaluateProjectEfficacy(opts: ProjectEvalOptions): VersionScorec
     incidents, sessionVersions: sessions, scannedSessions, totalSessionsOverride: opts.totalSessionsOverride,
     totalArcsScanned: opts.collectedArcs ? totalArcsScanned : undefined,
     listRollbackVersions: () => listProjectSnapshots(privatePaths),
+    windowStartMs: date === today ? observationStartMs(privatePaths.evalsDir, date, refNowMs) : undefined,
   });
   if (!opts.dryRun) writeJsonAtomic(path.join(privatePaths.evalsDir, date + ".json"), scorecard);
   return scorecard;
