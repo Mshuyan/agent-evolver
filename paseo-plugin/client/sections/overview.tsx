@@ -8,7 +8,7 @@ import {
 } from "../../shared/contracts.ts";
 import { CoreInstallPrompt, useCoreLifecycleBusy, useCoreLifecycleMutation } from "./core-lifecycle.tsx";
 import {
-  ActionRow, SelectRow, ActionButton, ButtonRow, Confirm, formatTime, JsonText, message, MoreOptions, queryRoot, Result, useAction,
+  ActionRow, SelectRow, ActionButton, ButtonRow, Confirm, formatTime, JsonText, message, queryRoot, Result, useAction,
   type Theme, type TopTab,
 } from "./common.tsx";
 import { toolLabels } from "./core-settings.tsx";
@@ -151,8 +151,6 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
         <SettingsRow label="规则版本" error={error ?? status?.error}
           hint={(status?.packVersion ?? "尚未获取") +
             (status?.principleCount || status?.skillCount ? " · " + status.principleCount + " 条原则 · " + status.skillCount + " 个技能" : "")} />
-        <ActionRow label="来源" hint={status?.remoteUrl ?? "内置默认规则"} actionLabel="前往核心"
-          theme={theme} onPress={() => openTab("maintenance")} />
         {syncModel && <SettingsRow label="本机规则状态" hint={[["生成", syncModel.evolve.enabled], ["推送", syncModel.push.enabled],
           ["订阅", syncModel.pull.enabled]].filter(([, enabled]) => enabled).map(([label]) => label).join(" · ") || "全关"} />}
         <SettingsRow label="上次远端检查" hint={formatTime(status?.lastCheckedAt)} />
@@ -203,9 +201,7 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
         ...projects.map((item) => ({ value: item.rootPath, label: item.name })),
       ]} onValueChange={setProject} disabled={!projects.length} theme={theme} />}
       <SettingsSwitch label="只试运行" hint="只分析，不发布" value={dryRun} onValueChange={setDryRun} />
-      <MoreOptions summary={force ? "跳过前置检查：开" : "跳过前置检查：关"} theme={theme}>
-        <SettingsSwitch label="跳过前置检查" hint="证据不足时也强制运行" value={force} onValueChange={setForce} />
-      </MoreOptions>
+      <SettingsSwitch label="跳过前置检查" hint="证据不足时也强制运行" value={force} onValueChange={setForce} />
     </Confirm>}
 
     {selectedReview && <Confirm title="批准在本机生效"

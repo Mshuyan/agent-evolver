@@ -3,7 +3,7 @@ import { SettingsCard, SettingsRow, SettingsSection, SettingsSwitch } from "@get
 import { useState } from "react";
 import { evolverConfigSaveRpc, evolverRollbackRpc, evolverSyncRpc, type EvolverConfig, type EvolverStatusResult } from "../../shared/contracts.ts";
 import type { SyncModel } from "../../shared/sync-model.ts";
-import { ActionRow, choice, Confirm, describeCron, formatTime, InputRow, MoreOptions, Result, SaveButton, SelectRow, useAction, type Theme } from "./common.tsx";
+import { ActionRow, choice, Confirm, describeCron, formatTime, InputRow, Result, SaveButton, SelectRow, useAction, type Theme } from "./common.tsx";
 import { syncFeedback } from "../sync-navigation.ts";
 
 export function RollbackDialog({ advanced, tags, host, theme, remotePush, projectId, onClose }: {
@@ -86,15 +86,12 @@ export function SubscriptionSettings({ config, model, host, disabled, theme, syn
   </SettingsSection>;
 }
 
-export function RuleActions({ config, status, model, host, disabled, openCore, theme }: {
-  config: EvolverConfig | null; status?: EvolverStatusResult; model?: SyncModel; host: string; disabled: boolean; openCore(): void; theme: Theme;
+export function RuleActions({ config, status, model, host, disabled, theme }: {
+  config: EvolverConfig | null; status?: EvolverStatusResult; model?: SyncModel; host: string; disabled: boolean; theme: Theme;
 }) {
   const [dialog, setDialog] = useState<"revert" | "restore">();
-  const source = config ? config.pack.remoteUrl && config.pack.remoteUrl + " · " + config.pack.branch : status?.remoteUrl;
   return <SettingsSection title="本机规则版本与回滚">
     <SettingsCard>
-      <ActionRow label="当前来源" hint={source || "未配置规则仓库"}
-        actionLabel="前往核心与维护" onPress={openCore} theme={theme} />
       <SettingsRow label="本机版本" hint={status?.packVersion ?? "尚未应用"} />
       <SettingsRow label="上次远端检查" hint={formatTime(status?.lastCheckedAt)} />
       <SettingsRow label="上次拉取" hint={formatTime(status?.lastPulledAt)} />
@@ -104,10 +101,8 @@ export function RuleActions({ config, status, model, host, disabled, openCore, t
       {config && !model && <SettingsRow label="当前核心未声明支持新版规则同步" hint="升级后可在本页订阅和撤销发布。" />}
       {model && <>
         <ActionRow label="撤销一次发布" actionLabel="选择版本" disabled={disabled} onPress={() => setDialog("revert")} theme={theme} />
-        <MoreOptions title="进阶回滚" summary="整体恢复到某个版本" theme={theme}>
-          <ActionRow label="整体恢复" hint="先预览将被撤销的发布，核对后才能执行" actionLabel="选择版本"
-            disabled={disabled} onPress={() => setDialog("restore")} theme={theme} />
-        </MoreOptions>
+        <ActionRow label="整体恢复" hint="先预览将被撤销的发布，核对后才能执行" actionLabel="选择版本"
+          disabled={disabled} onPress={() => setDialog("restore")} theme={theme} />
       </>}
     </SettingsCard>
     {dialog && model && <RollbackDialog key={dialog} advanced={dialog === "restore"} tags={status?.rollbackTags ?? []}

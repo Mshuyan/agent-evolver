@@ -96,7 +96,7 @@ export function SubscriptionTab({ host, theme, status, config, roles, configErro
     <SyncRoleControl role="pull" roles={roles} theme={theme} openMaintenance={openMaintenance} />
     {config && model?.pull.enabled && <SubscriptionSettings key={JSON.stringify([config.schedule.syncCron, model.pull.checkOnOpen])}
       config={config} model={model} host={host} disabled={!roles.repository || roles.blocked} theme={theme} sync={sync} />}
-    <RuleActions config={config} status={status} model={model} host={host} disabled={roles.blocked || sync.isPending} openCore={openMaintenance} theme={theme} />
+    <RuleActions config={config} status={status} model={model} host={host} disabled={roles.blocked || sync.isPending} theme={theme} />
     {config ? <DeploySection config={config} host={host} theme={theme} />
       : <ConfigUnavailable title="部署到工具" loading={configLoading} error={configError} refresh={refreshConfig} theme={theme} />}
     <RecentRuns host={host} cliReady={cliReady} commands={applyRunCommands} theme={theme} />

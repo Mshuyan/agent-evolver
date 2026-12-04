@@ -123,8 +123,8 @@ export function SaveButton({ dirty, busy, disabled, theme, onSave }: {
     disabled={busy || disabled} onPress={onSave} theme={theme} />;
 }
 
-/** Separates visible rows even when callers group them in fragments or arrays. */
-export function Divided({ children, theme }: { children: ReactNode; theme: Theme }) {
+// Visible rows of a settings group: fragments are flattened, empty slots are dropped.
+function settingRows(children: ReactNode): { key: string; node: ReactNode }[] {
   const rows: { key: string; node: ReactNode }[] = [];
   function flatten(nodes: ReactNode, prefix: string): void {
     Children.toArray(nodes).forEach((node, index) => {
@@ -138,6 +138,12 @@ export function Divided({ children, theme }: { children: ReactNode; theme: Theme
     });
   }
   flatten(children, "");
+  return rows;
+}
+
+/** Separates visible rows even when callers group them in fragments or arrays. */
+export function Divided({ children, theme }: { children: ReactNode; theme: Theme }) {
+  const rows = settingRows(children);
   return <View>{rows.map(({ key, node }, index) =>
     <View key={key} style={index > 0 ? { borderTopWidth: 1, borderTopColor: theme.colors.border } : undefined}>
       {node}
@@ -259,6 +265,8 @@ export function MoreOptions({ title = "高级选项", summary, defaultOpen = fal
   title?: string; summary?: string; defaultOpen?: boolean; theme: Theme; children: ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  // Folding a single setting only adds a click; show it in place instead.
+  if (settingRows(children).length <= 1) return <>{children}</>;
   return <Divided theme={theme}>
     <ActionRow label={title} hint={open ? undefined : summary} actionLabel={open ? "收起" : "展开"}
       theme={theme} onPress={() => setOpen((old) => !old)} />

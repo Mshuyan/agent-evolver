@@ -2432,6 +2432,10 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
     }
   }
   assert.doesNotMatch(common, /AdvancedCollapsible|SaveBar/);
+  // Folding a single setting only adds a click, so MoreOptions shows a lone row in place.
+  assert.match(common, /if \(settingRows\(children\)\.length <= 1\) return <>\{children\}<\/>;/);
+  // The rules repository is edited in 核心与维护; status and rollback don't repeat it with a jump button.
+  assert.doesNotMatch(overview + ruleActions, /label="(当前)?来源"|前往核心/);
 
   // Confirm dialogs: fields in a card, buttons in their own row outside the card.
   const confirmBody = /export function Confirm\([\s\S]*?\n}\n/.exec(common)?.[0] ?? "";
