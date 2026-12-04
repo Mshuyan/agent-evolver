@@ -1,7 +1,7 @@
 {
   "id": "agent-evolver",
   "name": "Agent 自我进化",
-  "description": "v0.11.0 · 在 Paseo 管理方法论订阅、进化、项目、定时任务和运行日志，并向符合条件的会话提供进化工具。",
+  "description": "v0.11.1 · 在 Paseo 管理方法论订阅、进化、项目、定时任务和运行日志，并向符合条件的会话提供进化工具。",
   "media": [],
   "requirements": {
     "paseo": ">=0.18.2"
