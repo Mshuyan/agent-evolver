@@ -263,7 +263,7 @@ async function resolveConflicts(conflicts: Conflict[], config: EvolverConfig, op
   ].filter(Boolean).join("\n");
   let output: string;
   try {
-    output = await invokeRunner(runner, prompt, { ...opts, ruleDecision: true });
+    output = await invokeRunner(runner, prompt, { ...opts, proxy: opts.proxy ?? config.runner.proxy, ruleDecision: true });
   } catch (error) {
     // Runner errors can include a command line with the private prompt or provider body.
     throw new MergeRunnerUnavailable("No configured merge runner completed successfully");

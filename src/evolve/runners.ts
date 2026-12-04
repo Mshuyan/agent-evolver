@@ -4,6 +4,7 @@ import path from "node:path";
 import { resolvePaths, type EvolverPaths } from "../paths.js";
 import { isManagedAntigravityHooksOnly } from "../sync/hooks.js";
 import type { EvolverConfig, ReviewerFeedback, RunnerSpec } from "../types.js";
+import { isWindows } from "../utils/platform.js";
 import { execCliSync } from "../utils/proc.js";
 import { runnerProcessError } from "./runner-diagnostics.js";
 import { acceptLintRepair, buildLintRepairPrompt, parseEvolutionProposal, parseReviewerFeedback, type LintRepairContext } from "./prompts.js";
@@ -16,7 +17,39 @@ export interface RunnerExecutionOptions {
   ignoreCodexUserConfig?: boolean;
   /** Untrusted rule text is data. Only this enforced runner profile may see it. */
   ruleDecision?: boolean;
+  /** Proxy URL for the runner process; defaults to config.runner.proxy where a config is given. */
+  proxy?: string | null;
   beforeInvoke?: () => void;
+}
+
+const PROXY_ENV_RE = /^(?:https?|all|no)_proxy$/i;
+const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "::1"];
+
+/**
+ * Environment for a CLI runner process, or undefined to inherit unchanged.
+ * A configured proxy replaces inherited proxy variables so every trigger
+ * (scheduler, Paseo, shell) leaves through the same route; inherited NO_PROXY
+ * entries are kept and loopback is always direct.
+ */
+export function runnerProcessEnv(
+  opts: Pick<RunnerExecutionOptions, "proxy" | "ruleDecision">,
+  base: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv | undefined {
+  if (!opts.proxy && !opts.ruleDecision) return undefined;
+  const env: NodeJS.ProcessEnv = { ...base };
+  if (opts.ruleDecision) env.AGENT_EVOLVER_RULE_DECISION = "1";
+  if (opts.proxy) {
+    const inherited = Object.keys(base).filter((key) => /^no_proxy$/i.test(key))
+      .flatMap((key) => (base[key] ?? "").split(",")).map((host) => host.trim()).filter(Boolean);
+    const noProxy = [...new Set([...inherited, ...LOOPBACK_HOSTS])].join(",");
+    for (const key of Object.keys(env)) if (PROXY_ENV_RE.test(key)) delete env[key];
+    // Windows variables are case-insensitive: one spelling avoids ambiguous duplicates.
+    const spellings = (name: string) => isWindows(platform) ? [name] : [name, name.toLowerCase()];
+    for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]) for (const key of spellings(name)) env[key] = opts.proxy;
+    for (const key of spellings("NO_PROXY")) env[key] = noProxy;
+  }
+  return env;
 }
 
 function runnerEffort(spec: RunnerSpec): string | undefined {
@@ -205,9 +238,10 @@ export async function invokeRunner(
       fs.mkdirSync(root, { recursive: true, mode: 0o700 });
       cwd = fs.mkdtempSync(path.join(root, "run-"));
       const invocation = buildRunnerCliInvocation(spec, prompt, cwd, opts?.ignoreCodexUserConfig, opts?.ruleDecision)!;
+      const runnerEnv = runnerProcessEnv(opts ?? {});
       return (opts?.execCli ?? execCliSync)(invocation.command, invocation.args, {
         cwd,
-        ...(opts?.ruleDecision ? { env: { ...process.env, AGENT_EVOLVER_RULE_DECISION: "1" } } : {}),
+        ...(runnerEnv ? { env: runnerEnv } : {}),
         stdio: ["pipe", "pipe", "pipe"],
         timeout: timeoutMs,
         maxBuffer: 16 * 1024 * 1024,
@@ -306,10 +340,11 @@ export function fallbackAttemptedOnFailure(error: unknown): boolean | undefined 
 }
 
 export async function runWithOptionalFallback<T = unknown>(
-  runnerConfig: { primary: RunnerSpec; fallback: RunnerSpec | null },
+  runnerConfig: { primary: RunnerSpec; fallback: RunnerSpec | null; proxy?: string | null },
   prompt: string,
-  opts?: FallbackRunOptions<T>
+  options?: FallbackRunOptions<T>
 ): Promise<FallbackRunResult<T>> {
+  const opts: FallbackRunOptions<T> = { ...options, proxy: options?.proxy ?? runnerConfig.proxy };
   const parseFailures = new Set<unknown>();
   const attempt = async (
     spec: RunnerSpec,
@@ -322,7 +357,7 @@ export async function runWithOptionalFallback<T = unknown>(
       runnerUsed: runnerLabel(spec),
       usedRunner: spec,
     };
-    if (opts?.parseAndValidate) {
+    if (opts.parseAndValidate) {
       try { result.parsed = opts.parseAndValidate(output); }
       catch (error) { parseFailures.add(error); throw error; }
     }
@@ -363,7 +398,7 @@ export async function invokeReviewer(
 ): Promise<{ output: string; runnerUsed: string } | null> {
   const spec = config.runner.reviewer;
   if (!spec) return null;
-  const output = await invokeRunner(spec, prompt, opts);
+  const output = await invokeRunner(spec, prompt, { ...opts, proxy: opts?.proxy ?? config.runner.proxy });
   return { output, runnerUsed: runnerLabel(spec) };
 }
 
