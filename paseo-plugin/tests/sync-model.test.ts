@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test";
 import * as control from "../server/control-plane.ts";
 import * as bridge from "../server/rule-settings.ts";
 import { scheduleStartupUpdateCheck, syncMethodology } from "../server/remote-sync.ts";
-import { linkedSyncModel, syncModelSchema } from "../shared/sync-model.ts";
+import { isLegacySyncCombination, planSyncSwitch, syncModelSchema } from "../shared/sync-model.ts";
 
 const remote = "https://example.invalid/rules.git";
 const confirmation = "a".repeat(64);
@@ -52,7 +52,7 @@ async function fixture(t: TestContext, ready = true, active = true) {
     (await fs.readFile(invocations, "utf8")).trim().split(/\r?\n/).map(line => JSON.parse(line)) };
 }
 
-test("only the five legal switch shapes parse and dependent switches are linked", () => {
+test("the wire schema still reads the same five shapes, including the legacy UI combination", () => {
   let count = 0;
   for (const e of [false, true]) for (const l of [false, true]) for (const p of [false, true]) {
     const parsed = syncModelSchema.safeParse(model(e, l, p));
@@ -60,10 +60,95 @@ test("only the five legal switch shapes parse and dependent switches are linked"
     count += Number(parsed.success);
   }
   assert.equal(count, 5);
-  assert.deepEqual(linkedSyncModel(model(true, false, false), "push", true), model(true, true, true));
-  assert.deepEqual(linkedSyncModel(model(true, true, true), "pull", false), model(true, false, false));
-  assert.deepEqual(linkedSyncModel(model(true, true, true), "evolve", false), model(false, true, false));
-  assert.deepEqual(linkedSyncModel(model(false, false, false), "push", true), model(false, false, false));
+});
+
+test("enabling generation starts locally or asks a subscriber to choose shared or local", () => {
+  const stopped = model(false, false, false);
+  assert.deepEqual(planSyncSwitch(stopped, "evolve", true, false), {
+    kind: "save", model: model(true, false, false), notice: undefined,
+  });
+  const subscriber = model(false, true, false);
+  assert.deepEqual(planSyncSwitch(subscriber, "evolve", true, true), {
+    kind: "choose-generation", shared: model(true, true, true), local: model(true, false, false),
+  });
+  assert.deepEqual(planSyncSwitch(subscriber, "evolve", true, false), {
+    kind: "choose-generation", shared: null, local: model(true, false, false),
+  });
+  assert.deepEqual(subscriber, model(false, true, false), "asking for a choice must not change the saved flags");
+});
+
+test("disabling generation stops push, preserves subscription and explains the role change", () => {
+  assert.deepEqual(planSyncSwitch(model(true, true, true), "evolve", false, true), {
+    kind: "save", model: model(false, true, false), notice: "evolve-off",
+  });
+  assert.deepEqual(planSyncSwitch(model(true, false, false), "evolve", false, false), {
+    kind: "save", model: model(false, false, false), notice: undefined,
+  });
+});
+
+test("enabling push requires generation and a saved repository, and enables subscription", () => {
+  assert.deepEqual(planSyncSwitch(model(false, false, false), "push", true, true), { kind: "blocked", reason: "requires-generation" });
+  assert.deepEqual(planSyncSwitch(model(true, false, false), "push", true, false), { kind: "blocked", reason: "no-repository" });
+  assert.deepEqual(planSyncSwitch(model(true, false, false), "push", true, true), {
+    kind: "save", model: model(true, true, true), notice: "push-on",
+  });
+});
+
+test("disabling push turns off subscription without turning off generation", () => {
+  assert.deepEqual(planSyncSwitch(model(true, true, true), "push", false, true), {
+    kind: "save", model: model(true, false, false), notice: "push-off",
+  });
+});
+
+test("enabling subscription requires a repository and cannot create the legacy combination", () => {
+  assert.deepEqual(planSyncSwitch(model(false, false, false), "pull", true, false), { kind: "blocked", reason: "no-repository" });
+  assert.deepEqual(planSyncSwitch(model(true, false, false), "pull", true, true), { kind: "blocked", reason: "requires-push" });
+  assert.deepEqual(planSyncSwitch(model(false, false, false), "pull", true, true), {
+    kind: "save", model: model(false, true, false), notice: undefined,
+  });
+});
+
+test("disabling subscription also disables push when shared, with a notice", () => {
+  assert.deepEqual(planSyncSwitch(model(true, true, true), "pull", false, true), {
+    kind: "save", model: model(true, false, false), notice: "pull-off",
+  });
+  assert.deepEqual(planSyncSwitch(model(false, true, false), "pull", false, true), {
+    kind: "save", model: model(false, false, false), notice: undefined,
+  });
+  for (const key of ["push", "pull"] as const) {
+    assert.deepEqual(planSyncSwitch(model(true, true, true), key, false, false), { kind: "blocked", reason: "no-repository" });
+  }
+});
+
+test("the legacy combination is reported without rewriting and can be fixed either way", () => {
+  const legacy = model(true, true, false);
+  assert.equal(isLegacySyncCombination(legacy), true);
+  assert.equal(isLegacySyncCombination(model(true, true, true)), false);
+  assert.deepEqual(planSyncSwitch(legacy, "pull", true, true), { kind: "unchanged" });
+  assert.deepEqual(planSyncSwitch(legacy, "push", true, true), { kind: "save", model: model(true, true, true), notice: "push-on" });
+  assert.deepEqual(planSyncSwitch(legacy, "pull", false, true), { kind: "save", model: model(true, false, false), notice: undefined });
+  assert.deepEqual(legacy, model(true, true, false));
+});
+
+test("all actionable UI transitions stay within the four supported tuples and preserve checkOnOpen", () => {
+  for (const [evolve, pull, push] of [[false, false, false], [false, true, false], [true, false, false], [true, true, true], [true, true, false]] as const) {
+    for (const checkOnOpen of [false, true]) {
+      const saved = model(evolve, pull, push);
+      saved.pull.checkOnOpen = checkOnOpen;
+      for (const key of ["evolve", "pull", "push"] as const) {
+        for (const hasRepository of [false, true]) {
+          const plan = planSyncSwitch(saved, key, !saved[key].enabled, hasRepository);
+          const outputs = plan.kind === "save" ? [plan.model] : plan.kind === "choose-generation" ? [plan.shared, plan.local] : [];
+          for (const output of outputs) {
+            if (!output) continue;
+            assert.equal(syncModelSchema.safeParse(output).success, true);
+            assert.equal(isLegacySyncCombination(output), false);
+            assert.equal(output.pull.checkOnOpen, checkOnOpen);
+          }
+        }
+      }
+    }
+  }
 });
 
 test("a legacy capability response cannot authorize new config, source, rollback, or credential writes", async (t) => {

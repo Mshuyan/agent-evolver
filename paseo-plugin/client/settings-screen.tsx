@@ -5,17 +5,19 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { View } from "react-native";
 import { evolverConfigGetRpc, evolverStatusRpc } from "../shared/contracts.ts";
 import { supportsReports } from "../shared/version.ts";
-import { message, queryRoot, TabBar, type TopTab } from "./sections/common.tsx";
+import { configQueryKey, message, queryRoot, TabBar, type TopTab } from "./sections/common.tsx";
 import { Overview } from "./sections/overview.tsx";
-import { ApplyStageTab, EvolveStageTab, MaintenanceTab, useEvolverPluginSettings } from "./sections/plugin-settings.tsx";
+import { useCoreLifecycleBusy } from "./sections/core-lifecycle.tsx";
+import { GenerationTab, SubscriptionTab, MaintenanceTab, useEvolverPluginSettings } from "./sections/plugin-settings.tsx";
+import { SyncRoleDialogs, useSyncRoles } from "./sections/sync-roles.tsx";
 import { ReportModal } from "./sections/reports.tsx";
 import { consumeReportOpen, pendingReport, subscribeReportOpen, type ReportOpenRequest } from "./report-navigation.ts";
 import { consumeSyncFeedback, pendingSyncFeedback, subscribeSyncFeedback, type SyncFeedback } from "./sync-navigation.ts";
 
 const tabs: readonly { id: TopTab; title: string }[] = [
   { id: "overview", title: "概览" },
-  { id: "evolve", title: "扫描与进化" },
-  { id: "apply", title: "获取与应用" },
+  { id: "generation", title: "规则生成" },
+  { id: "subscription", title: "订阅与应用" },
   { id: "maintenance", title: "核心与维护" },
 ];
 
@@ -49,9 +51,9 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
   const readStatus = useRpc(evolverStatusRpc);
   const readConfig = useRpc(evolverConfigGetRpc);
   const pluginSettings = useEvolverPluginSettings(host.id);
-  const key = queryRoot(host.id);
+  const lifecycleBusy = useCoreLifecycleBusy(host.id);
   const status = useQuery({
-    queryKey: [...key, "status"], queryFn: () => readStatus({}),
+    queryKey: [...queryRoot(host.id), "status"], queryFn: () => readStatus({}),
     refetchInterval: (query) => {
       const upgrade = query.state.data?.coreAutoUpgrade;
       return upgrade?.state === "running" || upgrade?.reason === "scheduled" ? 3_000 : false;
@@ -59,7 +61,7 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
   });
   const cliReady = Boolean(status.data?.cliPath);
   const config = useQuery({
-    queryKey: [...key, "config"],
+    queryKey: configQueryKey(host.id),
     queryFn: () => readConfig({}),
     enabled: cliReady,
   });
@@ -75,6 +77,9 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
     refreshConfig: () => { void config.refetch(); },
     openMaintenance: () => setTab("maintenance"),
   };
+  const model = cliReady && stage.syncModelV2 ? stage.config?.syncModel : undefined;
+  const roles = useSyncRoles(host.id, model, stage.config?.pack.remoteUrl?.trim() || null,
+    !cliReady || lifecycleBusy || status.data?.coreAutoUpgrade?.state === "running");
 
   return <View style={{ paddingBottom: gap }}>
     <View style={{ marginBottom: layout.compact ? 16 : 20 }}>
@@ -87,14 +92,15 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>}
       <Overview host={host.id} active={tab === "overview"} theme={theme} status={status.data} loading={status.isFetching}
-        syncModel={stage.syncModelV2 ? stage.config?.syncModel : undefined}
+        syncModel={model}
         error={status.error ? message(status.error) : undefined}
         refresh={() => { void status.refetch(); }} openTab={setTab} openReport={openReport} />
     </View>
-    {tab === "evolve" && <EvolveStageTab {...stage} providerCatalog={config.data?.providerCatalog} workspaces={config.data?.workspaces ?? []}
-      pluginSettings={pluginSettings} openReport={openReport} />}
-    {tab === "apply" && <ApplyStageTab {...stage} />}
-    {tab === "maintenance" && <MaintenanceTab {...stage} pluginSettings={pluginSettings} />}
+    {tab === "generation" && <GenerationTab {...stage} roles={roles} providerCatalog={config.data?.providerCatalog}
+      workspaces={config.data?.workspaces ?? []} pluginSettings={pluginSettings} openReport={openReport} />}
+    {tab === "subscription" && <SubscriptionTab {...stage} roles={roles} />}
+    {tab === "maintenance" && <MaintenanceTab {...stage} pluginSettings={pluginSettings} roleBusy={roles.blocked} />}
+    <SyncRoleDialogs roles={roles} theme={theme} />
     {report && supportsReports(status.data?.coreVersion) &&
       <ReportModal key={report.id} host={host.id} id={report.id} sourceHost={report.host}
         currentHostname={status.data?.hostname} close={() => setReport(null)} theme={theme} />}

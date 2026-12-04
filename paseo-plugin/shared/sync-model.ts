@@ -6,12 +6,38 @@ export const syncModelSchema = z.object({ evolve: flag, pull: flag.extend({ chec
 export type SyncModel = z.infer<typeof syncModelSchema>;
 export type SyncSwitch = "evolve" | "pull" | "push";
 
-export function linkedSyncModel(model: SyncModel, key: SyncSwitch, enabled: boolean): SyncModel {
+export type SyncSwitchNotice = "evolve-off" | "push-on" | "push-off" | "pull-off";
+type BlockedReason = "no-repository" | "requires-generation" | "requires-push";
+type SyncSwitchPlan =
+  | { kind: "unchanged" }
+  | { kind: "blocked"; reason: BlockedReason }
+  | { kind: "choose-generation"; shared: SyncModel | null; local: SyncModel }
+  | { kind: "save"; model: SyncModel; notice?: SyncSwitchNotice };
+
+// The wire schema still accepts this combination. Only new UI transitions restrict it.
+export function isLegacySyncCombination(model: SyncModel): boolean {
+  return model.evolve.enabled && model.pull.enabled && !model.push.enabled;
+}
+
+export function planSyncSwitch(model: SyncModel, key: SyncSwitch, enabled: boolean, hasRepository: boolean): SyncSwitchPlan {
   const { evolve, pull, push } = model;
-  if (key === "evolve") return { evolve: { enabled }, pull, push: { enabled: enabled && push.enabled } };
-  if (key === "pull") return { evolve, pull: { ...pull, enabled }, push: { enabled: enabled && push.enabled } };
-  if (enabled && !evolve.enabled) return model;
-  return { evolve, pull: { ...pull, enabled: enabled || pull.enabled }, push: { enabled } };
+  const next = (generate: boolean, subscribe: boolean, publish: boolean): SyncModel => ({
+    evolve: { enabled: generate }, pull: { ...pull, enabled: subscribe }, push: { enabled: publish },
+  });
+  if (model[key].enabled === enabled) return { kind: "unchanged" };
+  if (key !== "evolve" && !hasRepository) return { kind: "blocked", reason: "no-repository" };
+  if (key === "evolve") {
+    if (enabled && pull.enabled) return {
+      kind: "choose-generation", shared: hasRepository ? next(true, true, true) : null, local: next(true, false, false),
+    };
+    return { kind: "save", model: next(enabled, pull.enabled, false), notice: push.enabled ? "evolve-off" : undefined };
+  }
+  if (key === "push") {
+    if (enabled && !evolve.enabled) return { kind: "blocked", reason: "requires-generation" };
+    return { kind: "save", model: next(evolve.enabled, enabled, enabled), notice: enabled ? "push-on" : "push-off" };
+  }
+  if (enabled && evolve.enabled) return { kind: "blocked", reason: "requires-push" };
+  return { kind: "save", model: next(evolve.enabled, enabled, false), notice: push.enabled ? "pull-off" : undefined };
 }
 
 const mode = z.enum(["system", "managed"]);

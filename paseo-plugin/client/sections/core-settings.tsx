@@ -257,7 +257,7 @@ export function ModelSection({ config, host, providerCatalog, theme }: {
 function PublishForm({ config, host, theme }: { config: EvolverConfig; host: string; theme: Theme }) {
   const [mode, setMode] = useState(config.publish.mode);
   const save = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已保存" });
-  return <SettingsSection title="进化结果"
+  return <SettingsSection title="进化结果生效方式"
     trailing={<SaveButton dirty={mode !== config.publish.mode} busy={save.isPending} theme={theme}
       onSave={() => save.mutate({ patch: { publish: { mode } } })} />}>
     <SettingsCard>
@@ -282,7 +282,7 @@ function DeployForm({ config, host, theme }: { config: EvolverConfig; host: stri
   const busy = save.isPending;
   const dirty = !same(targets, initialTargets) || claudeMode !== config.targets.claudeMode;
 
-  return <SettingsSection title="部署到"
+  return <SettingsSection title="部署到工具"
     trailing={<SaveButton dirty={dirty} busy={busy} theme={theme}
       onSave={() => save.mutate({ patch: { targets: { enabled: targets, claudeMode } } })} />}>
     <SettingsCard>

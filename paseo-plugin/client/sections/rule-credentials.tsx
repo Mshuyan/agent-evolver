@@ -1,5 +1,5 @@
 import { useRpc } from "@getpaseo/plugin/client";
-import { SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";
+import { SettingsRow } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Linking, Text } from "react-native";
@@ -95,8 +95,8 @@ function SshCredentials({ host, source, disabled, theme }: { host: string; sourc
     <ActionRow label="生成本机专用密钥" hint="生成用于无人值守同步的 ed25519 密钥，不修改现有 SSH 设置"
       actionLabel="生成" theme={theme} disabled={busy} onPress={() => keyAction.mutate({ action: "ssh-generate" })} />
     <ActionRow label="使用已有公钥" actionLabel="选择" theme={theme} disabled={busy} onPress={() => { setPath(""); setSelectOpen(true); }} />
-    <ActionRow label="SSH 访问" hint="先核对服务器指纹，再检测仓库访问。已知 GitHub、GitLab 官方地址会自动核对。"
-      actionLabel={inspect.isPending || trust.isPending || test.isPending ? "检测中…" : "重新检测"} theme={theme}
+    <ActionRow label="仓库访问" hint="先核对 SSH 服务器指纹，再检测仓库访问。已知 GitHub、GitLab 官方地址会自动核对。"
+      actionLabel={inspect.isPending || trust.isPending || test.isPending ? "检测中…" : "检测"} theme={theme}
       disabled={busy || !own?.configured} onPress={() => { setFingerprint(""); test.reset(); trust.reset(); inspect.mutate({ action: "ssh-inspect-host", source }); }} />
     {trustedFingerprint && <SettingsRow label="已验证的服务器指纹" hint={trustedFingerprint} />}
     {test.data && <Result label={test.data.ok ? "仓库检测通过" : "仓库检测未通过"}
@@ -128,23 +128,24 @@ export function RepositoryCredentials({ config, host, disabled, theme }: { confi
   const transport = source && /^https:\/\//i.test(source) ? "https" : source && (/^ssh:\/\//i.test(source) ||
     (!/^[a-z]:/i.test(source) && /^(?:[^@/\\\s:]+@)?[^/\\\s:]+:(?![/\\])/.test(source))) ? "ssh" : undefined;
   const modes = config.pack.credentials;
-  if (!source || !transport || !modes) return null;
-  const mode = modes[transport].mode;
+  if (!source) return null;
+  const mode = transport && modes?.[transport].mode;
   const busy = disabled || update.isPending;
-  return <SettingsSection title="仓库认证">
-    <SettingsCard>
-      <SelectRow<"system" | "managed"> label={transport === "ssh" ? "SSH 认证" : "HTTPS 认证"} value={mode}
+  const managedSsh = transport === "ssh" && mode === "managed";
+  return <>
+    {transport && mode && <SelectRow<"system" | "managed"> label={transport === "ssh" ? "SSH 认证" : "HTTPS 认证"} value={mode}
         options={[{ value: "system", label: "沿用本机设置" }, { value: "managed", label: "由 Core 管理" }]}
         onValueChange={(next) => { if (next !== mode) update.mutate({ patch: { pack: { credentials: { [transport]: { mode: next } } } } }); }}
-        disabled={busy} theme={theme} />
-      {mode === "managed" && (transport === "ssh" ? <SshCredentials host={host} source={source} disabled={busy} theme={theme} />
-        : <HttpsCredentials host={host} source={source} disabled={busy} theme={theme} />)}
-      {(mode === "system" || transport === "https") && <ActionRow label="仓库访问" actionLabel={test.isPending ? "检测中…" : "检测"} theme={theme}
-        hint={config.syncModel?.push.enabled ? "测试当前分支推送权限，不修改远端" : "只检测能否读取仓库，不修改远端"}
-        disabled={busy || test.isPending} onPress={() => test.mutate({ action: "test", source })} />}
-      {update.data?.error && <Result label="认证模式未保存" error={update.data.error} />}
+        disabled={busy || test.isPending} theme={theme} />}
+    {mode === "system" && <SettingsRow label="凭据" hint="沿用 Core 主机现有的凭据设置" />}
+    {managedSsh ? <SshCredentials host={host} source={source} disabled={busy} theme={theme} /> : <>
+      {mode === "managed" && transport === "https" && <HttpsCredentials host={host} source={source} disabled={busy} theme={theme} />}
+      <ActionRow label="仓库访问" actionLabel={test.isPending ? "检测中…" : "检测"} theme={theme}
+        hint={config.syncModel?.push.enabled ? "检测已保存分支的推送权限，不修改远端" : "检测能否读取已保存的仓库与分支，不修改远端"}
+        disabled={busy || test.isPending} onPress={() => test.mutate({ action: "test", source })} />
       {test.data && <Result label={test.data.ok ? "仓库检测通过" : "仓库检测未通过"}
         hint={test.data.pushCheck?.guidance ?? (test.data.testStatus ? accessHints[test.data.testStatus] : undefined)} error={test.data.error} />}
-    </SettingsCard>
-  </SettingsSection>;
+    </>}
+    {update.data?.error && <Result label="认证模式未保存" error={update.data.error} />}
+  </>;
 }

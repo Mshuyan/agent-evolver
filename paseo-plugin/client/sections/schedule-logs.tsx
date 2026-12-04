@@ -42,7 +42,7 @@ type ScheduleKey = keyof Schedule;
 type ScheduleField = { key: ScheduleKey; label: string; hint(value: string): string };
 type ScheduleDraft = Partial<Record<ScheduleKey, string>>;
 
-/** Evolution and pull retain separate task groups; all times use the configured timezone. */
+/** Evolution and synchronization retain separate task groups with a shared timezone. */
 const evolveFields: readonly ScheduleField[] = [
   { key: "dailyEvolveCron", label: "每日进化", hint: describeCron },
   { key: "weeklyEvolveCron", label: "每周进化", hint: describeCron },
@@ -114,9 +114,9 @@ function TimesForm({ title, fields, initial, host, cliReady, theme }: {
         hint={field.hint(form.draft[field.key] ?? "")} initialValue={initial[field.key]} disabled={form.busy}
         inputWidth={132} onChangeText={(value) => form.edit(field.key, value)} theme={theme} />)}
       {form.health?.available === false && <SettingsRow label="本机没有可用的定时后端"
-        hint={form.health.fallbackScheduler?.active ? "以上时间由 Paseo 兜底调度使用" : "可在「核心与维护 → 定时任务」设置 Paseo 兜底调度"} />}
+        hint={form.health.fallbackScheduler?.active ? "以上时间由 Paseo 兜底调度使用" : "可在「核心与维护 → 系统定时服务」设置 Paseo 兜底调度"} />}
       {form.health?.ok && form.health.available !== false && !form.installed && <SettingsRow label="定时任务已暂停"
-        hint="以上时间暂不生效，可在「核心与维护 → 定时任务」启用" />}
+        hint="以上时间暂不生效，可在「核心与维护 → 系统定时服务」启用" />}
       {form.error && <Result label="操作未完成" error={form.error} />}
     </SettingsCard>
   </SettingsSection>;
@@ -131,8 +131,7 @@ function scheduleSection(title: string, fields: readonly ScheduleField[]) {
   };
 }
 
-/** 扫描与进化：when evolution runs. */
-export const EvolveScheduleSection = scheduleSection("自动进化", evolveFields);
+export const EvolveScheduleSection = scheduleSection("自动进化时间", evolveFields);
 
 const fallbackLabels = { sync: "检查更新", daily: "每日进化", weekly: "每周进化" };
 type FallbackControls = { enabled?: boolean; saving: boolean; save(enabled: boolean): void };
@@ -156,7 +155,7 @@ function SchedulerForm({ initial, host, cliReady, theme, fallback }: {
     : health.backend === "none" ? "已暂停，自动进化和定时检查更新都不会运行"
     : backendLabels[health.backend] + (health.schedulerOk ? " · 运行正常" : " · 需要检查");
 
-  return <SettingsSection title="定时任务"
+  return <SettingsSection title="系统定时服务"
     trailing={<SaveButton dirty={form.dirty} busy={busy} disabled={!form.valid} theme={theme} onSave={form.save} />}>
     <SettingsCard>
       <SettingsRow label="状态" hint={stateText} error={health?.error ?? (status.error ? message(status.error) : null)} />
@@ -200,7 +199,7 @@ function SchedulerForm({ initial, host, cliReady, theme, fallback }: {
 export function SchedulerSection({ host, cliReady, theme, fallback }: {
   host: string; cliReady: boolean; theme: Theme; fallback: FallbackControls;
 }) {
-  return <WithSchedule title="定时任务" host={host} cliReady={cliReady} theme={theme}>
+  return <WithSchedule title="系统定时服务" host={host} cliReady={cliReady} theme={theme}>
     {(schedule) => <SchedulerForm key={schedule.timezone} initial={schedule} host={host} cliReady={cliReady} theme={theme} fallback={fallback} />}
   </WithSchedule>;
 }

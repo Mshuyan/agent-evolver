@@ -5,10 +5,11 @@ import { Children, Fragment, isValidElement, useState, type ReactNode } from "re
 import { Pressable, Text, View } from "react-native";
 
 export type Theme = PluginSurfaceProps["theme"];
-export type TopTab = "overview" | "evolve" | "apply" | "maintenance";
+export type TopTab = "overview" | "generation" | "subscription" | "maintenance";
 
 export const checkStatusLabels = { ok: "通过", warn: "警告", fail: "失败", info: "信息" } as const;
 export const queryRoot = (host: string) => ["agent-evolver", host] as const;
+export const configQueryKey = (host: string) => [...queryRoot(host), "config"] as const;
 export const choice = <Value extends string>(values: readonly Value[]) => values.map((value) => ({ label: value, value }));
 
 export function formatTime(date?: string | null) {

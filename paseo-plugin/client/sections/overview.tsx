@@ -140,7 +140,7 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
 
     {!status?.installed && <SettingsSection title="还差一步">
       <SettingsCard>
-        <ActionRow label="还没有获取规则" hint="可以到核心页配置规则仓库" actionLabel="去设置" onPress={() => openTab("maintenance")} theme={theme} />
+        <ActionRow label="还没有获取规则" hint="可以到「核心与维护」配置规则仓库" actionLabel="去设置" onPress={() => openTab("maintenance")} theme={theme} />
       </SettingsCard>
     </SettingsSection>}
 
@@ -153,8 +153,8 @@ export function Overview({ host, active, status, theme, loading, error, refresh,
             (status?.principleCount || status?.skillCount ? " · " + status.principleCount + " 条原则 · " + status.skillCount + " 个技能" : "")} />
         <ActionRow label="来源" hint={status?.remoteUrl ?? "内置默认规则"} actionLabel="前往核心"
           theme={theme} onPress={() => openTab("maintenance")} />
-        {syncModel && <SettingsRow label="本机同步角色" hint={[["生成", syncModel.evolve.enabled], ["拉取", syncModel.pull.enabled],
-          ["推送", syncModel.push.enabled]].filter(([, enabled]) => enabled).map(([label]) => label).join(" · ") || "全关"} />}
+        {syncModel && <SettingsRow label="本机规则状态" hint={[["生成", syncModel.evolve.enabled], ["推送", syncModel.push.enabled],
+          ["订阅", syncModel.pull.enabled]].filter(([, enabled]) => enabled).map(([label]) => label).join(" · ") || "全关"} />}
         <SettingsRow label="上次远端检查" hint={formatTime(status?.lastCheckedAt)} />
         <SettingsRow label="上次拉取" hint={formatTime(status?.lastPulledAt)} />
         <SettingsRow label="上次完整部署" hint={formatTime(status?.lastSyncedAt) +

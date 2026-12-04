@@ -2397,7 +2397,7 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
   const clientDir = path.join(pluginRoot, "client");
   // Keep source-shape assertions identical on Git's LF and CRLF checkouts.
   const readClient = async (file: string) => (await readFile(path.join(clientDir, file), "utf8")).replace(/\r\n/g, "\n");
-  const [common, screen, overview, projects, settings, controls, core, ruleSettings, ruleActions, ruleCredentials] = await Promise.all([
+  const [common, screen, overview, projects, settings, controls, core, ruleSettings, ruleActions, ruleCredentials, syncRoles] = await Promise.all([
     readClient(path.join("sections", "common.tsx")),
     readClient("settings-screen.tsx"),
     readClient(path.join("sections", "overview.tsx")),
@@ -2408,17 +2408,18 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
     readClient(path.join("sections", "rule-settings.tsx")),
     readClient(path.join("sections", "rule-actions.tsx")),
     readClient(path.join("sections", "rule-credentials.tsx")),
+    readClient(path.join("sections", "sync-roles.tsx")),
   ]);
-  for (const label of ["概览", "扫描与进化", "获取与应用", "核心与维护"]) {
-    assert.match(screen, new RegExp(`title:\\s*"${label}"`));
-  }
+  assert.deepEqual([...screen.matchAll(/\{ id: "(\w+)", title: "([^"]+)" \}/g)].map(([, id, title]) => [id, title]), [
+    ["overview", "概览"], ["generation", "规则生成"], ["subscription", "订阅与应用"], ["maintenance", "核心与维护"],
+  ]);
   assert.doesNotMatch(screen, /title:\s*"设置"/);
 
   // Stages are single scrolling pages: no second-level tab bars inside them.
   assert.doesNotMatch(settings, /<TabBar\b/);
 
   const schedule = await readClient(path.join("sections", "schedule-logs.tsx"));
-  const clientSources = [common, screen, overview, projects, settings, controls, core, schedule, ruleSettings, ruleActions, ruleCredentials];
+  const clientSources = [common, screen, overview, projects, settings, controls, core, schedule, ruleSettings, ruleActions, ruleCredentials, syncRoles];
   for (const source of clientSources) {
     // Other devices pull from the rules repository on their own schedule; the plugin never broadcasts.
     assert.doesNotMatch(source, /pushOnlineHosts|pushHosts|hostReport|通知其他/);
@@ -2440,7 +2441,13 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
   const projectRow = /<ButtonRow>([\s\S]*?)<\/ButtonRow>/.exec(projects)?.[1] ?? "";
   assert.equal(projectRow.match(/<ActionButton\b/g)?.length, 4);
   for (const label of ["详情", "回滚", "卸载"]) assert.match(projectRow, new RegExp(`label="${label}"`));
+  assert.match(projectRow, /<ActionButton[^>]*label=\{project\.enabled \? "停用" : "启用"\}/);
+  assert.doesNotMatch(projectRow, /generationDisabled/);
   assert.match(projects, /trailing=\{<ActionButton[^>]*label="添加项目"/);
+  assert.match(projects, /\{addOpen && <Confirm/);
+  assert.match(projects, /\{generationDisabled && <SettingsRow label="生成已关闭，项目规则不会自动进化；项目设置会保留"/);
+  assert.match(projects, /const showScope = !generationDisabled && defaultScope === "global" && enabledCount > 0/);
+  assert.equal(projects.match(/\bgenerationDisabled\b/g)?.length, 5, "generation only changes project notices, not project actions");
 
   // Core lifecycle lives in one section: install/upgrade, health check, uninstall in one row.
   const coreSection = /export function CoreSection\([\s\S]*$/.exec(controls)?.[0] ?? "";
@@ -2471,7 +2478,9 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
   assert.match(ruleActions, /<Confirm\s+title=\{advanced \? "整体恢复到指定版本" : "撤销一次发布"\}/);
   assert.match(ruleActions, /value=\{accepted\}/);
   assert.match(ruleSettings, /<Confirm[^>]*title="确认更换规则来源"/);
-  assert.match(ruleSettings, /<Confirm[^>]*title="转为仅拉取"/);
+  assert.match(ruleSettings, /<Confirm[^>]*title="确认更换规则来源"[\s\S]*?save\.mutate\(\{ source, confirmation: preview\.confirmation \}\)/);
+  assert.match(syncRoles, /<Confirm[^>]*title="转为只订阅"/);
+  assert.match(syncRoles, /preview\?\.data\.choices\.includes\(roleChoice\)[\s\S]*change: preview\.change, accepted: \{ roleChoice, confirmation: preview\.data\.confirmation \}/);
   assert.match(ruleCredentials, /经 Paseo 中继或 VPN 连接时传输是加密的；未加密的直连局域网请勿在此录入令牌，可改在本机终端配置或使用 SSH/);
   assert.match(ruleCredentials, /<InputRow label="访问令牌" secure /);
   assert.doesNotMatch([controls, core, overview, ruleActions].join("\n"), /<InputRow label="仓库地址"/);
@@ -2479,22 +2488,53 @@ test("guided lifecycle and stage-based UI places action options inside confirmat
 
   // Scheduled tasks: each stage owns its times; the shared switch and timezone live in maintenance.
   const stageBody = (name: string) => new RegExp(`export function ${name}\\([\\s\\S]*?\\n}\\n`).exec(settings)?.[0] ?? "";
-  assert.match(stageBody("EvolveStageTab"), /<EvolveScheduleSection\b/);
-  assert.match(stageBody("ApplyStageTab"), /<RuleActions\b/);
-  assert.doesNotMatch(stageBody("ApplyStageTab"), /<RuleSettingsSection\b|<UpdateScheduleSection\b/);
-  assert.match(stageBody("MaintenanceTab"), /<RuleSettingsSection\b/);
-  assert.match(stageBody("MaintenanceTab"), /<SchedulerSection\b/);
-  assert.match(schedule, /scheduleSection\("自动进化", evolveFields\)/);
-  assert.match(ruleSettings, /label="定时拉取频率"/);
-  assert.match(ruleSettings, /syncCron: cron\.trim\(\)/);
+  const assertOrder = (source: string, markers: string[]) => {
+    let previous = -1;
+    for (const marker of markers) {
+      const index = source.indexOf(marker);
+      assert.ok(index > previous, marker + " must occur in order");
+      previous = index;
+    }
+  };
+  const generation = stageBody("GenerationTab");
+  assertOrder(generation, ['role="evolve"', "<CollectSection", "<ModelSection", "<PublishSection", "<EvolveScheduleSection",
+    "<Projects", 'role="push"', "<PushPermissionCheck", "<ReportsSection", "<RecentRuns"]);
+  assert.match(generation, /config && generationEnabled && <>[\s\S]*?<EvolveScheduleSection[^>]*\/>\s*<\/>}/);
+  assert.match(generation, /!generationEnabled && <SettingsRow label="生成已关闭，不会扫描会话或生成规则"/);
+  assert.match(generation, /\n    <Projects[\s\S]*?generationDisabled=\{roles\.model\?\.evolve\.enabled === false\}/);
+  assert.match(generation, /\{roles\.model\?\.evolve\.enabled && <SyncRoleControl role="push"/);
+  assert.match(generation, /\{roles\.model\.push\.enabled && <PushPermissionCheck/);
+  const subscription = stageBody("SubscriptionTab");
+  assertOrder(subscription, ['role="pull"', "<SubscriptionSettings", "<RuleActions", "<DeploySection", "<RecentRuns"]);
+  assert.match(subscription, /config && model\?\.pull\.enabled && <SubscriptionSettings/);
+  assert.doesNotMatch(subscription, /<RuleSettingsSection\b|<UpdateScheduleSection\b/);
+  const maintenance = stageBody("MaintenanceTab");
+  assertOrder(maintenance, ["<CoreSection", "<RuleSettingsSection", "<SchedulerSection", 'title="对话 AI 工具"', "<PathsSection"]);
+  assert.doesNotMatch(maintenance + ruleSettings, /<SyncRoleControl\b|<SubscriptionSettings\b/);
+  assert.match(ruleSettings, /title="规则仓库"[\s\S]*?<SettingsCard>[\s\S]*?label="仓库地址"[\s\S]*?label="仓库分支"[\s\S]*?<RepositoryCredentials[\s\S]*?<\/SettingsCard>/);
+  assert.doesNotMatch(ruleCredentials, /<SettingsSection\b|<SettingsCard\b/);
+  assert.match(ruleCredentials, /managedSsh \? <SshCredentials[\s\S]*?\/> : <>[\s\S]*?<ActionRow label="仓库访问"/);
+  assert.match(ruleCredentials, /const secret = token\.current;[\s\S]*?close\(\);[\s\S]*?await write\(\{ source, username: username\.trim\(\), token: secret \}\)/);
+  assert.doesNotMatch(ruleCredentials, /useAction\(write\b/);
+  assert.match(syncRoles, /const plan = planSyncSwitch[\s\S]*?plan.kind === "save"\) submit[\s\S]*?plan.kind === "choose-generation"\) setGeneration/);
+  assert.match(syncRoles, /value=\{model\[role\]\.enabled\}/);
+  assert.match(syncRoles, /const saved = result\.config;[\s\S]*?cache\.setQueryData/);
+  assert.match(syncRoles, /legacy && repository && <ActionRow[^>]*actionLabel="开启推送"/);
+  assert.match(syncRoles, /missing && <ActionRow[\s\S]*?onPress=\{openMaintenance\}/);
+  assert.doesNotMatch(syncRoles, /<SaveButton\b|checkOnOpen|syncCron/);
+  assert.match(schedule, /scheduleSection\("自动进化时间", evolveFields\)/);
+  assert.match(ruleActions, /label="同步频率"/);
+  assert.match(ruleActions, /syncCron: cron\.trim\(\)/);
   assert.match(/const timezoneFields[\s\S]*?\];/.exec(schedule)?.[0] ?? "", /key: "timezone"/);
   const schedulerForm = /function SchedulerForm\([\s\S]*?\n}\n/.exec(schedule)?.[0] ?? "";
   assert.match(schedulerForm, /action: "uninstall"/);
   assert.equal(schedule.match(/action: "uninstall"/g)?.length, 1, "only the maintenance switch pauses scheduled tasks");
   // Saving cannot wake stopped tasks or create missing ones.
   assert.match(schedule, /save: \(\) => saveConfig\.mutate\(\{ patch: \{ schedule: trimmed \} \}\)/);
-  assert.match(ruleSettings, /label="打开软件时检查"/);
-  assert.match(ruleSettings, /config\.pack\.syncTtlHours/);
+  assert.match(ruleActions, /label="打开软件时检查更新"/);
+  assert.match(ruleActions, /config\.pack\.syncTtlHours/);
+  assert.match(ruleActions, /label="立即同步"[\s\S]*?sync\.mutate\(\{\}\)/);
+  assert.match(core, /targets\.includes\("claude"\) && <SelectRow<ClaudeMode> label="Claude Code 写入位置"/);
 });
 
 test("getEvolverLogs merges multiple stage commands without sync drowning evolve entries", async (t) => {
@@ -3102,7 +3142,7 @@ test("Task B displays report entry points and removes machine retros from the cl
   assert.match(overview!, /title="最新进化报告"/);
   assert.doesNotMatch(overview!, /核心有新版本/);
   assert.doesNotMatch(reports!, /refetchInterval/);
-  assert.match(workflow!, /<EvolveScheduleSection[^\n]*\n\s*<ReportsSection/);
+  assert.match(workflow!, /<EvolveScheduleSection[^\n]*\s*<\/>}\s*<Projects[\s\S]*?<\/SyncRoleControl>}\s*<ReportsSection/);
   assert.match(reports!, /<SettingsSection title="进化报告">\s*<SettingsCard>\s*<SelectRow(?:<Policy>)? label="新报告通知"/);
   assert.doesNotMatch(reports!, /<SettingsSection title="进化报告"\s+trailing=/);
   assert.match(reports!, /label: "仅重要结果"/);

@@ -16,8 +16,8 @@ type Dialog = { kind: "detail" | "rollback" | "restore" | "uninstall"; project: 
 const modes = [{ value: "review", label: "我审批后生效" }, { value: "auto", label: "自动生效" }] as const;
 type PublishMode = typeof modes[number]["value"];
 
-export function Projects({ host, theme, cliReady, defaultScope, workspaces, syncModelV2 }: {
-  host: string; theme: Theme; cliReady: boolean; defaultScope?: string; workspaces: WorkspaceChoice[]; syncModelV2: boolean;
+export function Projects({ host, theme, cliReady, defaultScope, workspaces, syncModelV2, generationDisabled }: {
+  host: string; theme: Theme; cliReady: boolean; defaultScope?: string; workspaces: WorkspaceChoice[]; syncModelV2: boolean; generationDisabled: boolean;
 }) {
   const rpc = useRpc(evolverProjectRpc);
   const saveScope = useAction(useRpc(evolverConfigSaveRpc), { host, success: "已切换为全局与项目" });
@@ -91,12 +91,14 @@ export function Projects({ host, theme, cliReady, defaultScope, workspaces, sync
   };
   const labelPath = (value: string) => value.split(/[\\/]/).at(-1) ?? value;
   const enabledCount = projects.success ? projects.data.filter((project) => project.enabled).length : 0;
+  const showScope = !generationDisabled && defaultScope === "global" && enabledCount > 0;
 
   return <SettingsSection title="项目"
     trailing={<ActionButton size="sm" label="添加项目" disabled={disabled} onPress={openAdd} theme={theme} />}>
-    {Boolean((defaultScope === "global" && enabledCount > 0) || (list.isFetching && !list.data) || list.data?.error || list.error ||
+    {Boolean(generationDisabled || showScope || (list.isFetching && !list.data) || list.data?.error || list.error ||
       (list.data?.ok && !projects.success) || (projects.success && !projects.data.length)) && <SettingsCard>
-      {defaultScope === "global" && enabledCount > 0 && <ActionRow
+      {generationDisabled && <SettingsRow label="生成已关闭，项目规则不会自动进化；项目设置会保留" />}
+      {showScope && <ActionRow
         label="项目规则不会自动进化"
         hint="当前进化范围是「全局规则」，点击切换为「全局与项目」"
         actionLabel="开启"
