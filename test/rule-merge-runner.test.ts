@@ -90,7 +90,7 @@ test("antigravity-cli allows benign customizations and managed methodology hooks
     fs.mkdirSync(paths.evolverHome, { recursive: true });
     installAntigravityHooks({
       pluginDir: paths.antigravityPluginDir,
-      cliEntryPath: path.join(paths.coreDir, "dist", "cli.js"),
+      cliEntryPath: path.join(paths.evolverHome, "core", "dist", "cli.js"),
       syncStateFile: path.join(paths.privateDir, "sync-state.json"),
       ttlHours: 4,
       evolverHome: paths.evolverHome,
