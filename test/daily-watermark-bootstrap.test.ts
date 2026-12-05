@@ -11,7 +11,7 @@ function built<T>(relative: string): Promise<T> {
 
 const [
   { createDefaultConfig, saveConfig },
-  { lastSuccessfulDailyStartFromRunLog, loadEvolveState, resolveDailyReviewWindow },
+  { lastSuccessfulDailyFinishFromRunLog, loadEvolveState, resolveDailyReviewWindow },
   { runEvolve },
   { resolvePaths },
   { appendJsonl, ensureDir, writeJsonAtomic },
@@ -99,12 +99,13 @@ test("first daily run after upgrade bootstraps from the last successful run in r
   const now = Date.now();
   const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
   const lastOkStart = iso(3 * DAY);
+  const lastOkFinish = iso(3 * DAY - 2 * 60 * 1000);
 
   // Legacy single-scope success 3 days ago, then two failed scoped nights, plus a
   // more recent explicit --date replay that must not count as a daily success.
   writeRunLog(paths.runsLogFile, [
     { command: "evolve", action: "daily", scope: "global", status: "ok", trigger: "scheduler",
-      startedAt: lastOkStart, finishedAt: iso(3 * DAY - 2 * 60 * 1000), summary: "Evolution: no_change" },
+      startedAt: lastOkStart, finishedAt: lastOkFinish, summary: "Evolution: no_change" },
     { command: "evolve", action: "daily", scope: "all", status: "error", trigger: "scheduler",
       startedAt: iso(2 * DAY), finishedAt: iso(2 * DAY), summary: "evolve daily failed" },
     { command: "evolve", action: "daily", scope: "all", status: "error", trigger: "scheduler",
@@ -115,15 +116,16 @@ test("first daily run after upgrade bootstraps from the last successful run in r
       details: { explicitDate: true } },
   ]);
 
-  // Reviewed by the last success (before its start) vs. missed during the failed nights.
-  const reviewed = incident("already-reviewed", iso(3 * DAY + HOUR));
+  // Collected and reviewed by the last success itself (between its start and finish)
+  // vs. missed during the failed nights.
+  const reviewed = incident("already-reviewed", iso(3 * DAY - 60 * 1000));
   const missedOld = incident("missed-2d-plus", iso(2 * DAY + 6 * HOUR));
   const missedRecent = incident("missed-1h", iso(HOUR));
   for (const inc of [reviewed, missedOld, missedRecent]) appendJsonl(path.join(paths.incidentsDir, inc.date + ".jsonl"), inc);
 
-  assert.equal(lastSuccessfulDailyStartFromRunLog(paths.runsLogFile, { unit: "global" }), Date.parse(lastOkStart));
-  assert.equal(lastSuccessfulDailyStartFromRunLog(paths.runsLogFile, { unit: "project", projectId: "p1" }), now - DAY);
-  assert.equal(lastSuccessfulDailyStartFromRunLog(paths.runsLogFile, { unit: "project", projectId: "other" }), undefined);
+  assert.equal(lastSuccessfulDailyFinishFromRunLog(paths.runsLogFile, { unit: "global" }), Date.parse(lastOkFinish));
+  assert.equal(lastSuccessfulDailyFinishFromRunLog(paths.runsLogFile, { unit: "project", projectId: "p1" }), now - DAY);
+  assert.equal(lastSuccessfulDailyFinishFromRunLog(paths.runsLogFile, { unit: "project", projectId: "other" }), undefined);
 
   let prompt = "";
   const result = await runEvolve(config, paths, {
@@ -134,7 +136,7 @@ test("first daily run after upgrade bootstraps from the last successful run in r
   assert.match(prompt, /missed-2d-plus/);
   assert.match(prompt, /missed-1h/);
   assert.doesNotMatch(prompt, /already-reviewed/);
-  assert.equal(result.reviewWindow?.from, lastOkStart);
+  assert.equal(result.reviewWindow?.from, lastOkFinish);
   assert.ok(loadEvolveState(paths.evolveStateFile).lastSuccessfulDailyAt);
 });
 
@@ -143,7 +145,7 @@ test("without any history the 2-day fallback selects by recorded time, not file 
   const now = Date.now();
   const window = resolveDailyReviewWindow({
     stateFile: paths.evolveStateFile, nowMs: now, timezone: TZ,
-    bootstrapFromMs: () => lastSuccessfulDailyStartFromRunLog(paths.runsLogFile, { unit: "global" }),
+    bootstrapFromMs: () => lastSuccessfulDailyFinishFromRunLog(paths.runsLogFile, { unit: "global" }),
   });
   assert.equal(window.source, "fallback_2d");
   assert.equal(window.toMs - window.fromMs, 2 * DAY);

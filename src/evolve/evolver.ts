@@ -49,7 +49,7 @@ import { assertCleanPackRepo, assertCompleteSync, assertSeparateGlobalPack, pubL
 import {
   advanceLastSuccessfulDailyAt,
   collectionCutoffMs,
-  lastSuccessfulDailyStartFromRunLog,
+  lastSuccessfulDailyFinishFromRunLog,
   loadIncidentsInWindow,
   resolveDailyReviewWindow,
   usesRecordedTimeWindow,
@@ -365,7 +365,7 @@ function evaluateGlobalRun(
         nowMs: windowEndMs,
         timezone: config.schedule.timezone,
         explicitDate: hasExplicitDate ? dateStr : undefined,
-        bootstrapFromMs: () => lastSuccessfulDailyStartFromRunLog(paths.runsLogFile, { unit: "global" }),
+        bootstrapFromMs: () => lastSuccessfulDailyFinishFromRunLog(paths.runsLogFile, { unit: "global" }),
       })
     : undefined;
   const reviewWindow = toReviewWindowSummary(dailyWindow);

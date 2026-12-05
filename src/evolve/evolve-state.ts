@@ -121,13 +121,14 @@ export function usesRecordedTimeWindow(window: DailyReviewWindow | undefined): w
 export type RunLogUnitTarget = { unit: "global" } | { unit: "project"; projectId: string };
 
 /**
- * Start time of the most recent successful daily evolution for one unit, read
+ * Finish time of the most recent successful daily evolution for one unit, read
  * from runs.jsonl. Used once to seed the watermark so that nights which failed
- * before evolve-state.json existed are still reviewed. Start time (not finish)
- * is used deliberately: re-reviewing a few incidents is harmless (candidates
- * dedupe by session), skipping them is not.
+ * before evolve-state.json existed are still reviewed. Finish (not start) time
+ * is used because that run collected and reviewed its own batch after it
+ * started; seeding from the start would re-feed that whole batch and crowd the
+ * prompt's incident budget. Legacy logs do not record the collection cutoff.
  */
-export function lastSuccessfulDailyStartFromRunLog(runsLogFile: string, target: RunLogUnitTarget): number | undefined {
+export function lastSuccessfulDailyFinishFromRunLog(runsLogFile: string, target: RunLogUnitTarget): number | undefined {
   let text: string;
   try { text = fs.readFileSync(runsLogFile, "utf8"); } catch { return undefined; }
   let best: number | undefined;
@@ -151,8 +152,8 @@ export function lastSuccessfulDailyStartFromRunLog(runsLogFile: string, target: 
       const match = typeof entry.summary === "string" ? /^Evolution: ([a-z_]+)/.exec(entry.summary) : null;
       succeeded = Boolean(match && isDailyWatermarkSuccessAction(match[1]));
     }
-    const startedMs = typeof entry.startedAt === "string" ? Date.parse(entry.startedAt) : NaN;
-    if (succeeded && Number.isFinite(startedMs) && (best === undefined || startedMs > best)) best = startedMs;
+    const finishedMs = typeof entry.finishedAt === "string" ? Date.parse(entry.finishedAt) : NaN;
+    if (succeeded && Number.isFinite(finishedMs) && (best === undefined || finishedMs > best)) best = finishedMs;
   }
   return best;
 }
