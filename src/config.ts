@@ -313,18 +313,6 @@ const runnerFields = {
   mockResponsePath: stringField,
 };
 const mergeRunner = object(runnerFields);
-const PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
-/** Credentials would be stored in plain config and copied into child environments. */
-const proxyUrlField = field("an http, https, socks5 or socks5h proxy URL without credentials, path or query", (v) => {
-  if (typeof v !== "string") return false;
-  try {
-    const url = new URL(v);
-    return PROXY_PROTOCOLS.has(url.protocol) && Boolean(url.hostname) && !url.username && !url.password &&
-      (url.pathname === "" || url.pathname === "/") && !url.search && !url.hash;
-  } catch {
-    return false;
-  }
-});
 const runnerField: PatchField = (value, current, key, access) => {
   const merged = mergeRunner(value, current, key, access) as PatchObject;
   for (const required of ["adapter", "model", "timeoutSeconds"] as const) {
@@ -360,7 +348,7 @@ const legacyPatchFields = {
     arcStitching: object({ enabled: booleanField, maxGapMinutes: atLeastOne }),
   }),
   targets: object({ enabled: listOf(VALID_TARGET_NAMES), claudeMode: oneOf(["rules", "claude-md"]), syncHooks: booleanField }),
-  runner: object({ primary: runnerField, fallback: nullable(runnerField), reviewer: nullable(runnerField), proxy: nullable(proxyUrlField) }),
+  runner: object({ primary: runnerField, fallback: nullable(runnerField), reviewer: nullable(runnerField) }),
   schedule: object({ timezone: stringField, syncCron: stringField, dailyEvolveCron: stringField, weeklyEvolveCron: stringField }),
   publish: object({ mode: oneOf(["auto", "review"]), autoGitCommitTag: booleanField, autoGitPush: booleanField }),
   rollback: object({

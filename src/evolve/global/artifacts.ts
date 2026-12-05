@@ -111,6 +111,7 @@ interface RetroInfo {
   hardenSuggestions?: HardenSuggestion[];
   reviewArtifactPath?: string | null;
   reviewBranch?: string | null;
+  reviewWindow?: { from: string; to: string; truncated?: boolean };
 }
 
 export function writeRetroReport(retroPath: string, info: RetroInfo): void {
@@ -123,6 +124,11 @@ export function writeRetroReport(retroPath: string, info: RetroInfo): void {
     `- **Note**: ${info.note}`,
   ];
 
+  if (info.reviewWindow) {
+    lines.push(
+      `- **Review Window**: ${info.reviewWindow.from} ~ ${info.reviewWindow.to}${info.reviewWindow.truncated ? " (capped at 30 days)" : ""}`
+    );
+  }
   if (info.runnerUsed) {
     lines.push(
       `- **Runner**: \`${info.runnerUsed}\` (usedFallback: ${info.usedFallback ? "yes" : "no"})`

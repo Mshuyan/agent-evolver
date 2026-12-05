@@ -144,12 +144,6 @@ export interface EvolverConfig {
     primary: RunnerSpec;
     fallback: RunnerSpec | null;
     reviewer: RunnerSpec | null;
-    /**
-     * Proxy URL (http, https, socks5 or socks5h) for command-line runner processes,
-     * applied to every trigger. Loopback stays direct. In-process openai-compatible
-     * requests do not use it.
-     */
-    proxy?: string | null;
   };
   schedule: {
     timezone: string;
@@ -641,6 +635,8 @@ export interface EvolveResult {
   reviewArtifactPath?: string | null;
   /** Review branch name, when changes were staged on a dedicated branch. */
   reviewBranch?: string | null;
+  /** Daily incremental review window covered by this run (watermark to collection cutoff). */
+  reviewWindow?: { from: string; to: string; truncated?: boolean };
   failedSources?: FailedSource[];
   gatedDowngrades?: Array<{ id: string; action: string; targetMistakeClass: string; reason: string }>;
 }

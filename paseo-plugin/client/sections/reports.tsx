@@ -4,10 +4,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { View } from "react-native";
 import { compareReportIds, evolverReportsRpc, reportOutcomeSchema, type ReportMetadata, type ReportOutcome } from "../../shared/reports.ts";
+import { evolverEvolveRpc } from "../../shared/contracts.ts";
 import type { EvolverSettingsValues } from "../../shared/settings.ts";
 import { REPORTS_MIN_CORE, supportsReports } from "../../shared/version.ts";
 import { reportHostHint } from "../report-navigation.ts";
-import { ActionButton, ActionRow, FieldRow, formatTime, message, Pill, queryRoot, SelectRow, type Theme } from "./common.tsx";
+import { ActionButton, ActionRow, FieldRow, formatTime, message, Pill, queryRoot, Result, SelectRow, useAction, type Theme } from "./common.tsx";
 
 const outcomeLabels: Record<ReportOutcome, string> = {
   published: "已发布", review_pending: "待审批", no_change: "无变化", failed: "失败", rolled_back: "已回滚",
@@ -86,11 +87,28 @@ export function ReportsSection({ host, theme, coreVersion, policy, disabled, sav
   </SettingsSection>;
 }
 
-export function ReportModal({ host, id, sourceHost, currentHostname, close, theme }: {
-  host: string; id: string; sourceHost?: string; currentHostname?: string; close(): void; theme: Theme;
+export function ReportModal({ host, id, sourceHost, currentHostname, canRetry, close, theme }: {
+  host: string; id: string; sourceHost?: string; currentHostname?: string; canRetry?: boolean; close(): void; theme: Theme;
 }) {
   const rpc = useRpc(evolverReportsRpc);
+  const evolveRpc = useRpc(evolverEvolveRpc);
   const cache = useQueryClient();
+  const evolveKey = [...queryRoot(host), "evolution"];
+  const showRetry = Boolean(canRetry);
+  const evolution = useQuery({
+    queryKey: evolveKey,
+    queryFn: () => evolveRpc({ operation: "status" }),
+    enabled: showRetry,
+  });
+  const retryEvolve = useAction(evolveRpc, {
+    after: (result) => {
+      if (result.runId) cache.setQueryData(evolveKey, result);
+      void evolution.refetch();
+      if (result.pending === false) {
+        void cache.invalidateQueries({ queryKey: [...queryRoot(host), "reports"] });
+      }
+    },
+  });
   const { mutate, data, error, isPending } = useMutation({
     mutationFn: async (reportId: string) => {
       const result = await rpc({ action: "read", id: reportId });
@@ -102,12 +120,24 @@ export function ReportModal({ host, id, sourceHost, currentHostname, close, them
   });
   useEffect(() => { mutate(id); }, [id, mutate]);
   const hostHint = error ? reportHostHint(message(error), sourceHost, currentHostname) : undefined;
+  const run = evolution.data;
+  const retrying = retryEvolve.isPending || run?.pending === true;
+  const retryMode = data?.report.mode;
   return <Modal title="进化报告" open onOpenChange={(open) => { if (!open) close(); }}>
     <Modal.Content>
       <SettingsCard>
         {data ? <View style={{ padding: 16 }}><Markdown>{data.markdown}</Markdown></View>
           : <SettingsRow label={error ? "无法打开报告" : "读取中…"} hint={hostHint} error={error && !hostHint ? message(error) : undefined} />}
         {error && !hostHint && <ActionRow label="可选操作" actionLabel="重新加载" disabled={isPending} onPress={() => mutate(id)} theme={theme} />}
+        {data?.report.outcome === "failed" && showRetry && retryMode && <>
+          <ActionRow label="主动重跑"
+            hint={retryMode === "weekly" ? "排查问题后可立即重跑周度进化，也可等待下次定时任务自动执行" : "排查问题后可立即重跑日常进化，也可等待下次定时任务自动执行"}
+            actionLabel={retrying ? "进化中…" : retryMode === "weekly" ? "重跑周度进化" : "重跑日常进化"}
+            disabled={retrying}
+            onPress={() => retryEvolve.mutate({ mode: retryMode, scope: data.report.scope, background: true })}
+            theme={theme} />
+          {run?.runId && <Result label={run.pending ? "正在后台进化…" : run.ok ? "重跑完成" : "重跑未全部完成"} hint={run.summary} error={run.error} />}
+        </>}
       </SettingsCard>
     </Modal.Content>
   </Modal>;

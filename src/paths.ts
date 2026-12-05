@@ -18,6 +18,7 @@ export interface EvolverPaths {
   projectsPrivateDir: string;
   deploymentsFile: string;
   watermarksFile: string;
+  evolveStateFile: string;
   syncStateFile: string;
   incidentsDir: string;
   retrosDir: string;
@@ -103,6 +104,7 @@ export function resolvePaths(opts?: ResolvePathsOptions): EvolverPaths {
     projectsPrivateDir: path.join(privateDir, "projects"),
     deploymentsFile: path.join(privateDir, "deployments.jsonl"),
     watermarksFile: path.join(privateDir, "watermarks.json"),
+    evolveStateFile: path.join(privateDir, "evolve-state.json"),
     syncStateFile: path.join(privateDir, "sync-state.json"),
     incidentsDir: path.join(privateDir, "incidents"),
     retrosDir: path.join(privateDir, "retros"),
@@ -158,6 +160,7 @@ export interface ProjectPrivatePaths {
   hardenSuggestionsFile: string;
   reviewsDir: string;
   snapshotsDir: string;
+  evolveStateFile: string;
   lockFile: string;
 }
 
@@ -201,6 +204,7 @@ export function resolveProjectPrivatePaths(
     hardenSuggestionsFile: path.join(rootDir, "metrics", "harden-suggestions.json"),
     reviewsDir: path.join(rootDir, "reviews"),
     snapshotsDir: path.join(rootDir, "snapshots"),
+    evolveStateFile: path.join(rootDir, "evolve-state.json"),
     lockFile: path.join(rootDir, ".lock"),
   };
 }

@@ -17,6 +17,7 @@ import { copyDirAtomic, readJson, writeFileAtomic, writeJsonAtomic } from "../..
 import { addDaysToDateString, formatDateInTimezone } from "../../utils/time.js";
 import { incidentMatchesClass, linkFindingIncidents, loadCandidates, mistakeClassKey as classKey, saveCandidates } from "../candidates.js";
 import { loadRecentIncidents, loadRecentRetros, loadRecentScorecards, uniqueIncidents } from "../eval.js";
+import { loadIncidentsInWindow, type DailyReviewWindow } from "../evolve-state.js";
 
 export function optionalManifest(project: ProjectEvolutionEntry): ProjectPackManifest | null {
   const { manifestFile } = resolveProjectRepoPaths(project.rootPath);
@@ -90,14 +91,24 @@ export function readProjectWork(
   timezone: string,
   previewIncidents: RedactedIncident[],
   scorecard: VersionScorecard,
+  dailyWindow?: DailyReviewWindow,
 ) {
   const lookback = mode === "weekly" ? 7 : 2;
   const from = addDaysToDateString(date, -(lookback - 1));
-  const incidents = uniqueIncidents([
-    ...loadRecentIncidents(privatePaths.incidentsDir, lookback, date, timezone),
-    ...previewIncidents,
-  ]).filter((incident) => incident.date >= from && incident.date <= date &&
-    (!incident.projectId || incident.projectId === project.id) && incident.scope !== "global");
+  const useWatermark = mode === "daily" && dailyWindow?.source === "watermark";
+  const loaded = useWatermark
+    ? loadIncidentsInWindow(privatePaths.incidentsDir, dailyWindow.fromMs, dailyWindow.toMs, timezone)
+    : loadRecentIncidents(privatePaths.incidentsDir, lookback, date, timezone);
+  const previewFiltered = useWatermark
+    ? previewIncidents.filter((inc) => {
+        const ts = Date.parse(inc.createdAt || inc.occurredAt || `${inc.date}T12:00:00.000Z`);
+        return Number.isFinite(ts) && ts > dailyWindow.fromMs && ts <= dailyWindow.toMs;
+      })
+    : previewIncidents;
+  const incidents = uniqueIncidents([...loaded, ...previewFiltered]).filter((incident) =>
+    (useWatermark || (incident.date >= from && incident.date <= date)) &&
+    (!incident.projectId || incident.projectId === project.id) && incident.scope !== "global"
+  );
   const candidates = loadCandidates(privatePaths.candidatesFile);
   const recentScorecards = mode === "weekly" ?
     loadRecentScorecards(privatePaths.evalsDir, date, 7) : [];
@@ -124,7 +135,7 @@ interface ProjectStageContext {
 
 export function stageProjectProposal(
   context: ProjectStageContext,
-  attempt: "initial" | "repair",
+  attempt: string,
   proposal: EvolutionProposal,
 ) {
   const { stagingRoot, assertCurrentBase, manifest, currentManifest, project, privatePaths, core,

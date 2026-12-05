@@ -1,13 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delayMs } from "node:timers/promises";
 import { resolvePaths, type EvolverPaths } from "../paths.js";
 import { isManagedAntigravityHooksOnly } from "../sync/hooks.js";
 import type { EvolverConfig, ReviewerFeedback, RunnerSpec } from "../types.js";
-import { isWindows } from "../utils/platform.js";
 import { execCliSync } from "../utils/proc.js";
-import { runnerProcessError } from "./runner-diagnostics.js";
-import { acceptLintRepair, buildLintRepairPrompt, parseEvolutionProposal, parseReviewerFeedback, type LintRepairContext } from "./prompts.js";
+import { isQuotaExhaustedText, isQuotaRunnerError, markQuotaRunnerError, runnerProcessError } from "./runner-diagnostics.js";
+import { DEFAULT_QUOTA_RETRY_DELAY_MS, pokeAntigravityAccounts } from "./quota-retry.js";
+import { acceptLintRepair, buildLintRepairPrompt, buildReviewerRepairPrompt, parseEvolutionProposal, parseReviewerFeedback, type LintRepairContext, type ReviewerRepairContext } from "./prompts.js";
 
 export interface RunnerExecutionOptions {
   mockHandler?: (prompt: string) => string;
@@ -17,39 +18,22 @@ export interface RunnerExecutionOptions {
   ignoreCodexUserConfig?: boolean;
   /** Untrusted rule text is data. Only this enforced runner profile may see it. */
   ruleDecision?: boolean;
-  /** Proxy URL for the runner process; defaults to config.runner.proxy where a config is given. */
-  proxy?: string | null;
   beforeInvoke?: () => void;
+  /** Delay before retrying once after a quota exhaustion error (defaults to 45s). */
+  quotaRetryDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  pokeQuotaCheck?: (paths: EvolverPaths, model?: string) => Promise<boolean>;
 }
-
-const PROXY_ENV_RE = /^(?:https?|all|no)_proxy$/i;
-const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "::1"];
 
 /**
  * Environment for a CLI runner process, or undefined to inherit unchanged.
- * A configured proxy replaces inherited proxy variables so every trigger
- * (scheduler, Paseo, shell) leaves through the same route; inherited NO_PROXY
- * entries are kept and loopback is always direct.
  */
 export function runnerProcessEnv(
-  opts: Pick<RunnerExecutionOptions, "proxy" | "ruleDecision">,
+  opts: Pick<RunnerExecutionOptions, "ruleDecision">,
   base: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv | undefined {
-  if (!opts.proxy && !opts.ruleDecision) return undefined;
-  const env: NodeJS.ProcessEnv = { ...base };
-  if (opts.ruleDecision) env.AGENT_EVOLVER_RULE_DECISION = "1";
-  if (opts.proxy) {
-    const inherited = Object.keys(base).filter((key) => /^no_proxy$/i.test(key))
-      .flatMap((key) => (base[key] ?? "").split(",")).map((host) => host.trim()).filter(Boolean);
-    const noProxy = [...new Set([...inherited, ...LOOPBACK_HOSTS])].join(",");
-    for (const key of Object.keys(env)) if (PROXY_ENV_RE.test(key)) delete env[key];
-    // Windows variables are case-insensitive: one spelling avoids ambiguous duplicates.
-    const spellings = (name: string) => isWindows(platform) ? [name] : [name, name.toLowerCase()];
-    for (const name of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]) for (const key of spellings(name)) env[key] = opts.proxy;
-    for (const key of spellings("NO_PROXY")) env[key] = noProxy;
-  }
-  return env;
+  if (!opts.ruleDecision) return undefined;
+  return { ...base, AGENT_EVOLVER_RULE_DECISION: "1" };
 }
 
 function runnerEffort(spec: RunnerSpec): string | undefined {
@@ -283,7 +267,10 @@ export async function invokeRunner(
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!resp.ok) {
-      throw new Error(`Runner HTTP ${resp.status}: ${await resp.text()}`);
+      const body = await resp.text();
+      const err = new Error(`Runner HTTP ${resp.status}: ${body}`);
+      if (resp.status === 429 && isQuotaExhaustedText(body)) markQuotaRunnerError(err);
+      throw err;
     }
     const data = (await resp.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -340,11 +327,10 @@ export function fallbackAttemptedOnFailure(error: unknown): boolean | undefined 
 }
 
 export async function runWithOptionalFallback<T = unknown>(
-  runnerConfig: { primary: RunnerSpec; fallback: RunnerSpec | null; proxy?: string | null },
+  runnerConfig: { primary: RunnerSpec; fallback: RunnerSpec | null },
   prompt: string,
-  options?: FallbackRunOptions<T>
+  opts: FallbackRunOptions<T> = {}
 ): Promise<FallbackRunResult<T>> {
-  const opts: FallbackRunOptions<T> = { ...options, proxy: options?.proxy ?? runnerConfig.proxy };
   const parseFailures = new Set<unknown>();
   const attempt = async (
     spec: RunnerSpec,
@@ -359,30 +345,56 @@ export async function runWithOptionalFallback<T = unknown>(
     };
     if (opts.parseAndValidate) {
       try { result.parsed = opts.parseAndValidate(output); }
-      catch (error) { parseFailures.add(error); throw error; }
+      catch (error) {
+        if (error instanceof Error && isQuotaExhaustedText(output)) {
+          markQuotaRunnerError(error);
+        } else {
+          parseFailures.add(error);
+        }
+        throw error;
+      }
     }
     return result;
   };
 
+  let primaryErr: unknown;
   try {
     return await attempt(runnerConfig.primary, false);
-  } catch (primaryErr) {
-    if (!runnerConfig.fallback) {
-      if (primaryErr instanceof Error) {
-        failedFallbackAttempts.set(primaryErr, false);
-        if (parseFailures.has(primaryErr)) invalidRunnerOutput.add(primaryErr);
+  } catch (err) {
+    primaryErr = err;
+    if (!parseFailures.has(err) && isQuotaRunnerError(err)) {
+      if (runnerConfig.primary.adapter === "antigravity-cli") {
+        const paths = opts.paths ?? resolvePaths();
+        const poke = opts.pokeQuotaCheck ?? pokeAntigravityAccounts;
+        await poke(paths, runnerConfig.primary.model).catch(() => false);
       }
-      throw primaryErr;
-    }
-    try {
-      return await attempt(runnerConfig.fallback, true);
-    } catch (fallbackErr) {
-      if (fallbackErr instanceof Error) {
-        failedFallbackAttempts.set(fallbackErr, true);
-        if (parseFailures.has(primaryErr) && parseFailures.has(fallbackErr)) invalidRunnerOutput.add(fallbackErr);
+      const waitMs = opts.quotaRetryDelayMs ?? DEFAULT_QUOTA_RETRY_DELAY_MS;
+      if (waitMs > 0) {
+        await (opts.sleep ?? delayMs)(waitMs);
       }
-      throw fallbackErr;
+      try {
+        return await attempt(runnerConfig.primary, false);
+      } catch (retryErr) {
+        primaryErr = retryErr;
+      }
     }
+  }
+
+  if (!runnerConfig.fallback) {
+    if (primaryErr instanceof Error) {
+      failedFallbackAttempts.set(primaryErr, false);
+      if (parseFailures.has(primaryErr)) invalidRunnerOutput.add(primaryErr);
+    }
+    throw primaryErr;
+  }
+  try {
+    return await attempt(runnerConfig.fallback, true);
+  } catch (fallbackErr) {
+    if (fallbackErr instanceof Error) {
+      failedFallbackAttempts.set(fallbackErr, true);
+      if (parseFailures.has(primaryErr) && parseFailures.has(fallbackErr)) invalidRunnerOutput.add(fallbackErr);
+    }
+    throw fallbackErr;
   }
 }
 
@@ -398,7 +410,7 @@ export async function invokeReviewer(
 ): Promise<{ output: string; runnerUsed: string } | null> {
   const spec = config.runner.reviewer;
   if (!spec) return null;
-  const output = await invokeRunner(spec, prompt, { ...opts, proxy: opts?.proxy ?? config.runner.proxy });
+  const output = await invokeRunner(spec, prompt, opts);
   return { output, runnerUsed: runnerLabel(spec) };
 }
 
@@ -441,5 +453,17 @@ export async function runLintRepair(
   return runWithOptionalFallback(runner, buildLintRepairPrompt(context), {
     ...opts,
     parseAndValidate: (raw) => acceptLintRepair(context.originalProposal, parseEvolutionProposal(raw)),
+  });
+}
+
+/** Revise a proposal after independent reviewer rejection. */
+export async function runReviewerRepair(
+  runner: EvolverConfig["runner"],
+  context: ReviewerRepairContext,
+  opts?: RunnerExecutionOptions
+) {
+  return runWithOptionalFallback(runner, buildReviewerRepairPrompt(context), {
+    ...opts,
+    parseAndValidate: parseEvolutionProposal,
   });
 }

@@ -23,6 +23,7 @@ export interface PromptContext {
   candidates: CandidateItem[];
   scorecard: VersionScorecard;
   crossProjectSignals?: CrossProjectSignal[];
+  reviewWindow?: { from: string; to: string; truncated?: boolean };
   /** Recent daily scorecards (weekly mode: past 7 days, ascending by date). */
   recentScorecards?: VersionScorecard[];
   /** Recent daily retro summaries (weekly mode: past 7 days). */
@@ -380,12 +381,16 @@ export function buildEvolutionPrompt(ctx: PromptContext): string {
       : "本次为【每日复盘与增量优化】：重点评估新版本正负效果、把常规单次事故写入候选孵化池，仅在复现 >=2 次或高严重度事故时才谨慎晋升至 probation。";
 
   const weeklyContext = ctx.mode === "weekly" ? `\n${renderWeeklyContext(ctx)}\n` : "";
+  const windowNote = ctx.reviewWindow
+    ? `\n本期复盘时间段：${ctx.reviewWindow.from} ~ ${ctx.reviewWindow.to}${ctx.reviewWindow.truncated ? "（距上次成功已超过 30 天，已按上限截断至近 30 天）" : ""}\n`
+    : "";
 
   const candidates = compactCandidatesForPrompt(ctx.candidates);
   return buildBudgetedEvolutionPrompt(ctx.incidents, (prioritizedIncidents, data) =>
     `你正在执行跨智能体方法论自我进化任务（Single-Model Two-Pass Protocol）。
 ${INTERNAL_EVOLVER_MARKER}
 ${modeGuidance}
+${data.text(windowNote)}
 
 ## 严格隐私与质量红线
 1. 绝对禁止在输出的方法论原则或 Skill 中出现任何具体项目名、公司名、仓库路径、本地主机名、账号、密钥或特定技术栈专有名词；必须抽象为通用工程/认知原则。
@@ -626,6 +631,44 @@ export function acceptLintRepair(original: EvolutionProposal, repaired: Evolutio
     principleChanges: repaired.principleChanges,
     skillUpdates: repaired.skillUpdates,
   };
+}
+
+export interface ReviewerRepairContext {
+  mode: "daily" | "weekly";
+  date: string;
+  scope: "global" | "project";
+  projectName?: string;
+  originalProposal: EvolutionProposal;
+  reviewerFeedback: ReviewerFeedback;
+  coreMarkdown: string;
+  manifest: PackManifest | ProjectPackManifest;
+  incidents?: RedactedIncident[];
+  candidates?: CandidateItem[];
+  redactOpts?: RedactOptions;
+}
+
+export function buildReviewerRepairPrompt(ctx: ReviewerRepairContext): string {
+  const evidence = summarizeReviewerEvidence(ctx.incidents, ctx.candidates, ctx.redactOpts);
+  const scopeLabel = ctx.scope === "project"
+    ? `项目规则（${ctx.projectName ?? "project"}，仅允许 PP-* 原则与 project-* Skill）`
+    : "全局通用规则（仅允许 P-* 原则，严禁项目/业务专名与路径）";
+  return buildBudgetedPrompt((data) => [
+    `# 独立复核修订 — ${ctx.mode} / ${data.text(ctx.date)}（${data.text(scopeLabel)}）\n` + INTERNAL_EVOLVER_MARKER,
+    "独立复核审校（Reviewer）拒绝了上一版演进提案。请严格针对每一条 blockingIssues 修改提案并保留仍成立的部分。",
+    "要求：\n" +
+      "1. 彻底消除所有泄露词、过拟合（无独立 session 支撑的晋升必须撤回或降级为 incubate）、预算超限、微结构缺失、demote 丢失指导或过度保守副作用。\n" +
+      "2. 若某条变更无法在现有证据下满足审查标准，应直接移除该条变更；若所有规则修改都不成熟，请把 bumpLevel 设为 \"none\"、清空 principleChanges 和 skillUpdates，仅保留 analysisSummary 与 l0ToL3Findings（recommendedAction 设为 incubate 或 no_change）。\n" +
+      "3. 仅输出一个完整合法的 JSON 演进提案（与原提案相同 Schema，不要输出解释文本）。",
+    "## Reviewer 阻塞问题与备注\n" + data.json({
+      blockingIssues: ctx.reviewerFeedback.blockingIssues,
+      warnings: ctx.reviewerFeedback.warnings,
+      notes: ctx.reviewerFeedback.notes,
+    }),
+    "## 上一版待修订提案\n" + data.json(ctx.originalProposal),
+    "## 脱敏证据摘要\n" + data.json(evidence),
+    "## 当前宪章\n" + data.text(ctx.coreMarkdown),
+    "## 当前清单\n" + data.json(ctx.manifest),
+  ].join("\n\n"));
 }
 
 export interface ReviewerPromptContext {

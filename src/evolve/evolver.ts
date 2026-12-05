@@ -38,10 +38,31 @@ import {
   buildReviewerPrompt,
   parseEvolutionProposal,
 } from "./prompts.js";
-import { isInvalidRunnerOutput, runLintRepair, runReviewerGate, runWithOptionalFallback } from "./runners.js";
+import {
+  isInvalidRunnerOutput,
+  runLintRepair,
+  runReviewerGate,
+  runReviewerRepair,
+  runWithOptionalFallback,
+} from "./runners.js";
 import { assertCleanPackRepo, assertCompleteSync, assertSeparateGlobalPack, pubLabel, stageGlobalProposal, writeRetroReport } from "./global/artifacts.js";
+import {
+  advanceLastSuccessfulDailyAt,
+  collectionCutoffMs,
+  loadIncidentsInWindow,
+  resolveDailyReviewWindow,
+  toReviewWindowSummary,
+} from "./evolve-state.js";
 import { collectCrossProjectSignals, ProjectEvolutionFailure, runProjectEvolve, type ProjectEvolveResult } from "./project-evolver.js";
-import { mergeHardenSuggestions, persistHardenSuggestions, promotedMistakeClasses } from "./shared.js";
+import {
+  blockingIssuesKey,
+  isReviewerSystemFailure,
+  MAX_REVIEWER_REPAIR_ROUNDS,
+  mergeHardenSuggestions,
+  persistHardenSuggestions,
+  promotedMistakeClasses,
+  shouldAdvanceDailyWatermark,
+} from "./shared.js";
 
 export { applyGlobalReview, inspectGlobalPack } from "./global/review.js";
 export { listGlobalReviews } from "../pack/publish.js";
@@ -50,11 +71,13 @@ export interface EvolveOptions {
   mode: "daily" | "weekly";
   dryRun?: boolean;
   date?: string;
+  explicitDate?: boolean;
   since?: string;
   force?: boolean;
   mockHandler?: (prompt: string) => string;
   skipCollect?: boolean;
   preCollectedSummary?: CollectSummary;
+  collectedAtMs?: number;
   crossProjectSignals?: CrossProjectSignal[];
   ruleRefreshDone?: boolean;
   /** Scoped execution cannot activate or push global changes after a unit fails. */
@@ -152,7 +175,9 @@ async function runScopedUnits(config: EvolverConfig, paths: EvolverPaths, opts: 
     ? await refreshRulesBeforeEvolution(config, paths, { ...opts, date }, true) : [];
   const preCollectedSummary = opts.preCollectedSummary ?? (opts.skipCollect ? EMPTY_COLLECT_SUMMARY :
     await collectSessionsAndIncidents(config, paths, { since: opts.since, dryRun: opts.dryRun }));
-  const unitOptions = { ...opts, date, preCollectedSummary, propagateInvocationFailure: true };
+  const collectedAtMs = opts.collectedAtMs ?? collectionCutoffMs(preCollectedSummary.incidents);
+  const explicitDate = opts.explicitDate ?? Boolean(opts.date);
+  const unitOptions = { ...opts, date, explicitDate, preCollectedSummary, collectedAtMs, propagateInvocationFailure: true };
   const units: ScopedEvolveUnit[] = [];
   const recordUnit = (unit: ScopedEvolveUnit) => { units.push(unit); opts.onUnitResult?.(unit); };
   const publicationDeferred = () => Boolean(opts.deferAutomaticPublication || preCollectedSummary.failedSources.length ||
@@ -270,22 +295,43 @@ async function runEvolveInner(
   const location = resolveGlobalRunLocation(config, paths, opts);
   const collectSummary = opts.preCollectedSummary ?? (opts.skipCollect ? EMPTY_COLLECT_SUMMARY :
     await collectSessionsAndIncidents(config, paths, { since: opts.since, dryRun: opts.dryRun }));
-  const context = evaluateGlobalRun(config, paths, opts, location, collectSummary);
-  const reportEvidence = { newIncidents: collectSummary.incidentsCreated };
+  const windowEndMs = opts.collectedAtMs ?? collectionCutoffMs(collectSummary.incidents);
+  const context = evaluateGlobalRun(config, paths, opts, location, collectSummary, windowEndMs);
+  const reportEvidence = {
+    newIncidents: collectSummary.incidentsCreated,
+    ...(context.reviewWindow ? { reviewWindow: context.reviewWindow } : {}),
+  };
 
+  let result: EvolveResult;
   const rollback = await tryGlobalRollback(context);
-  if (rollback) return { ...rollback, ...reportEvidence };
-
-  const work = readGlobalWork(context, collectSummary);
-  if (!opts.force && work.noWork) return { ...finishWithoutGlobalWork(context), ...reportEvidence };
-
-  const proposed = await proposeGlobalChanges(context, work);
-  const { proposal } = proposed;
-  if (proposal.bumpLevel === "none" || !(proposal.principleChanges.length || proposal.skillUpdates.length)) {
-    return { ...finishWithoutGlobalEdits(context, proposed), ...reportEvidence };
+  if (rollback) {
+    result = { ...rollback, ...reportEvidence };
+  } else {
+    const work = readGlobalWork(context, collectSummary);
+    if (!opts.force && work.noWork) {
+      result = { ...finishWithoutGlobalWork(context), ...reportEvidence };
+    } else {
+      const proposed = await proposeGlobalChanges(context, work);
+      const { proposal } = proposed;
+      if (proposal.bumpLevel === "none" || !(proposal.principleChanges.length || proposal.skillUpdates.length)) {
+        result = { ...finishWithoutGlobalEdits(context, proposed), ...reportEvidence };
+      } else {
+        result = { ...await stageAndFinishGlobalEvolution(context, work, proposed), ...reportEvidence };
+      }
+    }
   }
 
-  return { ...await stageAndFinishGlobalEvolution(context, work, proposed), ...reportEvidence };
+  if (shouldAdvanceDailyWatermark({
+    mode: opts.mode,
+    dryRun: opts.dryRun,
+    explicitDate: (opts.explicitDate ?? Boolean(opts.date)) ? context.dateStr : undefined,
+    action: result.action,
+    publicationFailed: result.publicationFailed,
+    rollbackRedeployed: result.rollbackRedeployed,
+  })) {
+    advanceLastSuccessfulDailyAt(paths.evolveStateFile, paths.lockFile, new Date(windowEndMs).toISOString());
+  }
+  return result;
 }
 
 function resolveGlobalRunLocation(config: EvolverConfig, paths: EvolverPaths, opts: EvolveOptions) {
@@ -306,9 +352,20 @@ function evaluateGlobalRun(
   opts: EvolveOptions,
   { dateStr, packDir }: ReturnType<typeof resolveGlobalRunLocation>,
   collectSummary: CollectSummary,
+  windowEndMs: number,
 ) {
   const failedSources = collectSummary.failedSources;
   const evidenceNote = incompleteEvidenceReason(failedSources);
+  const hasExplicitDate = opts.explicitDate ?? Boolean(opts.date);
+  const dailyWindow = opts.mode === "daily" && !opts.dryRun
+    ? resolveDailyReviewWindow({
+        stateFile: paths.evolveStateFile,
+        nowMs: windowEndMs,
+        timezone: config.schedule.timezone,
+        explicitDate: hasExplicitDate ? dateStr : undefined,
+      })
+    : undefined;
+  const reviewWindow = toReviewWindowSummary(dailyWindow);
 
   const baseFingerprint = fingerprintPackTree(packDir);
   const assertCurrentBase = () => {
@@ -334,7 +391,10 @@ function evaluateGlobalRun(
   if (!opts.dryRun) {
     persistHardenSuggestions(paths, scorecard);
   }
-  return { config, paths, opts, dateStr, packDir, failedSources, evidenceNote, assertCurrentBase, scorecard, retroPath };
+  return {
+    config, paths, opts, dateStr, packDir, failedSources, evidenceNote,
+    assertCurrentBase, scorecard, retroPath, dailyWindow, reviewWindow,
+  };
 }
 
 type GlobalRun = ReturnType<typeof evaluateGlobalRun>;
@@ -419,10 +479,13 @@ async function tryGlobalRollback(context: GlobalRun): Promise<EvolveResult | und
 }
 
 function readGlobalWork(context: GlobalRun, collectSummary: CollectSummary) {
-  const { config, paths, opts, dateStr, scorecard } = context;
+  const { config, paths, opts, dateStr, scorecard, dailyWindow } = context;
   const incidents = opts.dryRun
     ? collectSummary.incidents
-    : loadRecentIncidents(paths.incidentsDir, opts.mode === "weekly" ? 7 : 2, dateStr);
+    : opts.mode === "daily" && dailyWindow?.source === "watermark"
+      ? loadIncidentsInWindow(paths.incidentsDir, dailyWindow.fromMs, dailyWindow.toMs, config.schedule.timezone)
+          .filter((inc) => inc.scope !== "project")
+      : loadRecentIncidents(paths.incidentsDir, opts.mode === "weekly" ? 7 : 2, dateStr);
   const candidates = loadCandidates(paths.candidatesFile);
   const hasReadyCandidate = candidates.some((c) => c.status === "ready");
 
@@ -456,13 +519,14 @@ function readGlobalWork(context: GlobalRun, collectSummary: CollectSummary) {
 type GlobalWork = ReturnType<typeof readGlobalWork>;
 
 function finishWithoutGlobalWork(context: GlobalRun): EvolveResult {
-  const { opts, retroPath, dateStr, scorecard, evidenceNote, failedSources } = context;
+  const { opts, retroPath, dateStr, scorecard, evidenceNote, failedSources, reviewWindow } = context;
   if (!opts.dryRun) {
     writeRetroReport(retroPath, {
       date: dateStr,
       mode: opts.mode,
       action: "no_incidents",
       scorecard,
+      reviewWindow,
       note: evidenceNote ??
         (opts.mode === "weekly"
           ? "No new incidents, ready candidates, pending promote/demote/harden verdicts or recent scorecards this week; LLM invocation skipped."
@@ -481,7 +545,7 @@ function finishWithoutGlobalWork(context: GlobalRun): EvolveResult {
 }
 
 async function proposeGlobalChanges(context: GlobalRun, work: GlobalWork) {
-  const { config, paths, opts, packDir, dateStr, scorecard, evidenceNote, failedSources } = context;
+  const { config, paths, opts, packDir, dateStr, scorecard, evidenceNote, failedSources, reviewWindow } = context;
   const { incidents, candidates, recentScorecards, recentRetros, crossProjectSignals } = work;
   const coreMarkdown = fs.readFileSync(path.join(packDir, "CORE.md"), "utf8");
   const manifest = readManifest(packDir);
@@ -505,6 +569,7 @@ async function proposeGlobalChanges(context: GlobalRun, work: GlobalWork) {
     recentRetros,
     budgetUtilization,
     crossProjectSignals,
+    reviewWindow,
   });
 
   // Primary runner with parse-aware fallback: invalid JSON from the primary
@@ -545,7 +610,7 @@ async function proposeGlobalChanges(context: GlobalRun, work: GlobalWork) {
 type GlobalProposal = Awaited<ReturnType<typeof proposeGlobalChanges>>;
 
 function finishWithoutGlobalEdits(context: GlobalRun, proposed: GlobalProposal): EvolveResult {
-  const { opts, retroPath, dateStr, scorecard, evidenceNote } = context;
+  const { opts, retroPath, dateStr, scorecard, evidenceNote, reviewWindow } = context;
   const { proposal, gateDetails, usedFallback, runnerUsed } = proposed;
   if (!opts.dryRun) {
     writeRetroReport(retroPath, {
@@ -554,6 +619,7 @@ function finishWithoutGlobalEdits(context: GlobalRun, proposed: GlobalProposal):
       action: "no_change",
       scorecard,
       proposal,
+      reviewWindow,
       note: evidenceNote ?? "Findings absorbed into candidates/evals without mutating methodology pack.",
       runnerUsed,
       usedFallback,
@@ -574,46 +640,62 @@ function finishWithoutGlobalEdits(context: GlobalRun, proposed: GlobalProposal):
 }
 
 async function stageAndFinishGlobalEvolution(context: GlobalRun, work: GlobalWork, proposed: GlobalProposal): Promise<EvolveResult> {
-  const { config, paths, opts, packDir, dateStr, assertCurrentBase, retroPath, scorecard, evidenceNote } = context;
-  const { incidents } = work;
-  const { coreMarkdown, manifest, gated, gateDetails } = proposed;
-  let { proposal, runnerUsed, usedFallback } = proposed;
+  const { config, paths, opts, packDir, dateStr, assertCurrentBase, retroPath, scorecard, evidenceNote, failedSources, reviewWindow } = context;
+  const { incidents, crossProjectSignals } = work;
+  const { coreMarkdown, manifest, gated } = proposed;
+  let { proposal, gateDetails, runnerUsed, usedFallback } = proposed;
+  let currentCandidates = gated.candidates;
 
   // Stage pack edits in an isolated temp directory before running lint hard gate
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agent-evolver-stage-"));
   try {
-    let stagingPack = path.join(stagingRoot, "pack-initial");
-    const stage = (dest: string, candidate: EvolutionProposal) => {
-      const prepare = () => {
-        assertCurrentBase();
-        return stageGlobalProposal(packDir, dest, dateStr, candidate);
+    const stageAndCheckLint = (baseDir: string, candidate: EvolutionProposal) => {
+      const stage = (dest: string, item: EvolutionProposal) => {
+        const prepare = () => {
+          assertCurrentBase();
+          return stageGlobalProposal(packDir, dest, dateStr, item);
+        };
+        return opts.dryRun ? prepare() : withPackWriteLock(config, paths, prepare);
       };
-      return opts.dryRun ? prepare() : withPackWriteLock(config, paths, prepare);
+      const initialDir = path.join(baseDir, "initial");
+      let version = stage(initialDir, candidate);
+      const lintOpts = { extraDenylist: getGlobalDenylistPatterns(config) };
+      let currentLint = lintPack(initialDir, lintOpts);
+      let currentDir = initialDir;
+      let currentProposal = candidate;
+      let note = "";
+      return { stage, lintOpts, initialDir, version, currentLint, currentDir, currentProposal, note };
     };
-    const nextVersion = stage(stagingPack, proposal);
-    const lintOpts = { extraDenylist: getGlobalDenylistPatterns(config) };
-    let lint = lintPack(stagingPack, lintOpts);
-    let lintRepairNote = "";
-    if (!lint.ok) {
-      const firstIssues = lint.issues.filter((issue) => issue.severity === "error").map((issue) => issue.code).join(", ");
-      try {
-        const repair = await runLintRepair(config.runner, {
-          mode: opts.mode, date: dateStr, originalProposal: proposal, lintIssues: lint.issues, coreMarkdown, manifest,
-        }, { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths) });
-        const repaired = repair.parsed!;
-        const fresh = path.join(stagingRoot, "pack-repaired");
-        stage(fresh, repaired);
-        lint = lintPack(fresh, lintOpts);
-        stagingPack = fresh;
-        proposal = repaired;
-        usedFallback ||= repair.usedFallback;
-        runnerUsed = repair.runnerUsed;
-        lintRepairNote = "Lint repair " + (lint.ok ? "passed" : "failed") + " after: " + firstIssues;
-      } catch (error) {
-        if (opts.propagateInvocationFailure && !isInvalidRunnerOutput(error)) throw error;
-        lintRepairNote = "Lint repair could not produce a valid staged proposal after: " + firstIssues;
+
+    const runLintGate = async (baseDir: string, candidate: EvolutionProposal) => {
+      const state = stageAndCheckLint(baseDir, candidate);
+      let { version, currentLint, currentDir, currentProposal, note } = state;
+      if (!currentLint.ok) {
+        const firstIssues = currentLint.issues.filter((issue) => issue.severity === "error").map((issue) => issue.code).join(", ");
+        try {
+          const repair = await runLintRepair(config.runner, {
+            mode: opts.mode, date: dateStr, originalProposal: currentProposal, lintIssues: currentLint.issues, coreMarkdown, manifest,
+          }, { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths) });
+          const repaired = repair.parsed!;
+          const fresh = path.join(baseDir, "repaired");
+          version = state.stage(fresh, repaired);
+          currentLint = lintPack(fresh, state.lintOpts);
+          currentDir = fresh;
+          currentProposal = repaired;
+          usedFallback ||= repair.usedFallback;
+          runnerUsed = repair.runnerUsed;
+          note = "Lint repair " + (currentLint.ok ? "passed" : "failed") + " after: " + firstIssues;
+        } catch (error) {
+          if (opts.propagateInvocationFailure && !isInvalidRunnerOutput(error)) throw error;
+          note = "Lint repair could not produce a valid staged proposal after: " + firstIssues;
+        }
       }
-    }
+      return { stagingPack: currentDir, nextVersion: version, lint: currentLint, proposal: currentProposal, lintRepairNote: note };
+    };
+
+    let staged = await runLintGate(path.join(stagingRoot, "round-0"), proposal);
+    proposal = staged.proposal;
+    let { stagingPack, nextVersion, lint, lintRepairNote } = staged;
 
     if (!lint.ok) {
       if (!opts.dryRun) {
@@ -624,6 +706,7 @@ async function stageAndFinishGlobalEvolution(context: GlobalRun, work: GlobalWor
           scorecard,
           proposal,
           lint,
+          reviewWindow,
           note: "Proposed pack changes failed deterministic lint hard gate and were safely discarded. " + lintRepairNote,
           runnerUsed,
           usedFallback,
@@ -644,18 +727,123 @@ async function stageAndFinishGlobalEvolution(context: GlobalRun, work: GlobalWor
       };
     }
 
-    // Independent adversarial reviewer gate — only AFTER staging passes lint.
-    const reviewerOutcome = await runReviewerGate(config, () => buildReviewerPrompt({
-      proposal,
-      currentCore: coreMarkdown,
-      stagedCore: fs.readFileSync(path.join(stagingPack, "CORE.md"), "utf8"),
-      stagedManifest: readManifest(stagingPack),
-      scorecard,
-      incidents,
-      candidates: gated.candidates,
-      redactOpts: { homeDir: paths.homeDir, denylistPatterns: getGlobalDenylistPatterns(config) },
-    }), { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths),
-      propagateInvocationFailure: opts.propagateInvocationFailure });
+    // Independent adversarial reviewer gate with bounded revision rounds.
+    const redactOpts = { homeDir: paths.homeDir, denylistPatterns: getGlobalDenylistPatterns(config) };
+    let reviewerOutcome: ReviewerFeedback | null = null;
+    let prevBlockingKey: string | undefined;
+    let stopReasonNote = "";
+
+    for (let reviewRepairRound = 0; ; reviewRepairRound++) {
+      reviewerOutcome = await runReviewerGate(config, () => buildReviewerPrompt({
+        proposal,
+        currentCore: coreMarkdown,
+        stagedCore: fs.readFileSync(path.join(stagingPack, "CORE.md"), "utf8"),
+        stagedManifest: readManifest(stagingPack),
+        scorecard,
+        incidents,
+        candidates: currentCandidates,
+        redactOpts,
+      }), { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths),
+        propagateInvocationFailure: opts.propagateInvocationFailure });
+      if (!reviewerOutcome || reviewerOutcome.approved) break;
+
+      const currentBlockingKey = blockingIssuesKey(reviewerOutcome);
+      if (isReviewerSystemFailure(reviewerOutcome)) break;
+      if (reviewRepairRound >= MAX_REVIEWER_REPAIR_ROUNDS) break;
+      if (prevBlockingKey !== undefined && currentBlockingKey === prevBlockingKey) {
+        stopReasonNote = " Repeated identical reviewer blocking issues; stopped revision early.";
+        break;
+      }
+      prevBlockingKey = currentBlockingKey;
+
+      let revisedRaw: EvolutionProposal;
+      try {
+        const revision = await runReviewerRepair(config.runner, {
+          mode: opts.mode,
+          date: dateStr,
+          scope: "global",
+          originalProposal: proposal,
+          reviewerFeedback: reviewerOutcome,
+          coreMarkdown,
+          manifest,
+          incidents,
+          candidates: currentCandidates,
+          redactOpts,
+        }, { paths, mockHandler: opts.mockHandler, beforeInvoke: () => assertEvolutionEnabled(config, paths) });
+        revisedRaw = revision.parsed ?? parseEvolutionProposal(revision.output);
+        usedFallback ||= revision.usedFallback;
+        runnerUsed = revision.runnerUsed;
+      } catch (error) {
+        if (opts.propagateInvocationFailure && !isInvalidRunnerOutput(error)) throw error;
+        stopReasonNote = " Reviewer revision could not produce a valid proposal.";
+        break;
+      }
+
+      // Re-run deterministic promotion gate without re-counting the same incidents in candidates.
+      const reGated = gateNewPrinciples(revisedRaw, incidents, currentCandidates, crossProjectSignals, dateStr, {
+        existingPrinciples: manifest.principles,
+        verdicts: scorecard.verdicts,
+        promotionBlockedReason: evidenceNote,
+      });
+      currentCandidates = reGated.candidates;
+      if (!opts.dryRun) {
+        withFileLockSync(paths.lockFile, () => saveCandidates(paths.candidatesFile, currentCandidates));
+        persistHardenSuggestions(paths, scorecard, reGated.proposal);
+      }
+      proposal = reGated.proposal;
+      gateDetails = {
+        ...(reGated.gatedDowngrades.length ? { gatedDowngrades: reGated.gatedDowngrades } : {}),
+        ...(evidenceNote ? { failedSources } : {}),
+      };
+
+      if (proposal.bumpLevel === "none" || (!proposal.principleChanges.length && !proposal.skillUpdates.length)) {
+        return finishWithoutGlobalEdits(context, {
+          ...proposed,
+          proposal,
+          gateDetails,
+          runnerUsed,
+          usedFallback,
+        });
+      }
+
+      staged = await runLintGate(path.join(stagingRoot, `review-repair-${reviewRepairRound + 1}`), proposal);
+      proposal = staged.proposal;
+      stagingPack = staged.stagingPack;
+      nextVersion = staged.nextVersion;
+      lint = staged.lint;
+      lintRepairNote = staged.lintRepairNote;
+
+      if (!lint.ok) {
+        if (!opts.dryRun) {
+          writeRetroReport(retroPath, {
+            date: dateStr,
+            mode: opts.mode,
+            action: "lint_rejected",
+            scorecard,
+            proposal,
+            lint,
+            reviewWindow,
+            note: "Revised proposal after reviewer feedback failed deterministic lint hard gate. " + lintRepairNote,
+            runnerUsed,
+            usedFallback,
+            hardenSuggestions: mergeHardenSuggestions(scorecard, proposal),
+          });
+        }
+        return {
+          action: "lint_rejected",
+          status: "lint_rejected",
+          date: dateStr,
+          scorecard,
+          lint,
+          retroPath,
+          proposal,
+          ...gateDetails,
+          usedFallback,
+          runnerUsed,
+        };
+      }
+    }
+
     if (reviewerOutcome && !reviewerOutcome.approved) {
       if (!opts.dryRun) {
         writeRetroReport(retroPath, {
@@ -665,7 +853,8 @@ async function stageAndFinishGlobalEvolution(context: GlobalRun, work: GlobalWor
           scorecard,
           proposal,
           lint,
-          note: `Independent reviewer rejected v${nextVersion}: ${reviewerOutcome.blockingIssues.join("; ")}. Live pack unchanged.`,
+          reviewWindow,
+          note: `Independent reviewer rejected v${nextVersion}: ${reviewerOutcome.blockingIssues.join("; ")}. Live pack unchanged.${stopReasonNote}`,
           runnerUsed,
           usedFallback,
           reviewerOutcome,
@@ -710,7 +899,7 @@ interface VerifiedGlobalProposal {
 }
 
 function queueGlobalReview(context: GlobalRun, verified: VerifiedGlobalProposal, baseVersion: string): EvolveResult {
-  const { config, paths, opts, packDir, dateStr, assertCurrentBase, retroPath, scorecard, evidenceNote, failedSources } = context;
+  const { config, paths, opts, packDir, dateStr, assertCurrentBase, retroPath, scorecard, evidenceNote, failedSources, reviewWindow } = context;
   const { proposal, runnerUsed, usedFallback, stagingPack, nextVersion, lint, lintRepairNote, reviewerOutcome, gateDetails } = verified;
 
   let reviewArtifactPath: string | null = null;
@@ -743,6 +932,7 @@ function queueGlobalReview(context: GlobalRun, verified: VerifiedGlobalProposal,
       scorecard,
       proposal,
       lint,
+      reviewWindow,
       note: `Staged v${nextVersion} passed lint${reviewerOutcome ? " and independent review" : ""}. ${evidenceNote ?? (opts.deferAutomaticPublication ? "Scoped evidence did not permit automatic publication." : 'publish.mode="review" paused auto-publish.')} Review branch: ${reviewBranch ?? "(none — repo has no commits)"}; artifact: ${reviewArtifactPath}. ${lintRepairNote}`,
       runnerUsed,
       usedFallback,
@@ -771,7 +961,7 @@ function queueGlobalReview(context: GlobalRun, verified: VerifiedGlobalProposal,
 }
 
 async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGlobalProposal, baseVersion: string): Promise<EvolveResult> {
-  const { config, paths, opts, packDir, dateStr, assertCurrentBase, retroPath, scorecard } = context;
+  const { config, paths, opts, packDir, dateStr, assertCurrentBase, retroPath, scorecard, reviewWindow } = context;
   const { proposal, runnerUsed, usedFallback, stagingPack, nextVersion, lintRepairNote, reviewerOutcome, gateDetails } = verified;
 
   // Keep publish, deployment, and compensation serialized against pulls and review applies.
@@ -879,6 +1069,7 @@ async function publishGlobalProposal(context: GlobalRun, verified: VerifiedGloba
       scorecard,
       proposal,
       lint: pub.lint,
+      reviewWindow,
       note: `Published ${pub.tag} and synced across enabled targets. ${lintRepairNote}`,
       runnerUsed,
       usedFallback,

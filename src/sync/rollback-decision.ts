@@ -25,7 +25,7 @@ async function decide(config: EvolverConfig, paths: EvolverPaths, overlap: Inver
   for (const runner of [config.runner.primary, config.runner.fallback, config.runner.reviewer]) {
     if (!runner || !supportsRuleDecisions(runner)) continue;
     try {
-      const output = parseRunnerObject(await invokeRunner(runner, prompt, { ...runnerOpts, proxy: runnerOpts?.proxy ?? config.runner.proxy, paths, ruleDecision: true }));
+      const output = parseRunnerObject(await invokeRunner(runner, prompt, { ...runnerOpts, paths, ruleDecision: true }));
       if (Object.keys(output).length === 1 && (output.choice === "keep" || output.choice === "undo")) return output.choice;
     } catch { /* Underlying CLI logs retain only structured, redacted diagnostics. */ }
   }

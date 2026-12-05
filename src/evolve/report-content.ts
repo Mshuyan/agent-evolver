@@ -128,10 +128,13 @@ export function renderEvolutionReport(run: ReportRun): ReportContent {
   const outcomes = results.map(resultOutcome);
   const failed = results.find((result) => resultOutcome(result) === "failed");
   const failedUnit = run.units?.find((unit) => unit.status === "failed");
-  const failure = run.failure ?? (failed ? failureFromResult(failed) : failedUnit?.status === "failed"
+  const baseFailure = run.failure ?? (failed ? failureFromResult(failed) : failedUnit?.status === "failed"
     ? { reason: unitFailures[failedUnit.failure], autoHandling: "已记录各单元结果；独立单元继续执行。" }
     : run.scopedStatus && run.scopedStatus !== "ok"
       ? { reason: "发布未通过", autoHandling: "未确认远端发布成功。" } : undefined);
+  const failure = baseFailure && run.mode === "weekly" && !baseFailure.optionalHint
+    ? { ...baseFailure, optionalHint: "可展开下方技术细节排查原因；排查后可主动重新运行周度进化，或等待下次定时任务自动执行。" }
+    : baseFailure;
   const outcome = failure ? "failed" : (["rolled_back", "review_pending", "published"] as const)
     .find((candidate) => outcomes.includes(candidate)) ?? "no_change";
   const pending = outcomes.filter((candidate) => candidate === "review_pending").length;
@@ -172,12 +175,22 @@ export function renderEvolutionReport(run: ReportRun): ReportContent {
   });
   section("这次改了什么", [...new Set(changes)].slice(0, 5));
   const named = [...(run.global ? [{ projectName: "全局", result: run.global }] : []), ...run.projects];
+  const windowTime = new Intl.DateTimeFormat("zh-CN", { timeZone: run.timezone, dateStyle: "short", timeStyle: "short", hourCycle: "h23" });
+  const formatWindowBound = (iso: string) => {
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? windowTime.format(new Date(ms)) : iso;
+  };
   section("依据", named.map(({ projectName, result }) => {
     const counts = Object.entries(result.scorecard.positiveEfficacy.mistakeClassCounts)
       .filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1]).slice(0, 3);
+    const windowText = result.reviewWindow
+      ? "，复盘时段 " + text(formatWindowBound(result.reviewWindow.from) + " 至 " + formatWindowBound(result.reviewWindow.to)) +
+        (result.reviewWindow.truncated ? "（已按 30 天上限截断）" : "")
+      : "";
     return (named.length > 1 || !run.global ? text(projectName) + "：" : "") +
       "扫描 " + result.scorecard.totalSessionsScanned + " 个会话" +
       (result.newIncidents === undefined ? "" : "，新增 " + result.newIncidents + " 个失误") +
+      windowText +
       (counts.length ? "。观察期内常见类别：" + counts.map(([key, count]) => text(key, 80) + "（" + count + "）").join("、") : "。");
   }));
   section("上一版效果", named.flatMap(({ projectName, result }) => {

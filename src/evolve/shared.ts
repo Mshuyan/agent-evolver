@@ -1,6 +1,49 @@
-import type { EvolutionProposal, HardenSuggestion, VersionScorecard } from "../types.js";
+import type { EvolutionProposal, HardenSuggestion, ReviewerFeedback, VersionScorecard } from "../types.js";
 import { readJson, writeJsonAtomic } from "../utils/fs.js";
 import { mistakeClassKey } from "./candidates.js";
+
+export const MAX_REVIEWER_REPAIR_ROUNDS = 2;
+
+const SYSTEM_REVIEWER_FAILURES = new Set([
+  "Reviewer invocation failed",
+  "Reviewer response validation failed",
+]);
+
+export function isReviewerSystemFailure(outcome: ReviewerFeedback): boolean {
+  return outcome.blockingIssues.length === 1 && SYSTEM_REVIEWER_FAILURES.has(outcome.blockingIssues[0] ?? "");
+}
+
+export function blockingIssuesKey(outcome: ReviewerFeedback): string {
+  return JSON.stringify(
+    outcome.blockingIssues.map((issue) => issue.trim().toLowerCase()).filter(Boolean).sort(),
+  );
+}
+
+const DAILY_WATERMARK_SUCCESS_ACTIONS = new Set([
+  "published",
+  "review_pending",
+  "no_change",
+  "no_incidents",
+  "rolled_back",
+]);
+
+export function shouldAdvanceDailyWatermark(opts: {
+  mode: "daily" | "weekly";
+  dryRun?: boolean;
+  explicitDate?: string;
+  action: string;
+  publicationFailed?: boolean;
+  rollbackRedeployed?: boolean;
+}): boolean {
+  return (
+    opts.mode === "daily" &&
+    !opts.dryRun &&
+    !opts.explicitDate &&
+    !opts.publicationFailed &&
+    opts.rollbackRedeployed !== false &&
+    DAILY_WATERMARK_SUCCESS_ACTIONS.has(opts.action)
+  );
+}
 
 type HardenScope = "global" | "project";
 

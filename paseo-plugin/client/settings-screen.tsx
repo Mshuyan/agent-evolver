@@ -103,6 +103,6 @@ function ControlPlane({ theme, host, layout }: PluginSurfaceProps) {
     <SyncRoleDialogs roles={roles} theme={theme} />
     {report && supportsReports(status.data?.coreVersion) &&
       <ReportModal key={report.id} host={host.id} id={report.id} sourceHost={report.host}
-        currentHostname={status.data?.hostname} close={() => setReport(null)} theme={theme} />}
+        currentHostname={status.data?.hostname} canRetry={cliReady && !lifecycleBusy} close={() => setReport(null)} theme={theme} />}
   </View>;
 }
