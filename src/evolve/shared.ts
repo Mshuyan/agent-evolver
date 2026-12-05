@@ -27,6 +27,10 @@ const DAILY_WATERMARK_SUCCESS_ACTIONS = new Set([
   "rolled_back",
 ]);
 
+export function isDailyWatermarkSuccessAction(action: unknown): boolean {
+  return typeof action === "string" && DAILY_WATERMARK_SUCCESS_ACTIONS.has(action);
+}
+
 export function shouldAdvanceDailyWatermark(opts: {
   mode: "daily" | "weekly";
   dryRun?: boolean;

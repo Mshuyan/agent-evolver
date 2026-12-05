@@ -5,6 +5,7 @@ import { readJson, readJsonl, writeJsonAtomic } from "../utils/fs.js";
 import { withFileLockSync } from "../utils/lock.js";
 import { addDaysToDateString, formatDateInTimezone } from "../utils/time.js";
 import { uniqueIncidents } from "./eval.js";
+import { isDailyWatermarkSuccessAction } from "./shared.js";
 
 const MS_PER_DAY = 24 * 3600 * 1000;
 export const MAX_DAILY_LOOKBACK_DAYS = 30;
@@ -25,7 +26,12 @@ export interface DailyReviewWindow {
   to: string;
   fromMs: number;
   toMs: number;
-  source: "watermark" | "fallback_2d" | "explicit_date";
+  /**
+   * watermark: persisted evolve-state; run_log: no state yet, bootstrapped from
+   * the last successful daily run in runs.jsonl (e.g. first run after upgrade);
+   * fallback_2d: no history at all; explicit_date: historical --date replay.
+   */
+  source: "watermark" | "run_log" | "fallback_2d" | "explicit_date";
   truncatedToMaxDays: boolean;
 }
 
@@ -61,6 +67,8 @@ export function resolveDailyReviewWindow(opts: {
   nowMs: number;
   timezone: string;
   explicitDate?: string;
+  /** Lazily consulted only when no watermark has been persisted yet. */
+  bootstrapFromMs?: () => number | undefined;
 }): DailyReviewWindow {
   const toIso = new Date(opts.nowMs).toISOString();
   if (opts.explicitDate) {
@@ -77,7 +85,9 @@ export function resolveDailyReviewWindow(opts: {
   }
 
   const state = loadEvolveState(opts.stateFile);
-  const lastMs = state.lastSuccessfulDailyAt ? Date.parse(state.lastSuccessfulDailyAt) : NaN;
+  const watermarkMs = state.lastSuccessfulDailyAt ? Date.parse(state.lastSuccessfulDailyAt) : NaN;
+  const bootstrapMs = Number.isFinite(watermarkMs) ? NaN : opts.bootstrapFromMs?.() ?? NaN;
+  const lastMs = Number.isFinite(watermarkMs) ? watermarkMs : bootstrapMs;
   if (Number.isFinite(lastMs) && lastMs < opts.nowMs) {
     const minFromMs = opts.nowMs - MAX_DAILY_LOOKBACK_DAYS * MS_PER_DAY;
     const truncatedToMaxDays = lastMs < minFromMs;
@@ -87,7 +97,7 @@ export function resolveDailyReviewWindow(opts: {
       to: toIso,
       fromMs,
       toMs: opts.nowMs,
-      source: "watermark",
+      source: Number.isFinite(watermarkMs) ? "watermark" : "run_log",
       truncatedToMaxDays,
     };
   }
@@ -101,6 +111,50 @@ export function resolveDailyReviewWindow(opts: {
     source: "fallback_2d",
     truncatedToMaxDays: false,
   };
+}
+
+/** Daily windows other than an explicit --date replay select incidents by recorded time. */
+export function usesRecordedTimeWindow(window: DailyReviewWindow | undefined): window is DailyReviewWindow {
+  return window !== undefined && window.source !== "explicit_date";
+}
+
+export type RunLogUnitTarget = { unit: "global" } | { unit: "project"; projectId: string };
+
+/**
+ * Start time of the most recent successful daily evolution for one unit, read
+ * from runs.jsonl. Used once to seed the watermark so that nights which failed
+ * before evolve-state.json existed are still reviewed. Start time (not finish)
+ * is used deliberately: re-reviewing a few incidents is harmless (candidates
+ * dedupe by session), skipping them is not.
+ */
+export function lastSuccessfulDailyStartFromRunLog(runsLogFile: string, target: RunLogUnitTarget): number | undefined {
+  let text: string;
+  try { text = fs.readFileSync(runsLogFile, "utf8"); } catch { return undefined; }
+  let best: number | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let entry: Record<string, unknown>;
+    try { entry = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+    if (!entry || entry.command !== "evolve" || entry.action !== "daily") continue;
+    const details = entry.details && typeof entry.details === "object" ? entry.details as Record<string, unknown> : undefined;
+    if (details?.explicitDate === true) continue;
+    let succeeded = false;
+    if (Array.isArray(details?.units)) {
+      succeeded = details.units.some((raw) => {
+        const unit = raw as Record<string, unknown> | null;
+        if (!unit || unit.unit !== target.unit || unit.status !== "completed") return false;
+        if (target.unit === "project" && unit.projectId !== target.projectId) return false;
+        return isDailyWatermarkSuccessAction(unit.action);
+      });
+    } else if (target.unit === "global" && entry.scope === "global" && entry.status !== "error") {
+      // Legacy single-scope global run: summary is "Evolution: <action>".
+      const match = typeof entry.summary === "string" ? /^Evolution: ([a-z_]+)/.exec(entry.summary) : null;
+      succeeded = Boolean(match && isDailyWatermarkSuccessAction(match[1]));
+    }
+    const startedMs = typeof entry.startedAt === "string" ? Date.parse(entry.startedAt) : NaN;
+    if (succeeded && Number.isFinite(startedMs) && (best === undefined || startedMs > best)) best = startedMs;
+  }
+  return best;
 }
 
 function incidentRecordedMs(incident: RedactedIncident): number {
@@ -147,7 +201,7 @@ export function collectionCutoffMs(
 }
 
 export function toReviewWindowSummary(window: DailyReviewWindow | undefined): ReviewWindowSummary | undefined {
-  if (!window || window.source !== "watermark") return undefined;
+  if (!window || (window.source !== "watermark" && window.source !== "run_log")) return undefined;
   return {
     from: window.from,
     to: window.to,

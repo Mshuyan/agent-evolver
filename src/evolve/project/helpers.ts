@@ -17,7 +17,7 @@ import { copyDirAtomic, readJson, writeFileAtomic, writeJsonAtomic } from "../..
 import { addDaysToDateString, formatDateInTimezone } from "../../utils/time.js";
 import { incidentMatchesClass, linkFindingIncidents, loadCandidates, mistakeClassKey as classKey, saveCandidates } from "../candidates.js";
 import { loadRecentIncidents, loadRecentRetros, loadRecentScorecards, uniqueIncidents } from "../eval.js";
-import { loadIncidentsInWindow, type DailyReviewWindow } from "../evolve-state.js";
+import { loadIncidentsInWindow, usesRecordedTimeWindow, type DailyReviewWindow } from "../evolve-state.js";
 
 export function optionalManifest(project: ProjectEvolutionEntry): ProjectPackManifest | null {
   const { manifestFile } = resolveProjectRepoPaths(project.rootPath);
@@ -95,7 +95,7 @@ export function readProjectWork(
 ) {
   const lookback = mode === "weekly" ? 7 : 2;
   const from = addDaysToDateString(date, -(lookback - 1));
-  const useWatermark = mode === "daily" && dailyWindow?.source === "watermark";
+  const useWatermark = mode === "daily" && usesRecordedTimeWindow(dailyWindow);
   const loaded = useWatermark
     ? loadIncidentsInWindow(privatePaths.incidentsDir, dailyWindow.fromMs, dailyWindow.toMs, timezone)
     : loadRecentIncidents(privatePaths.incidentsDir, lookback, date, timezone);

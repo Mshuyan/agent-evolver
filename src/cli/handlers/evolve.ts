@@ -126,6 +126,8 @@ async function executeEvolve({ flags, config, globalVersion, logRun, paths }: Cl
   const result = await logRun("evolve", {
     disabled: options.dryRun, runtime: true, action: modeRaw, scope: effectiveScope, version,
   }, async (log) => {
+    // Lets the daily-watermark bootstrap ignore historical --date replays.
+    if (date) log.details = { explicitDate: true };
     if (effectiveScope === "global" && !projectDir) {
       const res = await runEvolve(config, paths, options);
       report.global = res;
@@ -145,7 +147,7 @@ async function executeEvolve({ flags, config, globalVersion, logRun, paths }: Cl
     const units: NonNullable<ReportRun["units"]> = [];
     report.units = units;
     const recordedUnits: Array<Record<string, unknown>> = [];
-    log.details = { units: recordedUnits };
+    log.details = { ...(date ? { explicitDate: true } : {}), units: recordedUnits };
     const res = await runScopedEvolve(config, paths, { ...options, scope: effectiveScope, projectDir,
       onProjectResult: (project) => report.projects.push(project),
       onUnitResult: (unit) => {

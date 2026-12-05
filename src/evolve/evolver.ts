@@ -49,8 +49,10 @@ import { assertCleanPackRepo, assertCompleteSync, assertSeparateGlobalPack, pubL
 import {
   advanceLastSuccessfulDailyAt,
   collectionCutoffMs,
+  lastSuccessfulDailyStartFromRunLog,
   loadIncidentsInWindow,
   resolveDailyReviewWindow,
+  usesRecordedTimeWindow,
   toReviewWindowSummary,
 } from "./evolve-state.js";
 import { collectCrossProjectSignals, ProjectEvolutionFailure, runProjectEvolve, type ProjectEvolveResult } from "./project-evolver.js";
@@ -363,6 +365,7 @@ function evaluateGlobalRun(
         nowMs: windowEndMs,
         timezone: config.schedule.timezone,
         explicitDate: hasExplicitDate ? dateStr : undefined,
+        bootstrapFromMs: () => lastSuccessfulDailyStartFromRunLog(paths.runsLogFile, { unit: "global" }),
       })
     : undefined;
   const reviewWindow = toReviewWindowSummary(dailyWindow);
@@ -482,7 +485,7 @@ function readGlobalWork(context: GlobalRun, collectSummary: CollectSummary) {
   const { config, paths, opts, dateStr, scorecard, dailyWindow } = context;
   const incidents = opts.dryRun
     ? collectSummary.incidents
-    : opts.mode === "daily" && dailyWindow?.source === "watermark"
+    : opts.mode === "daily" && usesRecordedTimeWindow(dailyWindow)
       ? loadIncidentsInWindow(paths.incidentsDir, dailyWindow.fromMs, dailyWindow.toMs, config.schedule.timezone)
           .filter((inc) => inc.scope !== "project")
       : loadRecentIncidents(paths.incidentsDir, opts.mode === "weekly" ? 7 : 2, dateStr);

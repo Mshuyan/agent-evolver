@@ -83,6 +83,7 @@ import {
   advanceLastSuccessfulDailyAt,
   collectionCutoffMs,
   resolveDailyReviewWindow,
+  lastSuccessfulDailyStartFromRunLog,
   toReviewWindowSummary,
 } from "./evolve-state.js";
 import { optionalManifest, persistProjectFindings, readProjectWork, stageProjectProposal } from "./project/helpers.js";
@@ -385,6 +386,7 @@ async function runProjectEvolveInner(
         nowMs: windowEndMs,
         timezone,
         explicitDate: hasExplicitDate ? date : undefined,
+        bootstrapFromMs: () => lastSuccessfulDailyStartFromRunLog(paths.runsLogFile, { unit: "project", projectId: project.id }),
       })
     : undefined;
   const reviewWindow = toReviewWindowSummary(dailyWindow);
