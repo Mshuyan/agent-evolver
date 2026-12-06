@@ -40,6 +40,7 @@ import {
 } from "./prompts.js";
 import {
   isInvalidRunnerOutput,
+  lintRepairFailureNote,
   runLintRepair,
   runReviewerGate,
   runReviewerRepair,
@@ -689,8 +690,7 @@ async function stageAndFinishGlobalEvolution(context: GlobalRun, work: GlobalWor
           runnerUsed = repair.runnerUsed;
           note = "Lint repair " + (currentLint.ok ? "passed" : "failed") + " after: " + firstIssues;
         } catch (error) {
-          if (opts.propagateInvocationFailure && !isInvalidRunnerOutput(error)) throw error;
-          note = "Lint repair could not produce a valid staged proposal after: " + firstIssues;
+          note = lintRepairFailureNote(error, firstIssues, opts.propagateInvocationFailure);
         }
       }
       return { stagingPack: currentDir, nextVersion: version, lint: currentLint, proposal: currentProposal, lintRepairNote: note };

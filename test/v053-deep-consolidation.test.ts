@@ -251,8 +251,11 @@ test("review and lint-repair prompts budget oversized input while preserving the
   assert.match(review, /blockingIssues/);
   assert.match(projectReview, /"id":"review-important"/);
   assert.match(projectReview, /"mistakeClass":"case-0"/);
-  assert.match(repair, /仅返回完整合法 JSON 提案/);
-  for (const key of ["Lint issues", "Original proposal", "Current manifest"]) {
+  assert.match(repair, /字段仅限 principleChanges、skillUpdates、changelogBullets/);
+  // Only context is budgeted; the editable part is sent intact and summaries are not sent at all.
+  const editableLine = repair.split("\n").indexOf("## Editable proposal") + 1;
+  assert.deepEqual(JSON.parse(repair.split("\n")[editableLine]!), { principleChanges: change.principleChanges, skillUpdates: [] });
+  for (const key of ["Lint issues", "Editable proposal", "Current manifest"]) {
     const line = repair.split("\n").findIndex((item) => item === "## " + key);
     assert.ok(line >= 0);
     assert.doesNotThrow(() => JSON.parse(repair.split("\n")[line + 1]!));

@@ -8,7 +8,7 @@ import type { EvolverConfig, ReviewerFeedback, RunnerSpec } from "../types.js";
 import { execCliSync } from "../utils/proc.js";
 import { isQuotaExhaustedText, isQuotaRunnerError, markQuotaRunnerError, runnerProcessError } from "./runner-diagnostics.js";
 import { DEFAULT_QUOTA_RETRY_DELAY_MS, pokeAntigravityAccounts } from "./quota-retry.js";
-import { acceptLintRepair, buildLintRepairPrompt, buildReviewerRepairPrompt, parseEvolutionProposal, parseReviewerFeedback, type LintRepairContext, type ReviewerRepairContext } from "./prompts.js";
+import { acceptLintRepair, buildLintRepairPrompt, buildReviewerRepairPrompt, LintRepairPromptError, parseEvolutionProposal, parseLintRepairPatch, parseReviewerFeedback, selectLintRepairTargets, type LintRepairContext, type ReviewerRepairContext } from "./prompts.js";
 
 export interface RunnerExecutionOptions {
   mockHandler?: (prompt: string) => string;
@@ -452,8 +452,31 @@ export async function runLintRepair(
 ) {
   return runWithOptionalFallback(runner, buildLintRepairPrompt(context), {
     ...opts,
-    parseAndValidate: (raw) => acceptLintRepair(context.originalProposal, parseEvolutionProposal(raw)),
+    parseAndValidate: (raw) => acceptLintRepair(context.originalProposal, parseLintRepairPatch(raw),
+      selectLintRepairTargets(context.originalProposal, context.lintIssues)),
   });
+}
+
+// Messages raised by our own validators; they never embed runner output.
+const SAFE_LINT_REPAIR_ERRORS = [
+  /^Invalid proposal [A-Za-z0-9]+$/,
+  /^Lint repair (?:changed the proposal's (?:operation scope or principle order|skill update scope)|editable proposal exceeds the prompt budget)$/,
+  /^Runner response (?:must be a JSON object|is missing a recognized proposal field)$/,
+  /^Could not locate JSON object in runner response$/,
+];
+
+/**
+ * Retro note for a lint repair that produced no usable proposal. Runner and
+ * JSON errors can echo prompt or model text, so only our own validation
+ * messages are surfaced verbatim; everything else is reduced to a category.
+ * Rethrows runner invocation failures when the caller propagates them.
+ */
+export function lintRepairFailureNote(error: unknown, firstIssues: string, propagateInvocationFailure?: boolean): string {
+  if (propagateInvocationFailure && !isInvalidRunnerOutput(error) && !(error instanceof LintRepairPromptError)) throw error;
+  const reason = error instanceof SyntaxError ? "runner output was not valid JSON"
+    : error instanceof Error && SAFE_LINT_REPAIR_ERRORS.some((pattern) => pattern.test(error.message)) ? error.message
+    : isInvalidRunnerOutput(error) ? "runner output failed validation" : "runner invocation failed";
+  return "Lint repair could not produce a valid staged proposal after: " + firstIssues + " (reason: " + reason + ")";
 }
 
 /** Revise a proposal after independent reviewer rejection. */

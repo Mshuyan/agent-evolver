@@ -13,6 +13,10 @@ import type {
 } from "../types.js";
 import { INTERNAL_EVOLVER_MARKER } from "../collect/normalize.js";
 import { redactText, type RedactOptions } from "../collect/redactor.js";
+import { HARD_MAX_PRINCIPLE_CHINESE_CHARS } from "../pack/lint.js";
+
+/** Writing target that leaves room below the per-principle hard ceiling. */
+export const RECOMMENDED_PRINCIPLE_CHINESE_CHARS = 120;
 
 export interface PromptContext {
   mode: "daily" | "weekly";
@@ -394,7 +398,7 @@ ${data.text(windowNote)}
 
 ## 严格隐私与质量红线
 1. 绝对禁止在输出的方法论原则或 Skill 中出现任何具体项目名、公司名、仓库路径、本地主机名、账号、密钥或特定技术栈专有名词；必须抽象为通用工程/认知原则。
-2. 核心宪章 CORE.md 预算硬上限：中文字符 <= ${ctx.manifest.coreBudget.maxChineseChars} 字，原则总数 <= ${ctx.manifest.coreBudget.maxPrinciples} 条，每条必须包含 触发/动作/反模式/自检。
+2. 核心宪章 CORE.md 预算硬上限：中文字符 <= ${ctx.manifest.coreBudget.maxChineseChars} 字，原则总数 <= ${ctx.manifest.coreBudget.maxPrinciples} 条，每条必须包含 触发/动作/反模式/自检；单条原则正文（不含标题）中文字符 <= ${HARD_MAX_PRINCIPLE_CHINESE_CHARS} 字，撰写时控制在 ${RECOMMENDED_PRINCIPLE_CHINESE_CHARS} 字以内留出余量。
 3. 技能 SKILL.md 只允许扩展或优化操作步骤，不得修改标准 name/description 规范。
 4. 晋升门槛由代码确定性强制：normal 失误必须有 >= 2 个独立 session 复现，high 严重度允许 >= 1 个独立 session；不满足门槛的 promote_principle 提案会被自动驳回为孵化观察。
 ${data.text(weeklyContext)}
@@ -532,15 +536,12 @@ function normalizeSelfCritique(
   };
 }
 
-export function parseEvolutionProposal(rawOutput: string): EvolutionProposal {
-  const obj = parseRunnerObject(rawOutput);
-  if (!["bumpLevel", "principleChanges", "l0ToL3Findings", "skillUpdates"].some((field) => Object.hasOwn(obj, field))) {
-    throw new Error("Runner response is missing a recognized proposal field");
-  }
-  if (obj.bumpLevel !== undefined && obj.bumpLevel !== "none" && obj.bumpLevel !== "patch" && obj.bumpLevel !== "minor") {
-    throw new Error("Invalid proposal bumpLevel");
-  }
-  const validateItems = (key: string, validate: (item: Record<string, unknown>) => boolean) => {
+type ProposalListKey = "l0ToL3Findings" | "principleChanges" | "skillUpdates" | "hardenSuggestions";
+
+/** Shape checks shared by full proposals and narrower lint-repair patches. */
+function validateProposalLists(obj: Record<string, unknown>, keys: readonly ProposalListKey[]): void {
+  const validateItems = (key: ProposalListKey, validate: (item: Record<string, unknown>) => boolean) => {
+    if (!keys.includes(key)) return;
     const list = obj[key];
     if (list !== undefined && (!Array.isArray(list) || list.some((item) => !isJsonObject(item) || !validate(item)))) {
       throw new Error(`Invalid proposal ${key}`);
@@ -568,10 +569,21 @@ export function parseEvolutionProposal(rawOutput: string): EvolutionProposal {
     ["title", "targetMistakeClass", "description"].every((key) => nonEmpty(item[key])) &&
     (item.mechanism === "hook" || item.mechanism === "lint" || item.mechanism === "script" || item.mechanism === "ci") &&
     (item.relatedPrincipleId === undefined || nonEmpty(item.relatedPrincipleId)));
+  if (obj.changelogBullets !== undefined && !isStringList(obj.changelogBullets)) throw new Error("Invalid proposal changelogBullets");
+}
+
+export function parseEvolutionProposal(rawOutput: string): EvolutionProposal {
+  const obj = parseRunnerObject(rawOutput);
+  if (!["bumpLevel", "principleChanges", "l0ToL3Findings", "skillUpdates"].some((field) => Object.hasOwn(obj, field))) {
+    throw new Error("Runner response is missing a recognized proposal field");
+  }
+  if (obj.bumpLevel !== undefined && obj.bumpLevel !== "none" && obj.bumpLevel !== "patch" && obj.bumpLevel !== "minor") {
+    throw new Error("Invalid proposal bumpLevel");
+  }
+  validateProposalLists(obj, ["l0ToL3Findings", "principleChanges", "skillUpdates", "hardenSuggestions"]);
   if (obj.analysisSummary !== undefined && typeof obj.analysisSummary !== "string") {
     throw new Error("Invalid proposal analysisSummary");
   }
-  if (obj.changelogBullets !== undefined && !isStringList(obj.changelogBullets)) throw new Error("Invalid proposal changelogBullets");
   const parsed = obj as Partial<EvolutionProposal>;
 
   return {
@@ -601,35 +613,126 @@ export interface LintRepairContext {
   manifest: PackManifest | ProjectPackManifest;
 }
 
-export function buildLintRepairPrompt(ctx: LintRepairContext): string {
-  return buildBudgetedPrompt((data) => [
-    "# Lint repair — " + ctx.mode + " / " + data.text(ctx.date) + "\n" + INTERNAL_EVOLVER_MARKER,
-    "仅修正下列 lint 问题。压缩超预算卡片、移除泄露词、替换冗长小节、补齐 触发/动作/反模式/自检。保留变更对象、操作、证据与版本意图，不添加无关变更。仅返回完整合法 JSON 提案。",
-    "## Lint issues\n" + data.json(ctx.lintIssues),
-    "## Original proposal\n" + data.json(ctx.originalProposal),
-    "## Current CORE.md\n" + data.text(ctx.coreMarkdown),
-    "## Current manifest\n" + data.json(ctx.manifest),
-  ].join("\n\n"));
+/**
+ * The only proposal parts a lint repair may rewrite. Evidence
+ * (l0ToL3Findings), hardening suggestions, bump level and summaries are never
+ * sent back to the model, so prompt clipping can no longer corrupt them.
+ */
+export interface LintRepairPatch {
+  principleChanges?: EvolutionProposal["principleChanges"];
+  /** Only the skill updates the repair rewrote; omitted ones stay unchanged. */
+  skillUpdates?: EvolutionProposal["skillUpdates"];
+  changelogBullets?: string[];
 }
 
-/** A lint repair cannot add operations or rewrite the evidence used by the promotion gate. */
-export function acceptLintRepair(original: EvolutionProposal, repaired: EvolutionProposal): EvolutionProposal {
+/** Raised before any runner call when the editable payload cannot be sent intact. */
+export class LintRepairPromptError extends Error {}
+
+const pathSegments = (file: string) => file.split(/[\\/]+/).filter(Boolean);
+
+/** Map error-level lint issues to the proposal parts that produced the failing files. */
+export function selectLintRepairTargets(
+  proposal: EvolutionProposal,
+  issues: LintResult["issues"],
+): { skillNames: string[]; changelog: boolean } {
+  const names = proposal.skillUpdates.map((item) => item.name);
+  const skills = new Set<string>();
+  let changelog = false;
+  let unmapped = false;
+  for (const issue of issues.filter((item) => item.severity === "error")) {
+    const segments = pathSegments(issue.file);
+    const base = segments.at(-1) ?? "";
+    if (base === "CHANGELOG.md") { changelog = true; continue; }
+    const owner = names.find((name) => segments.includes(name) || base.replace(/\.md$/i, "") === name);
+    if (owner) { skills.add(owner); continue; }
+    // CORE.md, project charters and manifest.json are rendered from principleChanges.
+    if (/\.json$/i.test(base) || segments.length === 1) continue;
+    unmapped = true;
+  }
+  return unmapped ? { skillNames: names, changelog: true } : { skillNames: names.filter((name) => skills.has(name)), changelog };
+}
+
+export function buildLintRepairPrompt(ctx: LintRepairContext): string {
+  const targets = selectLintRepairTargets(ctx.originalProposal, ctx.lintIssues);
+  const editable: LintRepairPatch = {
+    principleChanges: ctx.originalProposal.principleChanges,
+    skillUpdates: ctx.originalProposal.skillUpdates.filter((item) => targets.skillNames.includes(item.name)),
+    ...(targets.changelog ? { changelogBullets: ctx.originalProposal.changelogBullets } : {}),
+  };
+  const untouchedSkills = ctx.originalProposal.skillUpdates
+    .map((item) => item.name).filter((name) => !targets.skillNames.includes(name));
+  // Editable content is embedded verbatim: clipping it would make the model
+  // echo truncated text or drop required fields. Only context is budgeted.
+  const editableJson = JSON.stringify(editable);
+  try {
+    return buildBudgetedPrompt((data) => [
+      "# Lint repair — " + ctx.mode + " / " + data.text(ctx.date) + "\n" + INTERNAL_EVOLVER_MARKER,
+      "仅修正下列 lint 问题，所需内容均已在下方给出，不要读取本地文件或调用工具。",
+      "规则：\n" +
+        "1. 只返回一个 JSON 对象，字段仅限 principleChanges、skillUpdates、changelogBullets；其他字段一律忽略。\n" +
+        "2. principleChanges：必须按原顺序完整返回全部条目，不得增删条目或修改 id、action、targetMistakeClass、replacesIds；只改写导致问题的文本字段。\n" +
+        "3. skillUpdates：只返回你修改过的条目（name 必须来自“可编辑提案”），未返回的条目原样保留。\n" +
+        "4. changelogBullets：仅当“可编辑提案”中给出且需要修改时返回完整列表。\n" +
+        "5. 超预算时压缩到上限的 85% 以内留出余量（单条原则正文上限 " + HARD_MAX_PRINCIPLE_CHINESE_CHARS +
+        " 个中文字符，建议不超过 " + RECOMMENDED_PRINCIPLE_CHINESE_CHARS + " 字）；移除泄露词；补齐 触发/动作/反模式/自检。",
+      "## Lint issues\n" + data.json(ctx.lintIssues),
+      "## Editable proposal\n" + editableJson,
+      "## Unchanged skill updates (kept as-is, do not return)\n" + JSON.stringify(untouchedSkills),
+      "## Current CORE.md\n" + data.text(ctx.coreMarkdown),
+      "## Current manifest\n" + data.json(ctx.manifest),
+    ].join("\n\n"));
+  } catch {
+    throw new LintRepairPromptError("Lint repair editable proposal exceeds the prompt budget");
+  }
+}
+
+/** Validate only the fields a lint repair is allowed to return. */
+export function parseLintRepairPatch(rawOutput: string): LintRepairPatch {
+  const obj = parseRunnerObject(rawOutput);
+  if (!["principleChanges", "skillUpdates", "changelogBullets"].some((field) => Object.hasOwn(obj, field))) {
+    throw new Error("Runner response is missing a recognized proposal field");
+  }
+  validateProposalLists(obj, ["principleChanges", "skillUpdates"]);
+  return {
+    ...(Array.isArray(obj.principleChanges) ? { principleChanges: obj.principleChanges as LintRepairPatch["principleChanges"] } : {}),
+    ...(Array.isArray(obj.skillUpdates) ? { skillUpdates: obj.skillUpdates as LintRepairPatch["skillUpdates"] } : {}),
+    ...(isStringList(obj.changelogBullets) ? { changelogBullets: obj.changelogBullets as string[] } : {}),
+  };
+}
+
+/**
+ * Merge a lint repair onto the original proposal. A repair cannot add, drop or
+ * reorder operations, and every part it was not offered (evidence, hardening
+ * suggestions, bump level, summaries, non-target skills) keeps its original text.
+ */
+export function acceptLintRepair(
+  original: EvolutionProposal,
+  repaired: LintRepairPatch,
+  editable: { skillNames: string[]; changelog: boolean } = { skillNames: original.skillUpdates.map((item) => item.name), changelog: true },
+): EvolutionProposal {
   const key = (item: EvolutionProposal["principleChanges"][number]) =>
     JSON.stringify([item.id, item.action, item.targetMistakeClass, item.replacesIds ?? []]);
-  const skillKeys = (items: EvolutionProposal["skillUpdates"]) => JSON.stringify(items.map((item) => item.name).sort());
-  if (original.bumpLevel !== repaired.bumpLevel ||
-      original.principleChanges.length !== repaired.principleChanges.length ||
-      !original.principleChanges.every((item, index) => key(item) === key(repaired.principleChanges[index]!)) ||
-      skillKeys(original.skillUpdates) !== skillKeys(repaired.skillUpdates)) {
+  const principleChanges = repaired.principleChanges ?? original.principleChanges;
+  if (principleChanges.length !== original.principleChanges.length ||
+      !original.principleChanges.every((item, index) => key(item) === key(principleChanges[index]!))) {
     throw new Error("Lint repair changed the proposal's operation scope or principle order");
+  }
+  const originalNames = original.skillUpdates.map((item) => item.name);
+  const repairedSkills = new Map<string, EvolutionProposal["skillUpdates"][number]>();
+  const seen = new Set<string>();
+  for (const item of repaired.skillUpdates ?? []) {
+    if (!originalNames.includes(item.name) || seen.has(item.name)) {
+      throw new Error("Lint repair changed the proposal's skill update scope");
+    }
+    seen.add(item.name);
+    // Parts that were not offered for editing keep their original text even if echoed back.
+    if (editable.skillNames.includes(item.name)) repairedSkills.set(item.name, item);
   }
   return {
     ...original,
-    analysisSummary: repaired.analysisSummary,
-    changelogBullets: repaired.changelogBullets,
-    reportHighlights: repaired.reportHighlights ?? original.reportHighlights,
-    principleChanges: repaired.principleChanges,
-    skillUpdates: repaired.skillUpdates,
+    changelogBullets: (editable.changelog ? repaired.changelogBullets : undefined) ?? original.changelogBullets,
+    principleChanges,
+    skillUpdates: original.skillUpdates.map((item) => repairedSkills.get(item.name) ?? item),
   };
 }
 
